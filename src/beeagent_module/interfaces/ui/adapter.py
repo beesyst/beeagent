@@ -788,6 +788,8 @@ class BeeAgentUiAdapter:
             "beescan_resume",
             "beescan_rename",
             "beescan_archive",
+            "beescan_duplicate",
+            "beescan_delete",
             "beescan_review",
             "beescan_report_prepare",
         }:
@@ -826,9 +828,13 @@ class BeeAgentUiAdapter:
     ) -> AdapterResult | AdapterErrorResult:
         if action_id in {
             "beescan_conversation_create",
+            "beescan_terminal_create",
+            "beescan_terminal_execute",
+            "beescan_terminal_close",
             "beescan_ask",
             "beescan_send",
             "beescan_access",
+            "beescan_login",
             "beescan_authorization",
             "beescan_context",
             "beescan_session",
@@ -837,10 +843,25 @@ class BeeAgentUiAdapter:
         }:
             try:
                 return ok_result(
-                    self.beescan.conversations.execute(action_id, payload, actor)
+                    self.beescan.conversations.execute(
+                        action_id, payload, actor, locale=get_current_locale()
+                    )
                 )
             except (OSError, ValueError, RuntimeError, KeyError, TypeError) as failure:
                 code = {
+                    "secret_in_conversation_text": "input_not_saved",
+                    "login_post_approval_required": "login_approval_required",
+                    "login_bootstrap_disabled": "login_approval_required",
+                    "login_authority_changed": "login_approval_required",
+                    "login_policy_changed": "login_approval_required",
+                    "login_identity_source_required": "login_identity_source_required",
+                    "login_identity_path_unapproved": "login_identity_source_required",
+                    "login_principal_unconfirmed": "login_principal_unconfirmed",
+                    "login_redirect_unapproved": "login_redirect_unapproved",
+                    "login_form_expired": "action_expired",
+                    "login_cookie_invalid": "login_not_confirmed",
+                    "login_post_not_confirmed": "login_not_confirmed",
+                    "login_session_unconfirmed": "login_not_confirmed",
                     "exact_origin_required": "invalid_target",
                     "invalid_conversation_text": "invalid_target"
                     if action_id == "beescan_context"
@@ -854,21 +875,68 @@ class BeeAgentUiAdapter:
                     "session_context_required": "context_required",
                     "internal_destination_denied": "target_execution_denied",
                     "target_excluded": "target_execution_denied",
+                    "unsupported_terminal_command": "invalid_input",
+                    "invalid_terminal_command": "invalid_input",
+                    "invalid_terminal_arguments": "invalid_input",
+                    "invalid_terminal_path": "invalid_input",
                 }.get(str(failure), "permission_denied")
                 self.beescan.logger.warning(
                     "Conversation action refused: category=%s", code
                 )
-                return error_result(code, "Conversation action refused")
+                message = {
+                    "login_post_approval_required": (
+                        "Для входа требуется действующее разрешение на POST для этого Case и формы."
+                        if get_current_locale() == "ru"
+                        else "An active POST approval is required for this Case and form."
+                    ),
+                    "login_identity_source_required": (
+                        "Не найден разрешённый наблюдённый путь подтверждения личности. Обновите разрешение и повторите Discovery."
+                        if get_current_locale() == "ru"
+                        else "An approved observed identity path is required. Update approval and repeat Discovery."
+                    ),
+                    "login_principal_unconfirmed": (
+                        "Личность не подтверждена независимым ответом. Проверьте principal и разрешённый источник identity."
+                        if get_current_locale() == "ru"
+                        else "Identity was not independently confirmed. Check the principal and approved identity source."
+                    ),
+                    "login_redirect_unapproved": (
+                        "Переход после входа не разрешён. Обновите разрешённые пути и повторите Discovery."
+                        if get_current_locale() == "ru"
+                        else "The login redirect is not approved. Update approved paths and repeat Discovery."
+                    ),
+                    "login_cookie_invalid": (
+                        "Вход не подтверждён. Проверьте данные доступа и повторите Discovery."
+                        if get_current_locale() == "ru"
+                        else "Login was not confirmed. Check the supplied details and repeat Discovery."
+                    ),
+                    "secret_in_conversation_text": (
+                        "Не указывайте учётные данные в сообщении. Используйте «Тестовый доступ» для существующей сессии; вход с именем и паролем требует разрешённого поддерживаемого сценария."
+                        if get_current_locale() == "ru"
+                        else "Do not put sign-in details in the message. Use Test access for existing access. Name-based Login requires an approved, supported flow."
+                    ),
+                    "unsupported_terminal_command": "Command is not in the approved catalog.",
+                    "invalid_terminal_command": "Command contains unsupported syntax.",
+                    "invalid_terminal_arguments": "Command arguments are invalid.",
+                    "invalid_terminal_path": "Workspace path is invalid.",
+                }.get(str(failure), "Conversation action refused")
+                return error_result(code, message)
         if action_id in {
             "beescan_start",
             "beescan_resume",
             "beescan_rename",
             "beescan_archive",
+            "beescan_duplicate",
+            "beescan_delete",
             "beescan_review",
             "beescan_report_prepare",
         }:
             try:
-                if action_id in {"beescan_rename", "beescan_archive"}:
+                if action_id in {
+                    "beescan_rename",
+                    "beescan_archive",
+                    "beescan_duplicate",
+                    "beescan_delete",
+                }:
                     return ok_result(self.beescan.manage(action_id, payload, actor))
                 if action_id in {"beescan_review", "beescan_report_prepare"}:
                     from beeagent_module.integrations.beescan.review import (
@@ -902,6 +970,21 @@ class BeeAgentUiAdapter:
                 )
             except PermissionError as error:
                 reason = str(error)
+                if action_id == "beescan_delete" and reason in {
+                    "case_not_empty",
+                    "case_has_child_run",
+                }:
+                    return error_result(
+                        "permission_denied",
+                        "Удаление недоступно: у кейса есть дочерний запуск."
+                        if get_current_locale() == "ru"
+                        and reason == "case_has_child_run"
+                        else "Удаление недоступно: у кейса есть неподдерживаемые ресурсы или активная операция."
+                        if get_current_locale() == "ru"
+                        else "Cannot delete: the Case has a child Run."
+                        if reason == "case_has_child_run"
+                        else "Cannot delete: the Case has unsupported resources or an active operation.",
+                    )
                 if reason in {
                     "target_excluded",
                     "internal_destination_denied",
@@ -1487,13 +1570,37 @@ class BeeAgentUiAdapter:
     ) -> AdapterResult | AdapterErrorResult:
         try:
             if page_id == "beescan":
-                if (
-                    not query.get("run_id")
-                    and query.get("tab", "investigation") != "results"
-                    or (
-                        str(query.get("run_id", "")).startswith("web-chat-")
-                        and not query.get("severity")
+                if query.get("tab") is None and "run_page" not in query:
+                    from beeagent_module.interfaces.ui.beescan_detail import (
+                        canvas_workspace,
                     )
+
+                    return ok_result(
+                        canvas_workspace(
+                            self.beescan,
+                            query.get("run_id"),
+                            web_actor.get(),
+                            "ru" if query.get("lang") == "ru" else "en",
+                            query,
+                        )
+                    )
+                if query.get("tab") in {"nodes", "terminal", "network"}:
+                    from beeagent_module.interfaces.ui.beescan_detail import (
+                        workspace_research,
+                    )
+
+                    return ok_result(
+                        workspace_research(
+                            self.beescan,
+                            query.get("run_id"),
+                            web_actor.get(),
+                            "ru" if query.get("lang") == "ru" else "en",
+                            query,
+                        )
+                    )
+                if query.get("tab", "investigation") != "results" and (
+                    not query.get("run_id")
+                    or str(query.get("run_id", "")).startswith("web-chat-")
                 ):
                     from beeagent_module.interfaces.ui.conversation import (
                         workspace as conversation_workspace,

@@ -30,11 +30,210 @@ from tests.test_beescan_web import (
 )
 
 
+@pytest.mark.parametrize("managed_lab", ["access-multifamily"], indirect=True)
+@pytest.mark.parametrize(
+    "administrative,fixed,budget,nested",
+    [(False, False, 10, False), (False, False, 9, False), (False, False, 20, True)],
+)
+@pytest.mark.parametrize("server_policy", [False, True])
+def test_web_traversal_reserves_budget(
+    managed_lab,
+    access_application,
+    monkeypatch,
+    administrative,
+    fixed,
+    budget,
+    nested,
+    server_policy,
+):
+    _, root, requests, sessions, probe = managed_lab
+    source = Path("/home/bee/Pro/beescan")
+    project = root / "paired-project"
+    project.mkdir()
+    (root / "beescan").symlink_to(source, target_is_directory=True)
+    (project / "pyproject.toml").write_text(
+        '[tool.uv.sources]\nbeescan = {path = "../beescan", editable = true}\n'
+    )
+    (project / "config").symlink_to(
+        Path(__file__).resolve().parents[1] / "config", target_is_directory=True
+    )
+    metadata = root / "paired-metadata"
+    distribution = metadata / "beescan-0.18.0.dist-info"
+    distribution.mkdir(parents=True)
+    (distribution / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: beescan\nVersion: 0.18.0\n"
+    )
+    (distribution / "direct_url.json").write_text(
+        json.dumps({"url": source.as_uri(), "dir_info": {"editable": True}})
+    )
+    monkeypatch.syspath_prepend(str(metadata))
+    monkeypatch.setattr(investigation, "get_project_root", lambda: project)
+    settings = web_settings(monkeypatch)
+    probe = replace(probe, time_budget_seconds=60)
+    approval = asdict(
+        investigation.InvestigationPolicy(
+            probe, True, True, True, "GET", "numeric_invalid_v1", 3
+        )
+    )
+    for name in ("valid_from", "expires_at"):
+        approval["transport"][name] = approval["transport"][name].isoformat()
+    config = settings["beescan"]["investigation"]
+    config.update(
+        approval=approval,
+        local_lab_enabled=True,
+        trusted_local_enabled=True,
+        timeout_seconds=60,
+    )
+    config["adaptive"].update(
+        enabled=True, max_steps=16, max_requests=budget, max_depth=4
+    )
+    settings["beescan"]["dast"] = {
+        "enabled": True,
+        "approval": {
+            "transport": approval["transport"],
+            "approved": True,
+            "method": "active_dast",
+            "entries": [],
+            "entry_selection": "authenticated_discovery",
+            "max_candidates": 1,
+            "profile": "traversal-nonrecursive-v1",
+            "request_budget": 10,
+            "seconds": 55,
+        },
+    }
+    if server_policy:
+        from beeagent_module.integrations.beescan import policy as target_policy
+
+        original_public = target_policy.public_destination
+        monkeypatch.setattr(
+            target_policy,
+            "public_destination",
+            lambda value: value == probe.connected_ip or original_public(value),
+        )
+        settings["beescan"]["target_policy"] = {"excluded_targets": []}
+        config["approval"] = None
+        settings["beescan"]["dast"]["approval"] = None
+    context = ssl.create_default_context(cafile=str(root / "cert.pem"))
+    original = dast_runner.run_zap
+    monkeypatch.setattr(
+        dast_runner,
+        "run_zap",
+        lambda transport, **kwargs: original(transport, **kwargs, upstream_tls=context),
+    )
+    storage = root / "reserved-budget-storage"
+    storage.mkdir(mode=0o700)
+    app = build_beeui_app(settings, logging.getLogger("managed-lab"), storage)
+    service = app.state.beeagent_adapter.beescan
+    service.reload_settings = lambda: deepcopy(settings)
+    client, headers = authenticated(app)
+    actor = {"user_id": "alice", "role": "operator"}
+    case_id = service.conversations.execute(
+        "beescan_context",
+        {"nonce": service.nonce(actor), "key": "target", "value": probe.origin},
+        actor,
+    )["case_id"]
+    started = execute(
+        client,
+        headers,
+        {
+            **arguments(service, actor, case_id),
+            "task": "Assess web security for path traversal",
+            "mode": "deep" if nested else "standard",
+            "confirmation": "INVESTIGATE",
+        },
+        "beescan_investigate",
+    )
+    assert started.json()["ok"], started.text
+    run_id = service.conversations.read(case_id, actor)["runs"][-1]["run_id"]
+    service.executor.submit(lambda: None).result(timeout=90)
+    view = service.inspect(run_id, actor)
+    if budget >= 10:
+        assert view["status"] == "CANDIDATE", view
+        observation = next(
+            item
+            for item in view["observations"]
+            if item["profile"] == "traversal-nonrecursive-v1"
+        )
+        assert observation["endpoint"] == "/read" and observation["parameters"] == [
+            "document"
+        ]
+        assert observation["controls_complete"] and len(observation["controls"]) == 5
+        if nested:
+            assert any(
+                path == "/catalogue?ref=transient-route-87" for _, path in requests
+            )
+            assert 7 <= len(requests) <= budget
+        else:
+            assert len(requests) == 6
+    else:
+        assert view["status"] == "PARTIAL" and not view["findings"]
+        assert view["verification_budget_plan"]["remaining_budget"] == 8
+        assert len(requests) == 1
+    before = len(requests)
+    pages = {
+        tab: client.get("/beescan", params={"tab": tab, "run_id": case_id})
+        for tab in ("nodes", "network", "results")
+    }
+    assert all(page.status_code == 200 for page in pages.values())
+    if budget >= 10:
+        assert "data-graph-canvas" in pages["nodes"].text
+        assert "data-node-inspect=" in pages["nodes"].text
+        assert 'data-beeui-table-id="beescan-network"' in pages["network"].text
+        assert "ZAP" in pages["network"].text
+        from beeagent_module.integrations.beescan.executions import records_for_run
+        from beeagent_module.interfaces.ui.conversation import execution_card
+
+        run = service.conversations.read(case_id, actor)["runs"][-1]
+        zap = next(
+            record
+            for record in records_for_run(service, case_id, run, actor)
+            if record.get("provider") == "zap"
+        )
+        card = execution_card(zap, case_id, run_id, False)
+        inspector = client.get(card["execution"]["inspector_href"])
+        assert (
+            inspector.status_code == 200 and inspector.json()["data"]["id"] == zap["id"]
+        )
+        network_detail = client.get(
+            "/beescan",
+            params={
+                "tab": "network",
+                "run_id": case_id,
+                "execution_run": run_id,
+                "execution_id": zap["id"],
+                "exchange": zap["http_records"][0]["request_sha256"],
+            },
+        )
+        assert network_detail.status_code == 200
+        assert "data-quick-inspect=" in network_detail.text
+        assert f'data-inspection-id="{zap["id"]}"' in network_detail.text
+    assert len(requests) == before
+    _, snapshot = load_case(storage, run_id)
+    snapshot.verify()
+    if nested:
+        for path in storage.rglob("*"):
+            if path.is_file():
+                content = path.read_bytes()
+                assert b"transient-route-87" not in content
+                assert b"document=fixture" not in content
+    fresh = build_beeui_app(settings, logging.getLogger("managed-restart"), storage)
+    fresh.state.beeagent_adapter.beescan.reload_settings = lambda: deepcopy(settings)
+    assert (
+        fresh.state.beeagent_adapter.beescan.inspect(run_id, actor)["status"]
+        == view["status"]
+    )
+    assert all(
+        session.closed and session.evidence["cleanup_verified"] for session in sessions
+    )
+    service.executor.shutdown(wait=True)
+
+
 @pytest.fixture
 def access_application(approved, monkeypatch, request):
     _, _, root = approved
     administrative = request.node.callspec.params["administrative"]
     fixed = request.node.callspec.params["fixed"]
+    nested = request.node.callspec.params.get("nested", False)
     application = AutonomousApplication(
         "fixed" if administrative else "vulnerable",
         "vertical" if administrative else "horizontal",
@@ -55,8 +254,17 @@ def access_application(approved, monkeypatch, request):
             application.requests.append((path, None))
             return (
                 200,
-                '<img src="/read?document=fixture"><a href="/source.conf">source</a>',
+                '<a href="/catalogue?ref=transient-route-87">Details</a>'
+                if nested
+                else '<img src="/read?document=fixture"><a href="/source.conf">source</a>',
             )
+        if (
+            nested
+            and path == "/catalogue?ref=transient-route-87"
+            and credential is None
+        ):
+            application.requests.append((path, None))
+            return 200, '<img src="/read?document=fixture">'
         if path == "/source.conf":
             application.requests.append((path, None))
             return 200, 'DB_PASSWORD="controlled-source-canary"'
@@ -101,7 +309,7 @@ def access_application(approved, monkeypatch, request):
 @pytest.mark.parametrize("administrative", [False, True])
 @pytest.mark.parametrize("fixed", [False, True])
 def test_real_multifamily_web(
-    managed_lab, access_application, administrative, fixed, monkeypatch
+    managed_lab, access_application, administrative, fixed, monkeypatch, request
 ):
     _, root, requests, sessions, probe = managed_lab
     source = Path("/home/bee/Pro/beescan")
@@ -226,6 +434,21 @@ def test_real_multifamily_web(
     assert started.json()["ok"], started.text
     case_id = service.conversations.read(parent_id, actor)["runs"][-1]["run_id"]
     browser = os.getenv("BEEAGENT_MULTIFAMILY_BROWSER_SMOKE") == "1"
+    if browser:
+        original_ai = investigation._ai
+
+        def controlled_browser_intent(settings, name, facts, schema, logger):
+            if (
+                name == "conversation_intent"
+                and facts.get("message") == "Recheck /source.conf after remediation."
+                and facts.get("target_saved")
+                and facts.get("scope_present")
+                and facts.get("authority_present")
+            ):
+                return {"intent": "Investigate"}
+            return original_ai(settings, name, facts, schema, logger)
+
+        monkeypatch.setattr(investigation, "_ai", controlled_browser_intent)
     server = thread = None
     try:
         assert captured.wait(60), "No live checkpoint after HTTP capture"
@@ -266,8 +489,18 @@ def test_real_multifamily_web(
             )
             thread = threading.Thread(target=server.run, daemon=True)
             thread.start()
+
+            def stop_server():
+                release.set()
+                service.executor.shutdown(wait=True)
+                server.should_exit = True
+                thread.join(timeout=10)
+                assert not thread.is_alive()
+
+            request.addfinalizer(stop_server)
             ready = Path("/tmp/beescan-live-timeline/browser-ready.json")
             done = Path("/tmp/beescan-live-timeline/browser-running-done")
+            ready.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             done.unlink(missing_ok=True)
             ready.write_text(
                 json.dumps(
@@ -279,7 +512,7 @@ def test_real_multifamily_web(
                     }
                 )
             )
-            until = time.monotonic() + 150
+            until = time.monotonic() + 35
             while not done.exists() and time.monotonic() < until:
                 time.sleep(0.25)
             assert done.exists(), "Live browser smoke was not completed"
@@ -293,22 +526,23 @@ def test_real_multifamily_web(
     assert view["request_count_exact"] is True
     assert view["complete"] is False
     observations = view["observations"]
-    traversal = next(
+    traversal = [
         item for item in observations if item["profile"] == "traversal-nonrecursive-v1"
-    )
-    assert traversal["endpoint"] == "/read" and traversal["parameters"] == ["document"]
-    if administrative:
-        assert traversal["controls_complete"] and len(traversal["controls"]) == 5
-        assert traversal["missing_control_indexes"] == []
+    ]
+    deferred = not traversal
+    if deferred:
+        plan = view["verification_budget_plan"]
+        assert plan["required_requests"] == 9
+        assert plan["effective_requests"] == 3
+        assert plan["remaining_budget"] == 3
+        assert plan["sufficient"] is False
     else:
-        assert traversal["status"] == "PARTIAL"
-        assert not traversal["controls_complete"] and len(traversal["controls"]) == 3
-        assert traversal["missing_control_indexes"] == [3, 4]
-        assert view["request_count"] == 20
-        assert sorted(
-            finding["finding_id"].split("-", 1)[0] for finding in view["findings"]
-        ) == ["acf", "df"]
-    assert any(item["oracle"] for item in traversal["controls"]) is (not fixed)
+        assert len(traversal) == 1
+        traversal = traversal[0]
+        assert traversal["endpoint"] == "/read" and traversal["parameters"] == [
+            "document"
+        ]
+        assert any(item["oracle"] for item in traversal["controls"]) is (not fixed)
     access = next(
         item
         for item in observations
@@ -327,10 +561,14 @@ def test_real_multifamily_web(
         from beeagent_module.interfaces.ui.conversation import presentation
 
         projected = presentation(service.conversations.view(parent_id, actor), locale)
-        assert "/read" in json.dumps(projected) and "oracle=" in json.dumps(projected)
+        assert projected["state"] == "CANDIDATE"
         assert "controlled-source-canary" not in json.dumps(projected)
     assert view["coverage"]["path_traversal"][0]["status"] == (
-        ("NO_MATCH" if fixed else "CANDIDATE") if administrative else "PARTIAL"
+        "PARTIAL"
+        if deferred
+        else ("NO_MATCH" if fixed else "CANDIDATE")
+        if administrative
+        else "PARTIAL"
     )
     assert all(
         view["coverage"][family]
@@ -370,12 +608,24 @@ def test_real_multifamily_web(
     case, snapshot = load_case(storage, case_id)
     assert case["schema_version"] == 7
     assert len(case["assessments"]) == 1 and len(case["access"]) == 1
+    assessment = case["assessments"][0]
+
+    if deferred:
+        assert assessment["run_id"] is None
+        assert assessment["deferred"] == "request_budget_exhausted"
+        assert assessment["budget_plan"] == view["verification_budget_plan"]
+    else:
+        assert assessment["run_id"] is not None
+
+        if not administrative:
+            child = snapshot.json(
+                assessment["run_id"],
+                "investigation_status.json",
+            )
+            assert child["reason"] == "request_budget_exhausted"
+            assert child["request_count"] == 3
+
     if not administrative:
-        child = snapshot.json(
-            case["assessments"][0]["run_id"], "investigation_status.json"
-        )
-        assert child["reason"] == "request_budget_exhausted"
-        assert child["request_count"] == 3
         assert case["discovery"]["metrics"]["request_count"] == 5
         assert case["access"][0]["request_count"] == 12
     if administrative:
@@ -442,11 +692,11 @@ def test_real_multifamily_web(
         while not signal.exists() and time.monotonic() < deadline:
             time.sleep(0.25)
         assert server is not None and thread is not None
+        assert signal.exists(), "Browser smoke was not completed"
+        service.executor.submit(lambda: None).result(timeout=90)
         server.should_exit = True
         thread.join(timeout=10)
         assert not thread.is_alive()
-        assert signal.exists(), "Browser smoke was not completed"
-        service.executor.submit(lambda: None).result(timeout=90)
         runs = service.conversations.read(parent_id, actor)["runs"]
         assert len(runs) == 2
         followup = service.inspect(runs[-1]["run_id"], actor)

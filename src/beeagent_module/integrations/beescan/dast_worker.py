@@ -19,9 +19,8 @@ def verification_targets(entry, technique="nonrecursive"):
     parsed = urllib.parse.urlsplit(entry)
     pairs = parsed.query.split("&")
     if (
-        technique not in {"nonrecursive", "superfluous-url-decode"}
-        or
-        not re.fullmatch(r"/(?:[A-Za-z0-9_.~-]+/)*[A-Za-z0-9_.~-]*", parsed.path)
+        technique not in {"nonrecursive", "superfluous-url-decode", "start-prefix"}
+        or not re.fullmatch(r"/(?:[A-Za-z0-9_.~-]+/)*[A-Za-z0-9_.~-]*", parsed.path)
         or any(part in {".", ".."} for part in parsed.path.split("/"))
         or parsed.scheme
         or parsed.netloc
@@ -29,20 +28,33 @@ def verification_targets(entry, technique="nonrecursive"):
         or not 1 <= len(pairs) <= 8
         or len(entry) > 512
         or any(
-            re.fullmatch(r"[A-Za-z][A-Za-z0-9_~-]{0,63}=[A-Za-z0-9_.~-]{1,64}", pair)
+            re.fullmatch(
+                r"[A-Za-z][A-Za-z0-9_~-]{0,63}=(?:/?(?:[A-Za-z0-9_.~-]+/){0,8}[A-Za-z0-9_.~-]+)",
+                pair,
+            )
             is None
             for pair in pairs
         )
         or len({pair.split("=")[0] for pair in pairs}) != len(pairs)
     ):
         raise ValueError("zap_verification_entry")
-    parameter = pairs[0].split("=")[0]
+    parameter, initial = pairs[0].split("=", 1)
     targets = [entry]
-    sequence = "....//" if technique == "nonrecursive" else "..%252f"
+    prefix = ""
+    if technique == "start-prefix":
+        prefix = initial.rsplit("/", 1)[0] + "/" if "/" in initial else ""
+        sequence = "../"
+    else:
+        sequence = "....//" if technique == "nonrecursive" else "..%252f"
     for depth in (2, 6):
         for filename in ("beeagent-traversal-control-missing", "passwd"):
             query = [
-                parameter + "=" + sequence * depth + "etc/" + filename,
+                parameter
+                + "="
+                + (prefix if technique == "start-prefix" else "")
+                + sequence * depth
+                + "etc/"
+                + filename,
                 *pairs[1:],
             ]
             targets.append(parsed.path + "?" + "&".join(query))
@@ -81,7 +93,11 @@ class Relay(socketserver.BaseRequestHandler):
 def main():
     config = json.loads(sys.argv[1])
     profile = config.get("profile", "rule6-v1")
-    if profile not in {"rule6-v1", "traversal-nonrecursive-v1"}:
+    if profile not in {
+        "rule6-v1",
+        "traversal-nonrecursive-v1",
+        "traversal-start-prefix-v1",
+    }:
         raise ValueError("zap_profile")
     server = socketserver.ThreadingTCPServer(("127.0.0.1", 8091), Relay)
     server.daemon_threads = True
@@ -155,11 +171,12 @@ def main():
                 if child.poll() is not None or time.monotonic() >= deadline:
                     raise RuntimeError("zap_start_failed") from None
                 time.sleep(0.1)
-        if profile == "traversal-nonrecursive-v1":
+        if profile in {"traversal-nonrecursive-v1", "traversal-start-prefix-v1"}:
             if len(config["entries"]) != 1:
                 raise ValueError("zap_verification_entry")
             authority = urllib.parse.urlsplit(config["origin"]).netloc
             api("pscan", "action", "disableAllScanners")
+
             def send(target):
                 request = (
                     "GET "
@@ -197,18 +214,26 @@ def main():
 
             statuses = tuple(
                 send(target)
-                for target in verification_targets(config["entries"][0])
-            )
-            if fallback_required(statuses):
                 for target in verification_targets(
-                    config["entries"][0], "superfluous-url-decode"
+                    config["entries"][0],
+                    "start-prefix"
+                    if profile == "traversal-start-prefix-v1"
+                    else "nonrecursive",
+                )
+            )
+            if profile == "traversal-nonrecursive-v1" and fallback_required(statuses):
+                for target in verification_targets(
+                    config["entries"][0],
+                    "superfluous-url-decode",
                 )[1:]:
                     send(target)
             print(
                 json.dumps(
                     {
                         "complete": True,
-                        "rule_id": "nonrecursive",
+                        "rule_id": "start-prefix"
+                        if profile == "traversal-start-prefix-v1"
+                        else "nonrecursive",
                         "alerts": [],
                         "entries": 1,
                     }

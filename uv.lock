@@ -158,9 +158,9 @@ dev = [
 requires-dist = [
     { name = "beeagent-rop", marker = "extra == 'rop'", editable = "../beeagent-rop" },
     { name = "beedrill", marker = "extra == 'beedrill'", git = "https://github.com/beesyst/beedrill.git" },
-    { name = "beescan", marker = "extra == 'beescan'", git = "https://github.com/beesyst/beescan.git" },
+    { name = "beescan", marker = "extra == 'beescan'", editable = "../beescan" },
     { name = "beesdk", git = "https://github.com/beesyst/beesdk.git" },
-    { name = "beeui", specifier = "==0.33.0" },
+    { name = "beeui", editable = "../beeui" },
     { name = "docling", marker = "extra == 'docling-cpu'", specifier = "==2.122.0" },
     { name = "docling", marker = "extra == 'docling-cuda'", specifier = "==2.122.0" },
     { name = "fastapi", specifier = "==0.141.1" },
@@ -185,7 +185,7 @@ provides-extras = ["beescan", "rop", "beedrill", "docling-cpu", "docling-cuda"]
 [package.metadata.requires-dev]
 dev = [
     { name = "beeagent-rop", editable = "../beeagent-rop" },
-    { name = "beescan", git = "https://github.com/beesyst/beescan.git" },
+    { name = "beescan", editable = "../beescan" },
     { name = "docling" },
     { name = "httpx2", specifier = "==2.10.0" },
     { name = "onnxruntime" },
@@ -215,10 +215,16 @@ dependencies = [
 [[package]]
 name = "beescan"
 version = "0.19.0"
-source = { git = "https://github.com/beesyst/beescan.git#dcc078dbc65ac914acd6193b3b859f03a630d6ae" }
+source = { editable = "../beescan" }
 dependencies = [
     { name = "beesdk" },
 ]
+
+[package.metadata]
+requires-dist = [{ name = "beesdk", git = "https://github.com/beesyst/beesdk.git?rev=4762c4e3d60aa1e1c680054908862791702c0382" }]
+
+[package.metadata.requires-dev]
+dev = [{ name = "pytest", specifier = "==9.1.1" }]
 
 [[package]]
 name = "beesdk"
@@ -228,7 +234,7 @@ source = { git = "https://github.com/beesyst/beesdk.git#4762c4e3d60aa1e1c6800549
 [[package]]
 name = "beeui"
 version = "0.33.0"
-source = { registry = "https://pypi.org/simple" }
+source = { editable = "../beeui" }
 dependencies = [
     { name = "fastapi" },
     { name = "jinja2" },
@@ -237,9 +243,21 @@ dependencies = [
     { name = "pyyaml" },
     { name = "uvicorn" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/c9/2c/9debeac6b37416c679556e89e12e08f2e832b65db491bf676b038b106a06/beeui-0.33.0.tar.gz", hash = "sha256:d4e8b35e6184559ad0aa3869443be30498ebf0331441c87cd7a36927ff3767c0", size = 2601444, upload-time = "2026-11-19T16:13:55.047Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/70/32/894ea17f92bc4e7c668d0290637579c711cb1e2cd69a2e06d9a81872b40f/beeui-0.33.0-py3-none-any.whl", hash = "sha256:836aa2cedc399f8cf468124bcc31ac591ab619636029db0f768979ee63599338", size = 2551101, upload-time = "2026-11-19T16:13:52.293Z" },
+
+[package.metadata]
+requires-dist = [
+    { name = "fastapi", specifier = "==0.141.1" },
+    { name = "jinja2", specifier = "==3.1.6" },
+    { name = "pydantic", specifier = "==2.13.4" },
+    { name = "python-multipart", specifier = "==0.0.32" },
+    { name = "pyyaml", specifier = "==6.0.3" },
+    { name = "uvicorn", specifier = "==0.52.1" },
+]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "httpx2", specifier = "==2.10.0" },
+    { name = "pytest", specifier = "==9.1.1" },
 ]
 
 [[package]]

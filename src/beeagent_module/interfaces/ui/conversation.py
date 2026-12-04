@@ -1,3 +1,4 @@
+import time
 from urllib.parse import urlencode
 
 from beeagent_module.integrations.beescan.web import principal
@@ -16,7 +17,7 @@ _CONTEXT_LABELS = {
 
 
 _STATUS_LABELS = {
-    "READY": ("Готово", "Ready"),
+    "READY": ("Не запускалось", "Not started"),
     "QUEUED": ("В очереди", "Queued"),
     "RUNNING": ("Выполняется", "Running"),
     "COMPLETED": ("Завершено", "Completed"),
@@ -49,7 +50,16 @@ def status_label(status, ru):
 
 
 def results_href(run_id, locale):
-    return "/beescan?" + urlencode({"run_id": run_id, "lang": locale, "tab": "results"})
+    return "/beescan/cases/" + run_id + "?" + urlencode({"lang": locale})
+
+
+def case_href(case_id, locale, severity=None, *, tab=None):
+    query = {"lang": locale}
+    if severity:
+        query["severity"] = severity
+    if tab:
+        query["tab"] = tab
+    return "/beescan/cases/" + case_id + "?" + urlencode(query)
 
 
 def observation_text(item):
@@ -105,7 +115,6 @@ def execution_card(item, case_id, segment_id, ru):
     metrics = []
     for key, label in (
         ("checks", "Проверки" if ru else "Checks"),
-        ("capture_steps", "Шаги захвата" if ru else "Capture steps"),
         ("requests", "HTTP-запросы" if ru else "HTTP requests"),
     ):
         if item.get(key) is not None:
@@ -133,7 +142,7 @@ def execution_card(item, case_id, segment_id, ru):
             "tone": _STATUS_TONES.get(tone_status, "secondary"),
             "duration_ms": item.get("duration_ms"),
             "progress": progress,
-            "metrics": metrics[:2],
+            "metrics": metrics[:1],
             "inspector_href": "/api/beescan/execution?"
             + urlencode(
                 {
@@ -197,6 +206,16 @@ def execution_inspector(item, case_id, segment_id, ru):
         "Код диагностики хоста" if ru else "Host diagnostic code",
         item.get("reason"),
     )
+    add(
+        "technical",
+        "Этап сетевого посредника" if ru else "Network mediator phase",
+        item.get("mediator_phase"),
+    )
+    add(
+        "technical",
+        "Категория сетевой ошибки" if ru else "Network error category",
+        item.get("mediator_error"),
+    )
     for key, label in (
         ("requests", "HTTP-запросы" if ru else "HTTP requests"),
         ("checks", "Выполненные проверки" if ru else "Completed checks"),
@@ -216,8 +235,50 @@ def execution_inspector(item, case_id, segment_id, ru):
             else ("Лимит запросов" if ru else "Request budget"),
         ),
         ("artifact", "Подписанный артефакт" if ru else "Authenticated artifact"),
+        ("artifact_sha256", "SHA-256 артефакта" if ru else "Artifact SHA-256"),
     ):
         add("technical", label, item.get(key))
+    if item.get("endpoint_path"):
+        add("technical", "Endpoint", item["endpoint_path"])
+    if item.get("parameter_names"):
+        add(
+            "technical",
+            "Параметры" if ru else "Parameters",
+            ", ".join(item["parameter_names"]),
+        )
+    if item.get("profile") in {
+        "traversal-nonrecursive-v1",
+        "traversal-start-prefix-v1",
+    }:
+        add(
+            "technical",
+            "Обоснование профиля" if ru else "Profile selection",
+            "Проверка выбрана для наблюдаемого параметра; соответствие технике лаборатории не установлено."
+            if ru
+            else "The verification was selected for an observed parameter; technique suitability is not established.",
+        )
+        add(
+            "checks",
+            "Критерий подтверждения" if ru else "Positive criterion",
+            "Положительный oracle в проверочном ответе при корректных отрицательных controls."
+            if ru
+            else "A positive oracle in a comparison response with valid negative controls.",
+        )
+    if item.get("fallback_budget_exhausted"):
+        add(
+            "technical",
+            "Причина неполной проверки" if ru else "Partial verification reason",
+            "Бюджет запросов исчерпан до дополнительной серии контрольных запросов."
+            if ru
+            else "The request budget was exhausted before additional control requests.",
+        )
+        add(
+            "technical",
+            "Следующий шаг" if ru else "Next step",
+            "Повторить проверку только с действующим разрешением и достаточным бюджетом."
+            if ru
+            else "Retry verification only with valid authorization and a sufficient budget.",
+        )
     cleanup = item.get("cleanup")
     if cleanup is not None:
         add(
@@ -235,15 +296,27 @@ def execution_inspector(item, case_id, segment_id, ru):
         add("connections", label, value, copy=True)
     for ref in item.get("evidence_refs", []):
         add("connections", "Доказательство" if ru else "Evidence", ref, copy=True)
+    if item.get("http_records"):
+        add(
+            "connections",
+            "HTTP-наблюдения" if ru else "HTTP observations",
+            "Network",
+            href="/beescan?"
+            + urlencode(
+                {
+                    "tab": "network",
+                    "run_id": case_id,
+                    "execution_run": segment_id,
+                    "lang": "ru" if ru else "en",
+                }
+            ),
+        )
     if item.get("artifact"):
         add(
             "connections",
             "Связанные результаты" if ru else "Related results",
             "Review / Report",
-            href="/beescan?"
-            + urlencode(
-                {"run_id": segment_id, "tab": "results", "lang": "ru" if ru else "en"}
-            ),
+            href=case_href(case_id, "ru" if ru else "en"),
         )
     result = {"id": item["id"], "sections": sections}
     if item.get("controls"):
@@ -282,7 +355,7 @@ def presentation(view, locale="en"):
     target = view["context"].get("target")
     summary = view["summary"]
     unavailable = "Недоступно" if ru else "Unavailable"
-    results = results_href(latest["run_id"], locale) if latest else None
+    results = case_href(view["case_id"], locale) if latest else None
 
     def metric(identity, label, value, href=None):
         item = {"id": identity, "label": label, "value": str(value), "detail": ""}
@@ -342,6 +415,13 @@ def presentation(view, locale="en"):
                 severity.append(entry)
         else:
             metric("findings", "Находки" if ru else "Findings", unavailable, results)
+        if view["status"] in {"QUEUED", "RUNNING"} and not latest["authenticated"]:
+            metric(
+                "authentication",
+                "Аутентификация" if ru else "Authentication",
+                "Вход ещё не подтверждён." if ru else "not yet authenticated",
+                results,
+            )
         reasons = {
             "case_archived": ("Кейс в архиве.", "The case is archived."),
             "operator_required": (
@@ -412,15 +492,31 @@ def presentation(view, locale="en"):
                     "result": {
                         "tone": _STATUS_TONES.get(run["status"], "secondary"),
                         "outcome": outcome,
-                        "href": results_href(message["source"], locale),
+                        "href": case_href(view["case_id"], locale),
                     },
                 }
             )
         elif not message.get("executions"):
-            messages.append(
-                {key: message[key] for key in ("id", "sender", "text", "timestamp")}
-                | {"name": "", "status": ""}
-            )
+            item = {key: message[key] for key in ("id", "sender", "text", "timestamp")}
+            diagnostic = message.get("diagnostic")
+            if message["sender"] == "host" and isinstance(diagnostic, dict):
+                reason = diagnostic.get("reason_code")
+                if isinstance(reason, str):
+                    item["text"] = item["text"].removesuffix(f" ({reason})")
+                    action = {
+                        "target_required": "target" if not target else None,
+                        "approved_context_required": "authorization"
+                        if not all(
+                            view["context"].get(key) for key in ("scope", "authority")
+                        )
+                        else None,
+                        "session_expired": "access"
+                        if not any(view.get("session_states", {}).values())
+                        else None,
+                    }.get(reason)
+                    if action:
+                        item["menu_action"] = action
+            messages.append(item | {"name": "", "status": ""})
     current = view["message_offset"] // 8
     links = []
     for number, label in (
@@ -448,10 +544,15 @@ def presentation(view, locale="en"):
             }
         )
     return {
-        "state": view["status"],
+        "state": status_label(view["status"], ru)
+        if view["status"] == "READY"
+        else view["status"],
         "messages": messages,
         "values": [],
-        "complete": view["status"] not in {"QUEUED", "RUNNING"},
+        "complete": (
+            view["status"] not in {"QUEUED", "RUNNING"}
+            and view.get("processing") is not True
+        ),
         "context": {
             "title": "Сводка" if ru else "Summary",
             "sections": [{"id": "case", "title": "", "items": context}]
@@ -478,7 +579,12 @@ def history_actions(host, row, actor, selected_href, new_href, selected_id, ru):
         "case_id": row["case_id"],
         "nonce": host.management_nonce(row["case_id"], actor),
     }
-    disabled = actor["role"] not in {"operator", "admin"}
+    try:
+        principal(host.reload_settings(), actor, execute=True)
+    except PermissionError:
+        disabled = True
+    else:
+        disabled = False
     return [
         {
             "action_id": "beescan_rename",
@@ -513,7 +619,7 @@ def history_actions(host, row, actor, selected_href, new_href, selected_id, ru):
     ]
 
 
-def workspace(host, query, actor):
+def workspace(host, query, actor, *, history_limit=None):
     if set(query) - {
         "run_id",
         "lang",
@@ -555,7 +661,7 @@ def workspace(host, query, actor):
         if case_id
         else None
     )
-    records = host.history(actor)
+    records = [] if history_limit == 0 else host.history(actor, limit=history_limit)
     search = query.get("q", "")
     if type(search) is not str or len(search) > 128:
         raise ValueError("invalid_conversation_search")
@@ -587,7 +693,7 @@ def workspace(host, query, actor):
         raise ValueError("invalid_history_page")
     total = len(records)
     records = records[(int(page) - 1) * 23 : int(page) * 23]
-    href = "/beescan?" + urlencode({"lang": locale})
+    href = "/beescan?" + urlencode({"lang": locale, "tab": "investigation"})
     selected_href = href + "&" + urlencode({"run_id": case_id}) if case_id else href
     args = {"nonce": host.nonce(actor)}
     if view:
@@ -610,8 +716,8 @@ def workspace(host, query, actor):
             ]
         return result
 
-    def action(identity, label, fields=None, extra=None):
-        return {
+    def action(identity, label, fields=None, extra=None, description=None):
+        result = {
             "action_id": identity,
             "label": label,
             "disabled": not can_ask,
@@ -619,22 +725,26 @@ def workspace(host, query, actor):
             "fields": fields or [],
             "navigate": navigate,
         }
+        if description:
+            result["description"] = description
+        return result
 
+    beescan_settings = settings.get("beescan", {})
     context = view["context"] if view else {}
     session_states = view["session_states"] if view is not None else {}
     profiles = [
         (p["profile_id"], p["profile_id"])
-        for p in settings["beescan"].get("access_control", {}).get("profiles", [])
+        for p in beescan_settings.get("access_control", {}).get("profiles", [])
         if actor["user_id"] in p["operator_ids"]
     ]
     menu = [
         {
             "id": "target",
-            "label": "Добавить цель" if ru else "Add Target",
+            "label": "URL",
             "kind": "form",
             "action": action(
                 "beescan_context",
-                "Сохранить цель" if ru else "Save Target",
+                "Сохранить URL" if ru else "Save URL",
                 [
                     field(
                         "value",
@@ -648,23 +758,27 @@ def workspace(host, query, actor):
         },
         {
             "id": "access",
-            "label": "Тестовый доступ" if ru else "Test access",
+            "label": "Учётные данные / Доступ" if ru else "Credentials / Access",
             "kind": "form",
             "action": action(
                 "beescan_access",
-                "Сохранить доступ" if ru else "Save test access",
+                "Сохранить доступ" if ru else "Save access",
                 [
                     field(
                         "principal",
                         field_labels["principal"],
-                        value=context.get("principal", ""),
+                        value=session_states.get(
+                            "credentials_principal", context.get("principal", "")
+                        ),
                         required=False,
                     ),
                     field(
                         "profile",
                         field_labels["profile"],
                         "select",
-                        context.get("profile", ""),
+                        context.get("profile", "")
+                        if context.get("profile") in {item[0] for item in profiles}
+                        else "",
                         [("", "Без профиля" if ru else "No profile"), *profiles],
                         required=False,
                     ),
@@ -672,19 +786,41 @@ def workspace(host, query, actor):
                         "kind",
                         "Сессия" if ru else "Session",
                         "select",
-                        "none",
+                        "credentials" if session_states.get("credentials") else "none",
                         [
                             ("none", "Без сессии" if ru else "No session"),
                             ("bearer", "Bearer"),
                             ("cookie", "Cookie"),
+                            ("credentials", "Учётные данные" if ru else "Credentials"),
                         ],
                     ),
-                    field(
-                        "secret",
-                        "Значение сессии" if ru else "Session value",
-                        "secret",
-                        required=False,
-                    ),
+                    {
+                        **field(
+                            "secret",
+                            "Значение сессии" if ru else "Session value",
+                            "secret",
+                            required=False,
+                        ),
+                        "visible_when": {"kind": ["bearer", "cookie"]},
+                    },
+                    {
+                        **field(
+                            "username",
+                            "Имя пользователя" if ru else "Username",
+                            value=session_states.get("credentials_principal", ""),
+                            required=False,
+                        ),
+                        "visible_when": {"kind": ["credentials"]},
+                    },
+                    {
+                        **field(
+                            "password",
+                            "Пароль" if ru else "Password",
+                            "secret",
+                            required=False,
+                        ),
+                        "visible_when": {"kind": ["credentials"]},
+                    },
                 ],
             ),
         },
@@ -695,7 +831,116 @@ def workspace(host, query, actor):
             "action": action("beescan_attach", "Загрузить" if ru else "Upload"),
         },
     ]
-    if "target_policy" not in settings["beescan"] and not context.get("scope"):
+    form = host.conversations.login_forms.get(case_id) if view else None
+    login_allowed = False
+    if (
+        can_ask
+        and view
+        and not view.get("archived")
+        and view["status"] not in {"RUNNING", "QUEUED"}
+        and beescan_settings.get("investigation", {})
+        .get("login_bootstrap", {})
+        .get("enabled")
+        is True
+        and form
+        and not form.get("consumed")
+        and form["expires"] > time.monotonic()
+        and form["operator"] == actor["user_id"]
+        and all(context.get(key) for key in ("target", "scope", "authority"))
+        and (form["origin"], form["scope"], form["authority"])
+        == (context["target"], context["scope"], context["authority"])
+        and not any(key in context for key in ("bearer", "cookie"))
+    ):
+        from beeagent_module.integrations.beescan.web import (
+            require_web_execution_authority,
+        )
+
+        try:
+            from datetime import UTC, datetime
+            from ipaddress import ip_address
+
+            from beeagent_module.integrations.beescan.investigation import (
+                InvestigationPolicy,
+            )
+            from beeagent_module.integrations.beescan.policy import web_execution_policy
+
+            require_web_execution_authority(settings, actor)
+            principal(settings, actor, execute=True)
+            config = beescan_settings["investigation"]
+            policy = (
+                web_execution_policy(settings, context["target"], case_id)
+                if "target_policy" in beescan_settings
+                else InvestigationPolicy.from_config(config["approval"])
+            )
+            policy.authorize(context["target"], at=datetime.now(UTC))
+            private_lab = (
+                config.get("local_lab_enabled") is True
+                and policy.transport.allow_private_lab
+                and not ip_address(policy.transport.connected_ip).is_global
+            )
+            if not private_lab:
+                if not ip_address(policy.transport.connected_ip).is_global:
+                    raise PermissionError("login_controlled_lab_only")
+                if not context["target"].startswith("https://"):
+                    raise PermissionError("login_https_required")
+            from beeagent_module.integrations.beescan.login_bootstrap import (
+                select_post_approval,
+            )
+
+            select_post_approval(
+                config["login_bootstrap"],
+                case_id,
+                actor,
+                context,
+                form,
+                settings=settings,
+            )
+            login_allowed = (
+                (context["scope"], context["authority"])
+                == (policy.transport.scope_id, policy.transport.mission_id)
+                and config.get("adaptive", {}).get("enabled") is True
+                and config["adaptive"]["max_requests"] >= 3
+            )
+        except PermissionError, ValueError, KeyError:
+            pass
+    if login_allowed:
+        menu.append(
+            {
+                "id": "login",
+                "label": "Вход" if ru else "Login",
+                "kind": "form",
+                "action": action(
+                    "beescan_login",
+                    "Войти" if ru else "Login",
+                    [
+                        field("username", "Имя пользователя" if ru else "Username"),
+                        field("password", "Пароль" if ru else "Password", "secret"),
+                        field("principal", "Тестовый участник" if ru else "Principal"),
+                        field(
+                            "identity_path",
+                            "Путь identity (необязательно)"
+                            if ru
+                            else "Identity path (optional)",
+                            required=False,
+                        ),
+                        field("confirmation", "Введите LOGIN" if ru else "Enter LOGIN"),
+                    ],
+                ),
+            }
+        )
+    login_notice = ""
+    if (
+        form
+        and not login_allowed
+        and not form.get("consumed")
+        and form.get("operator") == actor["user_id"]
+    ):
+        login_notice = (
+            "Для входа нужны поддерживаемая форма и действующее разрешение POST для этого Case."
+            if ru
+            else "Login requires a supported form and an active POST approval for this Case."
+        )
+    if "target_policy" not in beescan_settings and not context.get("scope"):
         menu.insert(
             1,
             {
@@ -752,8 +997,43 @@ def workspace(host, query, actor):
             ),
         }
         for key, value in context.items()
-        if key not in {"mode", "scope", "authority"}
+        if key in field_labels
+        and key not in {"mode", "scope", "authority"}
+        and not (
+            key == "principal"
+            and session_states.get("credentials")
+            and value in {session_states.get("credentials_principal"), "Credentials"}
+        )
     ]
+    if session_states.get("credentials"):
+        principal_name = session_states["credentials_principal"][:100]
+        access_status = session_states["credentials"]
+        chips.append(
+            {
+                "id": "credentials",
+                "label": ("Доступ: " if ru else "Access: ")
+                + principal_name
+                + " · Credentials · "
+                + (
+                    ("Ожидает входа" if ru else "Login pending")
+                    if access_status == "credentials_provided"
+                    else ("Истёк" if ru else "Expired")
+                    if access_status == "expired"
+                    else ("Введите повторно" if ru else "Re-enter")
+                ),
+                "remove": action(
+                    "beescan_access",
+                    "Удалить доступ" if ru else "Remove access",
+                    extra={
+                        "principal": "",
+                        "profile": "",
+                        "kind": "none",
+                        "secret": "",
+                    },
+                ),
+                "edit": next(item["action"] for item in menu if item["id"] == "access"),
+            }
+        )
     if view:
         chips.extend(
             {
@@ -794,16 +1074,17 @@ def workspace(host, query, actor):
             restricted = restricted or not public_destination(str(ip_address(hostname)))
         except ValueError:
             pass
-        if "target_policy" in settings["beescan"]:
+        if "target_policy" in beescan_settings:
             try:
                 check_target_exclusions(settings, context["target"])
             except PermissionError:
                 restricted = True
         if (
             restricted
-            and settings["beescan"]["investigation"].get("local_lab_enabled") is True
+            and beescan_settings.get("investigation", {}).get("local_lab_enabled")
+            is True
         ):
-            approval = settings["beescan"]["investigation"].get("approval") or {}
+            approval = beescan_settings.get("investigation", {}).get("approval") or {}
             if approval.get("transport", {}).get("origin") == context["target"]:
                 restricted = False
         if restricted:
@@ -824,7 +1105,9 @@ def workspace(host, query, actor):
             "title": view["display_title"]
             if view
             else ("Новый кейс" if ru else "New Case"),
-            "state": view["status"] if view else "READY",
+            "state": status_label("READY", ru)
+            if not view or view["status"] == "READY"
+            else view["status"],
             "new_href": href,
             "labels": {
                 "history": "Кейсы" if ru else "Cases",
@@ -834,11 +1117,45 @@ def workspace(host, query, actor):
                 if ru
                 else "Action refused. Refresh and retry.",
                 "pending": "Ожидание" if ru else "Pending",
+                "result_failed": "Не удалось загрузить результат в окне."
+                if ru
+                else "The result could not be loaded in this window.",
+                "open_full_page": "Открыть полную страницу" if ru else "Open full page",
                 "conversation": "Диалог" if ru else "Conversation",
                 "context": "Сводка" if ru else "Summary",
                 "close": "Закрыть" if ru else "Close",
             },
             "errors": {
+                "login_approval_required": (
+                    "Требуется действующее разрешение на POST для этого Case и формы."
+                    if ru
+                    else "An active POST approval is required for this Case and form."
+                ),
+                "login_identity_source_required": (
+                    "Нужен разрешённый наблюдённый путь identity. Обновите разрешение и повторите Discovery."
+                    if ru
+                    else "An approved observed identity path is required. Update approval and repeat Discovery."
+                ),
+                "login_principal_unconfirmed": (
+                    "Личность не подтверждена. Проверьте principal и разрешённый источник identity."
+                    if ru
+                    else "Identity was not confirmed. Check the principal and approved identity source."
+                ),
+                "login_redirect_unapproved": (
+                    "Переход после входа не разрешён. Обновите разрешённые пути и повторите Discovery."
+                    if ru
+                    else "The login redirect is not approved. Update approved paths and repeat Discovery."
+                ),
+                "login_not_confirmed": (
+                    "Вход не подтверждён. Проверьте данные доступа и повторите Discovery."
+                    if ru
+                    else "Login was not confirmed. Check the supplied details and repeat Discovery."
+                ),
+                "input_not_saved": (
+                    "Не указывайте учётные данные в сообщении. «Тестовый доступ» принимает существующую сессию Bearer или Cookie. Вход с именем и паролем доступен только для разрешённого поддерживаемого сценария."
+                    if ru
+                    else "Do not put sign-in details in the message. Test access accepts an existing Bearer or Cookie session. Username and password Login requires an approved, supported login flow."
+                ),
                 "invalid_target": (
                     "Укажите HTTP(S) origin без пути, параметров или данных доступа."
                 )
@@ -874,7 +1191,7 @@ def workspace(host, query, actor):
                 "href": "/beescan",
                 "name": "q",
                 "value": search,
-                "hidden": {"lang": locale},
+                "hidden": {"lang": locale, "tab": "investigation"},
             },
             "history": [
                 {
@@ -882,7 +1199,9 @@ def workspace(host, query, actor):
                     "title": row["display_title"][:256],
                     "href": href + "&" + urlencode({"run_id": row["case_id"]}),
                     "active": row["case_id"] == case_id,
-                    "status": row["status"],
+                    "status": status_label(row["status"], ru)
+                    if row["status"] == "READY"
+                    else row["status"],
                     "actions": history_actions(
                         host, row, actor, selected_href, href, case_id, ru
                     ),
@@ -894,6 +1213,8 @@ def workspace(host, query, actor):
             "message_style": "conversation",
             "composer": {
                 "variant": "compact",
+                "sensitive": False,
+                "redact_pending": True,
                 "submit_on_enter": True,
                 "action_id": "beescan_send",
                 "label": "Отправить" if ru else "Send",
@@ -910,13 +1231,15 @@ def workspace(host, query, actor):
                 "chips": chips,
                 "navigate": navigate,
                 "hint": target_notice
+                or login_notice
                 or (
                     (
                         "Исследование недоступно; вопросы доступны."
                         if ru
                         else "Investigation unavailable; Ask remains available."
                     )
-                    if settings["beescan"]["investigation"].get("enabled") is not True
+                    if beescan_settings.get("investigation", {}).get("enabled")
+                    is not True
                     else ""
                 ),
             },
@@ -932,7 +1255,7 @@ def workspace(host, query, actor):
                 "interval_ms": 3000,
                 "max_attempts": 300,
             }
-            if view and view["status"] in {"QUEUED", "RUNNING"}
+            if view and presentation(view, locale)["complete"] is not True
             else None,
         }
     ]

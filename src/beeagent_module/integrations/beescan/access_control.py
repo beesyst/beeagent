@@ -1,3 +1,4 @@
+import hashlib
 import hmac
 import json
 import os
@@ -10,6 +11,37 @@ from datetime import UTC, datetime
 from beeagent_module.integrations.beescan.case_state import digest, save_case
 from beeagent_module.integrations.beescan.detection import _persist
 from beeagent_module.integrations.beescan.investigation import _json
+
+_ENGAGEMENT_PROFILES = {}
+
+
+def register_engagement_profile(profile):
+    required = {
+        "kind",
+        "profile_id",
+        "origin",
+        "operator_ids",
+        "valid_from",
+        "expires_at",
+        "authorization_reference",
+        "principal_id",
+        "request_budget",
+        "seconds",
+        "read_only",
+        "local_lab",
+        "verification_authorization_reference",
+        "verification_request_budget",
+    }
+    if type(profile) is not dict or set(profile) != required:
+        raise ValueError("invalid_engagement_profile")
+    record = deepcopy(profile)
+    if record["profile_id"] in _ENGAGEMENT_PROFILES:
+        raise PermissionError("engagement_profile_duplicate")
+    _ENGAGEMENT_PROFILES[record["profile_id"]] = record
+
+
+def revoke_engagement_profile(profile_id):
+    _ENGAGEMENT_PROFILES.pop(profile_id, None)
 
 
 def _selector(value):
@@ -47,7 +79,9 @@ def profiles(settings):
     if type(records) is not list or len(records) > 16:
         raise ValueError("invalid_access_control_profiles")
     if not records:
-        return {}
+        result = {}
+    else:
+        result = None
     from beescan.domain.access_control import (
         read_only_resource,
         validate_resource_locator,
@@ -55,10 +89,76 @@ def profiles(settings):
     from beescan.domain.locators import canonical_locator
     from beescan.domain.models import TargetKind, validate_identifier, validate_text
 
-    result = {}
+    if result is None:
+        result = {}
     for profile in records:
         if type(profile) is not dict:
             raise ValueError("invalid_access_control_profile")
+        if profile.get("kind") == "single_session":
+            expected = {
+                "kind",
+                "profile_id",
+                "origin",
+                "operator_ids",
+                "valid_from",
+                "expires_at",
+                "authorization_reference",
+                "principal_id",
+                "request_budget",
+                "seconds",
+                "read_only",
+                "local_lab",
+            }
+            verification_keys = {
+                "verification_authorization_reference",
+                "verification_request_budget",
+            }
+            if verification_keys & set(profile):
+                expected |= verification_keys
+            if set(profile) != expected:
+                raise ValueError("invalid_single_session_profile")
+            if profile["profile_id"] in result:
+                raise ValueError("duplicate_access_control_profile")
+            for key in ("profile_id", "authorization_reference", "principal_id"):
+                validate_identifier(profile[key])
+            if (
+                canonical_locator(TargetKind.URL, profile["origin"])
+                != profile["origin"]
+            ):
+                raise ValueError("invalid_access_control_origin")
+            if (
+                type(profile["operator_ids"]) is not list
+                or not 1 <= len(profile["operator_ids"]) <= 16
+                or len(set(profile["operator_ids"])) != len(profile["operator_ids"])
+                or profile["read_only"] is not True
+                or type(profile["local_lab"]) is not bool
+                or not profile["local_lab"]
+                and not profile["origin"].startswith("https://")
+                or type(profile["request_budget"]) is not int
+                or profile["request_budget"] != 1
+                or type(profile["seconds"]) is not int
+                or not 1 <= profile["seconds"] <= 60
+            ):
+                raise ValueError("invalid_single_session_profile")
+            if verification_keys <= set(profile) and (
+                type(profile["verification_request_budget"]) is not int
+                or not 3 <= profile["verification_request_budget"] <= 3
+                or profile["verification_authorization_reference"]
+                == profile["authorization_reference"]
+            ):
+                raise ValueError("invalid_single_session_verification_authority")
+            if verification_keys <= set(profile):
+                validate_identifier(profile["verification_authorization_reference"])
+            for actor in profile["operator_ids"]:
+                validate_identifier(actor)
+            start, end = (
+                datetime.fromisoformat(profile[key])
+                for key in ("valid_from", "expires_at")
+            )
+            if start.tzinfo is None or end.tzinfo is None or start >= end:
+                raise ValueError("invalid_access_control_validity")
+            result[profile["profile_id"]] = deepcopy(profile)
+            continue
         autonomous = profile.get("discovery") is True
         expected = {
             "profile_id",
@@ -264,6 +364,13 @@ def profiles(settings):
             if selector == resource["object_field"]:
                 raise ValueError("private_proof_must_exceed_object_identifier")
         result[profile["profile_id"]] = deepcopy(profile)
+    now = datetime.now(UTC)
+    for profile_id, profile in list(_ENGAGEMENT_PROFILES.items()):
+        if datetime.fromisoformat(profile["expires_at"]) <= now:
+            _ENGAGEMENT_PROFILES.pop(profile_id, None)
+            continue
+        if profile_id not in result:
+            result[profile_id] = deepcopy(profile)
     return result
 
 
@@ -297,6 +404,8 @@ def select_profile(settings, profile_id, actor, origin):
         > datetime.fromisoformat(profile["expires_at"]).timestamp()
     ):
         raise PermissionError("test_profile_authority_refused")
+    if profile.get("kind") == "single_session":
+        return profile, []
     credentials = [os.getenv(p["credential_env"], "") for p in profile["principals"]]
     if any(
         not 1 <= len(c) <= 4096 or any(ord(v) < 33 or ord(v) > 126 for v in c)
@@ -308,12 +417,30 @@ def select_profile(settings, profile_id, actor, origin):
     return profile, credentials
 
 
+def available_test_profiles(settings, actor, origin):
+    if not origin:
+        return []
+    available = []
+    for profile_id, profile in profiles(settings).items():
+        if "principals" not in profile and profile.get("kind") != "single_session":
+            continue
+        if profile.get("expectation") == "administrative_restricted":
+            continue
+        try:
+            select_profile(settings, profile_id, actor, origin)
+        except PermissionError:
+            continue
+        available.append(profile_id)
+    return available
+
+
 def select_administrative_profile(settings, profile_id, actor, origin):
     profile = profiles(settings).get(profile_id)
     now = datetime.now(UTC)
     if (
         profile is None
         or "principals" in profile
+        or profile.get("kind") == "single_session"
         or actor["user_id"] not in profile["operator_ids"]
         or origin != profile["origin"]
         or not datetime.fromisoformat(profile["valid_from"]) <= now
@@ -322,6 +449,423 @@ def select_administrative_profile(settings, profile_id, actor, origin):
     ):
         raise PermissionError("administrative_profile_authority_refused")
     return profile
+
+
+def execute_single_session_access(
+    service, invocation, hypothesis, bindings, *, execution_case_id, action_id
+):
+    from beescan.domain.single_session_access import (
+        SingleSessionEvidence,
+        SingleSessionExecution,
+        SingleSessionIntent,
+        evaluate_single_session,
+    )
+
+    from beeagent_module.integrations.beescan.conversation import active_session
+    from beeagent_module.integrations.beescan.dast import _api
+    from beeagent_module.integrations.beescan.detection_runner import (
+        run_detection_provider,
+    )
+    from beeagent_module.integrations.beescan.egress import ManagedEgress
+    from beeagent_module.integrations.beescan.http_runner import verify_resolution
+    from beeagent_module.integrations.beescan.review_source import AssessmentSnapshot
+
+    profile, values = select_profile(
+        invocation.settings,
+        invocation.profile_id,
+        invocation.actor,
+        invocation.task.target,
+    )
+    if (
+        profile.get("kind") != "single_session"
+        or values
+        or "verification_authorization_reference" not in profile
+        or profile.get("verification_request_budget") != 3
+    ):
+        raise PermissionError("single_session_profile_required")
+    transport = invocation.policy.transport
+    config = invocation.settings["beescan"]["investigation"]
+    seconds = min(profile["seconds"], config["timeout_seconds"])
+    identity_binding, own_binding, foreign_binding = (
+        bindings["identity"],
+        bindings["own"],
+        bindings["foreign"],
+    )
+    mismatches = [
+        name
+        for name, valid in (
+            ("action_id", hypothesis.identity == action_id),
+            ("binding_type", all(type(item) is dict for item in bindings.values())),
+            ("identity_case_id", isinstance(identity_binding["case_id"], str)),
+            ("own_case_id", own_binding["case_id"] == invocation.run_id),
+            ("foreign_case_id", foreign_binding["case_id"] == invocation.run_id),
+            ("source_ref", own_binding["source_ref"] == hypothesis.own.source_ref),
+            (
+                "provenance_ref",
+                foreign_binding["source_ref"] == hypothesis.foreign.provenance_ref,
+            ),
+            ("response_id", own_binding["response_id"] == hypothesis.own.response_id),
+            ("endpoint", own_binding["endpoint"] == hypothesis.own.relative_url),
+            (
+                "foreign_endpoint",
+                foreign_binding["endpoint"] == hypothesis.foreign.endpoint_path,
+            ),
+            (
+                "parameter",
+                foreign_binding["parameter"] == hypothesis.foreign.parameter_name,
+            ),
+            ("object_ref", own_binding["object_ref"] == hypothesis.own.object_ref),
+            (
+                "candidate_ref",
+                foreign_binding["candidate_ref"] == hypothesis.foreign.candidate_ref,
+            ),
+            ("own_session_id", own_binding["session_id"] == hypothesis.own.session_id),
+            (
+                "foreign_session_id",
+                foreign_binding["session_id"] == hypothesis.foreign.session_id,
+            ),
+            (
+                "source_sha256",
+                all(
+                    isinstance(item.get("source_sha256"), str)
+                    for item in bindings.values()
+                ),
+            ),
+        )
+        if not valid
+    ]
+    if mismatches:
+        api = _api(service.storage, execution_case_id, service.logger)
+        _persist(api, "single_session_binding_diagnostic.json", {"fields": mismatches})
+        raise PermissionError("single_session_binding_changed")
+    intent = SingleSessionIntent(
+        invocation.case_id,
+        transport.target_id,
+        transport.scope_id,
+        transport.mission_id,
+        invocation.actor["user_id"],
+        profile["principal_id"],
+        profile["profile_id"],
+        own_binding["endpoint"],
+        foreign_binding["endpoint"],
+        profile["verification_authorization_reference"],
+        profile["authorization_reference"],
+        datetime.fromisoformat(profile["expires_at"]),
+    )
+    api = _api(service.storage, execution_case_id, service.logger)
+    invocation.bind(api, execution_case_id)
+    session = ManagedEgress(
+        transport, artifacts=api, assessment_run_id=execution_case_id, seconds=seconds
+    )
+    evidence, count, exact, failure, failure_stage = [], 0, True, None, None
+
+    def authorize():
+        from beeagent_module.integrations.beescan.web import _read_owned
+
+        invocation.verify()
+        current, current_values = select_profile(
+            service.reload_settings(),
+            invocation.profile_id,
+            invocation.actor,
+            invocation.task.target,
+        )
+        if (
+            current != profile
+            or current_values
+            or current.get("verification_request_budget") != 3
+        ):
+            raise PermissionError("single_session_authority_changed")
+        snapshot = AssessmentSnapshot(service.storage)
+        current_owner = _read_owned(
+            service.storage, invocation.settings, invocation.run_id, invocation.actor
+        )
+        for binding in bindings.values():
+            source_owner = _read_owned(
+                service.storage,
+                invocation.settings,
+                binding["source_run_id"],
+                invocation.actor,
+            )
+            if (
+                source_owner.get("case_id") != binding["case_id"]
+                or source_owner.get("parent_case_id")
+                != current_owner.get("parent_case_id")
+                or any(
+                    source_owner.get(key) != current_owner.get(key)
+                    for key in (
+                        "principal_id",
+                        "target",
+                        "task_sha256",
+                        "mode",
+                        "authority_sha256",
+                    )
+                )
+            ):
+                raise PermissionError("single_session_source_owner_changed")
+            if binding.get("provenance_kind") == "task":
+                if binding.get("task_sha256") != digest(invocation.task.task):
+                    raise PermissionError("single_session_task_changed")
+                continue
+            source = snapshot.json(binding["source_run_id"], "source.json")
+            if digest(source) != binding["source_sha256"]:
+                raise PermissionError("single_session_source_changed")
+        verify_resolution(transport)
+
+    try:
+        authorize()
+        resolver = active_session.get()
+        if resolver is None or resolver(transport) is None:
+            raise PermissionError("single_session_reprovision_required")
+        session.start()
+        invocation.observe_execution(
+            execution_case_id,
+            "verification",
+            "RUNNING",
+            action_id=action_id,
+            profile=profile["profile_id"],
+        )
+        identity_confirmed = False
+        for slot, binding in (
+            ("identity", identity_binding),
+            ("own", own_binding),
+            ("foreign", foreign_binding),
+        ):
+            failure_stage = slot
+            path = binding["relative_url"]
+            attempted = None
+
+            def on_attempt(value):
+                nonlocal count, exact, attempted
+                attempted = value
+                count += int(value is True)
+                exact = exact and value is not None
+
+            raw = run_detection_provider(
+                transport,
+                reauthorize=authorize,
+                investigation={
+                    "relative_url": path,
+                    "body_bytes_max": config["body_bytes_max"],
+                    "general": True,
+                },
+                on_attempt=on_attempt,
+                deadline=time.monotonic() + seconds,
+                allow_session_denied=slot == "foreign",
+            )
+            capture = _json(raw)
+            if (
+                attempted is not True
+                or capture.get("request_count") != 1
+                or capture.get("relative_url") != path
+                or capture.get("method") != "GET"
+                or capture.get("origin") != profile["origin"]
+            ):
+                raise ValueError("invalid_single_session_capture")
+            body = capture.get("body", "")
+            try:
+                document = json.loads(body) if isinstance(body, str) else None
+            except TypeError, ValueError:
+                document = None
+            html_identity, html_objects = None, ()
+            if capture.get("content_type") in {"text/html", "application/xhtml+xml"}:
+                from beeagent_module.integrations.beescan.access_discovery import (
+                    observe,
+                )
+
+                html_identity, html_objects, _ = observe(
+                    body,
+                    capture["content_type"],
+                    profile["origin"],
+                    path,
+                    {"account_id": profile["principal_id"], "role": "operator"},
+                )
+            complete = capture.get("complete") is True and "skip_reason" not in capture
+            denied = (
+                capture.get("status_code") in {401, 403, 404}
+                or 300 <= capture.get("status_code", 0) < 400
+            )
+            if slot == "identity":
+                identity_confirmed = (
+                    complete
+                    and capture.get("status_code") == 200
+                    and (
+                        _field(document, binding["identity_selector"])
+                        == profile["principal_id"]
+                        or html_identity is not None
+                    )
+                )
+                if not identity_confirmed:
+                    raise PermissionError("single_session_identity_unconfirmed")
+            authenticated = identity_confirmed
+            expected_object = binding.get("object_id")
+            expected_owner = binding.get("owner_id")
+            html_object = next(
+                (
+                    item
+                    for item in html_objects
+                    if item.get("object_selector", item["object_key"])
+                    == binding.get("object_selector")
+                    and str(item["id"]) == str(expected_object)
+                ),
+                None,
+            )
+            object_bound = slot != "identity" and (
+                _field(document, binding["object_selector"]) == expected_object
+                or html_object is not None
+                or slot == "foreign"
+                and denied
+            )
+            owner_bound = slot != "identity" and (
+                _field(document, binding["owner_selector"]) == expected_owner
+                or html_object is not None
+                and html_object["owner_selector"] == binding.get("owner_selector")
+                and str(html_object["owner"]) == str(expected_owner)
+            )
+            foreign_bound = slot != "foreign" or (
+                profile["verification_authorization_reference"]
+                != profile["authorization_reference"]
+                and object_bound
+            )
+            private_match = (
+                slot != "identity"
+                and object_bound
+                and owner_bound
+                and all(
+                    _field(document, field) is not None
+                    for field in binding["private_fields"]
+                )
+            )
+            if html_object is not None:
+                private_match = (
+                    slot != "identity"
+                    and object_bound
+                    and owner_bound
+                    and all(
+                        field in html_object["fields"]
+                        for field in binding["private_fields"]
+                    )
+                )
+            request_sha256 = digest([intent.identity, slot, path, count])
+            response_sha256 = hashlib.sha256(raw).hexdigest()
+            request_id = "ssr-" + request_sha256[:48]
+            response_id = "ssp-" + response_sha256[:48]
+            ref = "sse-" + digest([execution_case_id, response_id])[:48]
+            item = SingleSessionEvidence(
+                intent.identity,
+                slot,
+                request_id,
+                response_id,
+                ref,
+                request_sha256,
+                response_sha256,
+                datetime.now(UTC),
+                authenticated,
+                object_bound,
+                owner_bound,
+                foreign_bound,
+                private_match,
+                denied,
+                complete,
+            )
+            _persist(api, ref + ".json", _plain(item))
+            evidence.append(item)
+    except PermissionError:
+        failure = "REFUSED"
+    except OSError, ValueError:
+        failure = "ERROR"
+    finally:
+        try:
+            session.close()
+        except OSError, ValueError, RuntimeError:
+            failure = "ERROR"
+    lifecycle = AssessmentSnapshot(service.storage).json(
+        execution_case_id, "egress_lifecycle.json"
+    )
+    execution = SingleSessionExecution(
+        tuple(evidence),
+        count,
+        exact,
+        lifecycle.get("cleanup_verified") is True
+        and lifecycle.get("enforcement_verified") is True,
+        failure,
+    )
+    result = evaluate_single_session(intent, execution)
+    source_sha256 = sorted(
+        {
+            item["source_sha256"]
+            for item in bindings.values()
+            if item.get("provenance_kind") != "task"
+        }
+    )
+    _persist(
+        api,
+        "single_session_access.json",
+        {
+            "intent": _plain(intent),
+            "execution": _plain(execution),
+            "action_id": action_id,
+            "failure_stage": failure_stage if failure else None,
+            "source_sha256": source_sha256,
+        },
+    )
+    _persist(
+        api,
+        "single_session_observations.json",
+        [_plain(item) for item in result.observations],
+    )
+    _persist(api, "investigation_result.json", _plain(result))
+    _persist(
+        api,
+        "investigation_status.json",
+        {
+            "run_id": execution_case_id,
+            "case_id": execution_case_id,
+            "parent_case_id": invocation.case_id,
+            "action_id": action_id,
+            "status": result.status,
+            "reason": result.reason,
+            "complete": result.status in {"CANDIDATE", "NO_MATCH"},
+            "request_count": count,
+            "request_count_exact": exact,
+            "evidence_refs": list(result.evidence_refs),
+        },
+    )
+    save_case(
+        api,
+        {
+            "schema_version": 10,
+            "case_id": execution_case_id,
+            "parent_case_id": invocation.case_id,
+            "action_id": action_id,
+            "segments": [execution_case_id],
+            "pending": False,
+            "terminal": True,
+            "status": result.status,
+            "reason": result.reason,
+            "profile_id": profile["profile_id"],
+            "profile_sha256": digest(profile),
+            "source_sha256": source_sha256,
+            "request_count": count,
+            "request_count_exact": exact,
+            "evidence_refs": list(result.evidence_refs),
+        },
+    )
+    invocation.observe_execution(
+        execution_case_id,
+        "verification",
+        "COMPLETED" if result.status in {"CANDIDATE", "NO_MATCH"} else result.status,
+        action_id=action_id,
+    )
+    return {
+        "case_id": execution_case_id,
+        "status": result.status,
+        "reason": result.reason,
+        "failure_stage": failure_stage if failure else None,
+        "execution": execution,
+        "result": result,
+        "request_count": count,
+        "evidence_refs": tuple(item.evidence_ref for item in evidence),
+    }
 
 
 def execute_administrative_access(
@@ -569,6 +1113,111 @@ def execute_administrative_access(
 
 def _plain(value):
     return json.loads(json.dumps(asdict(value), default=lambda v: v.isoformat()))
+
+
+def load_single_session_case(state, snapshot, case_id):
+    if state.get("schema_version") == 10:
+        required = {
+            "schema_version",
+            "case_id",
+            "parent_case_id",
+            "action_id",
+            "segments",
+            "pending",
+            "terminal",
+            "status",
+            "reason",
+            "profile_id",
+            "profile_sha256",
+            "source_sha256",
+            "request_count",
+            "request_count_exact",
+            "evidence_refs",
+        }
+        record = snapshot.json(case_id, "single_session_access.json")
+        result = snapshot.json(case_id, "investigation_result.json")
+        observations = _json(snapshot.read(case_id, "single_session_observations.json"))
+        lifecycle = snapshot.json(case_id, "egress_lifecycle.json")
+        if (
+            set(state) != required
+            or state["case_id"] != case_id
+            or type(state["parent_case_id"]) is not str
+            or type(state["action_id"]) is not str
+            or state["segments"] != [case_id]
+            or state["pending"] is not False
+            or state["terminal"] is not True
+            or state["request_count"] != 3
+            or state["request_count_exact"] is not True
+            or record.get("action_id") != state["action_id"]
+            or record.get("source_sha256") != state["source_sha256"]
+            or record.get("execution", {}).get("request_count") != 3
+            or result.get("status") != state["status"]
+            or result.get("reason") != state["reason"]
+            or result.get("evidence_refs") != state["evidence_refs"]
+            or type(observations) is not list
+            or any(type(item) is not dict for item in observations)
+            or {ref for item in observations for ref in item.get("evidence_refs", [])}
+            - set(state["evidence_refs"])
+            or lifecycle.get("state") != "closed"
+            or lifecycle.get("assessment_run_id") != case_id
+        ):
+            raise ValueError("single_session_checkpoint_changed")
+        for ref in state["evidence_refs"]:
+            snapshot.json(case_id, ref + ".json")
+        snapshot.verify()
+        return state, snapshot
+    required = {
+        "schema_version",
+        "case_id",
+        "segments",
+        "pending",
+        "terminal",
+        "status",
+        "reason",
+        "profile_id",
+        "profile_sha256",
+        "request_count",
+        "request_count_exact",
+        "evidence_refs",
+    }
+    if (
+        set(state) != required
+        or state["case_id"] != case_id
+        or state["segments"] != [case_id]
+        or state["pending"] is not False
+        or state["terminal"] is not True
+        or type(state["request_count"]) is not int
+        or state["request_count"] < 0
+        or type(state["request_count_exact"]) is not bool
+    ):
+        raise ValueError("invalid_single_session_checkpoint")
+    record = snapshot.json(case_id, "single_session_access.json")
+    result = snapshot.json(case_id, "investigation_result.json")
+    observations = _json(snapshot.read(case_id, "single_session_observations.json"))
+    if (
+        record.get("intent", {}).get("profile_id") != state["profile_id"]
+        or record.get("execution", {}).get("request_count") != state["request_count"]
+        or record.get("execution", {}).get("request_count_exact")
+        != state["request_count_exact"]
+        or result.get("status") != state["status"]
+        or result.get("reason") != state["reason"]
+        or result.get("evidence_refs") != state["evidence_refs"]
+        or type(observations) is not list
+        or any(type(item) is not dict for item in observations)
+        or {ref for item in observations for ref in item.get("evidence_refs", [])}
+        - set(state["evidence_refs"])
+    ):
+        raise ValueError("single_session_checkpoint_changed")
+    for ref in state["evidence_refs"]:
+        snapshot.json(case_id, ref + ".json")
+    lifecycle = snapshot.json(case_id, "egress_lifecycle.json")
+    if (
+        lifecycle.get("state") != "closed"
+        or lifecycle.get("assessment_run_id") != case_id
+    ):
+        raise ValueError("single_session_cleanup_changed")
+    snapshot.verify()
+    return state, snapshot
 
 
 def load_administrative_case(state, snapshot, case_id):

@@ -796,6 +796,11 @@ def execute_web_review(service, action, payload, actor):
     try:
         fcntl.flock(runs, fcntl.LOCK_EX | fcntl.LOCK_NB)
         _web_authority(service, settings, actor, mutate=True)
+        from beeagent_module.integrations.beescan.web import _read_owned, _sign
+
+        source_owner = _read_owned(service.storage, settings, payload["case_id"], actor)
+        parent_case = source_owner.get("parent_case_id") or payload["case_id"]
+        service.ensure_case_not_deleting(parent_case)
         binding = {
             "case_id": payload["case_id"],
             "finding_id": payload["finding_id"],
@@ -855,6 +860,43 @@ def execute_web_review(service, action, payload, actor):
             review = _web_review_type(source, disposition, basis, host)
             claim = "he-" + evidence_digest[:48]
             if evidence:
+                try:
+                    os.stat(claim, dir_fd=runs, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    raise ValueError("independent_evidence_already_used")
+                intent_name = ".he-intent-" + evidence_digest + ".json"
+                intent = {
+                    "case_id": parent_case,
+                    "source_case_id": payload["case_id"],
+                    "principal_id": reviewer,
+                    "review_id": review_id,
+                    "finding_id": payload["finding_id"],
+                    "evidence_sha256": evidence_digest,
+                    "claim": claim,
+                }
+                encoded = _json_text(
+                    {"value": intent, "signature": _sign(settings, intent)}
+                ).encode()
+                descriptor = os.open(
+                    intent_name,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                    0o600,
+                    dir_fd=runs,
+                )
+                with os.fdopen(descriptor, "wb") as stream:
+                    stream.write(encoded)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.fsync(runs)
+                if (
+                    read_regular(
+                        intent_name, limit=131072, dir_fd=runs, owner_uid=os.getuid()
+                    )
+                    != encoded
+                ):
+                    raise PermissionError("human_evidence_intent_changed")
                 os.mkdir(claim, mode=0o700, dir_fd=runs)
                 claim_fd = open_child(runs, claim, private=True)
                 try:
@@ -984,9 +1026,14 @@ def inspect_web_reports(
 
     settings = deepcopy(service.reload_settings())
     _web_authority(service, settings, actor)
-    source, snapshot = load_web_dast(service, settings, case_id, finding_id, actor)
     review_id = _web_review_id(case_id, finding_id)
     result = {"review_id": None, "review_disposition": "candidate", "reports": []}
+    try:
+        source, snapshot = load_web_dast(service, settings, case_id, finding_id, actor)
+    except ValueError as error:
+        if str(error) != "original_multifamily_candidate_required":
+            raise
+        return result
     try:
         review = _load_web_review(service, settings, actor, source, snapshot)
     except FileNotFoundError:

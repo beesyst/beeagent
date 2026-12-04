@@ -150,6 +150,7 @@ def validate_investigation_settings(
             "trusted_local_enabled",
             "adaptive",
             "web",
+            "login_bootstrap",
         }
         != {"enabled", "approval", *limits}
         or type(config["enabled"]) is not bool
@@ -157,6 +158,35 @@ def validate_investigation_settings(
         or type(config.get("trusted_local_enabled", False)) is not bool
     ):
         raise RuntimeError("Invalid beescan.investigation settings")
+    if "login_bootstrap" in config:
+        login_bootstrap = config["login_bootstrap"]
+        if (
+            type(login_bootstrap) is not dict
+            or "enabled" not in login_bootstrap
+            or set(login_bootstrap)
+            - {
+                "enabled",
+                "id_trusted",
+                "post_approvals",
+                "target_post_approvals",
+                "engagement_grants",
+            }
+            or type(login_bootstrap["enabled"]) is not bool
+        ):
+            raise RuntimeError("Invalid beescan.investigation.login_bootstrap settings")
+        if login_bootstrap["enabled"]:
+            try:
+                from beeagent_module.integrations.beescan.login_bootstrap import (
+                    validate_post_approvals,
+                    validate_trusted_operator,
+                )
+
+                validate_post_approvals(login_bootstrap)
+                validate_trusted_operator(settings, login_bootstrap)
+            except ValueError, TypeError, KeyError, ImportError:
+                raise RuntimeError(
+                    "Invalid beescan.investigation.login_bootstrap settings"
+                ) from None
     for key, (low, high) in limits.items():
         if type(config[key]) is not int or not low <= config[key] <= high:
             raise RuntimeError("Invalid beescan.investigation limits")
@@ -819,6 +849,8 @@ def _load_domain(*, local_lab=False, policy=None, local_context=None):
     if local_lab is True or editable_local:
         if type(policy) is not InvestigationPolicy:
             raise PermissionError("local_laboratory_not_approved")
+        if policy.transport is None:
+            raise PermissionError("local_laboratory_not_approved")
         if editable_local:
             from beeagent_module.integrations.beescan.local_cli import _LocalRun
             from beeagent_module.integrations.beescan.web import _WebInvocation
@@ -841,9 +873,11 @@ def _load_domain(*, local_lab=False, policy=None, local_context=None):
     if editable_local or (
         local_lab is True and type(source) is dict and "git" not in source
     ):
-        expected = Path("/home/bee/Pro/beescan")
+        expected_path = project_file.parent.parent / "beescan"
+        expected = expected_path.resolve()
         if (
             source != {"path": "../beescan", "editable": True}
+            or expected_path.is_symlink()
             or (project_file.parent / source["path"]).resolve() != expected
         ):
             raise ImportError("local_editable_dependency_unavailable")
@@ -1209,6 +1243,41 @@ def _publish_investigation_result(
     return output
 
 
+_EXPLICIT_TASK_IDENTIFIER_RE = re.compile(
+    r"(?i)\bfor\s+(?:the\s+)?(?:user|account)(?:\s+id)?\s+"
+    r"([A-Za-z0-9_.-]{1,128})\b"
+    r"|\b(?:user|account)\s+id\s+([A-Za-z0-9_.-]{1,128})\b"
+)
+_TASK_IDENTIFIER_STOPWORDS = frozenset(
+    {
+        "page",
+        "pages",
+        "using",
+        "id",
+        "ids",
+        "name",
+        "names",
+        "details",
+        "account",
+        "accounts",
+        "user",
+        "users",
+    }
+)
+
+
+def _explicit_task_identifiers(task, principal_id):
+    candidates = set()
+    for first, second in _EXPLICIT_TASK_IDENTIFIER_RE.findall(task):
+        value = first or second
+        if value.casefold() in _TASK_IDENTIFIER_STOPWORDS:
+            continue
+        if value == principal_id:
+            continue
+        candidates.add(value)
+    return candidates
+
+
 def is_multi_family_task(value):
     from beescan.domain.debug_disclosure import TransientText
     from beescan.domain.general_investigation import multi_family_objective
@@ -1230,6 +1299,7 @@ def execute_investigation(
     adaptive=False,
     resume_case_id=None,
     general=False,
+    multifamily=False,
 ):
     from beeagent_module.integrations.beescan.assessment import _write_report
     from beeagent_module.integrations.beescan.detection import _persist
@@ -1320,6 +1390,8 @@ def execute_investigation(
     debug_domain = sensitive = None
     transient_content: dict[str, Any] = {}
     source_key = os.urandom(32)
+    transient_query_sources: dict[str, Any] = {}
+    redacted_query_redirects: set[str] = set()
     publication_snapshot = case_snapshot = None
     case = case_domain = case_artifacts = case_lock = None
     case_history = []
@@ -1333,13 +1405,19 @@ def execute_investigation(
     redirect_resources = []
     from beeagent_module.integrations.beescan.discovery_dast import discovery_selected
 
-    multifamily = general and task is not None and is_multi_family_task(task.task)
+    multifamily = bool(
+        multifamily or general and task is not None and is_multi_family_task(task.task)
+    )
     integrated = general and (discovery_selected(settings) or multifamily)
     verification_outcomes = []
     assessments = []
     access_children = []
     discovery_egress_runs = []
     verification_entries = {}
+    single_session_objects = []
+    single_session_sources = {}
+    single_session_bindings = {}
+    single_session_identity = False
     prior_case_metrics = {}
     prior_active_count = 0
     assessment_state = None
@@ -1382,6 +1460,7 @@ def execute_investigation(
             "complete": True,
             "request_count": 1,
             "evidence_refs": list(facts.evidence_refs),
+            "observed_at": datetime.now(UTC).isoformat(),
         }
         _persist(child, "capture_status.json", child_status)
         if (
@@ -1487,11 +1566,17 @@ def execute_investigation(
             _persist(artifacts, "investigation_status.json", status)
 
         begin = time.monotonic()
+        wire_url = selected.relative_url
+        if general and integrated and "?" in wire_url:
+            source = transient_query_sources.get(wire_url)
+            if source is None:
+                raise PermissionError("transient_query_source_unavailable")
+            wire_url = source.reveal_to_host()
         raw = run_detection_provider(
             current_policy.transport,
             reauthorize=lambda: (reauthorize(), authorize(resolve=True)),
             investigation={
-                "relative_url": selected.relative_url,
+                "relative_url": wire_url,
                 "body_bytes_max": config["body_bytes_max"],
                 **({"general": True} if general else {}),
             },
@@ -1502,6 +1587,15 @@ def execute_investigation(
             raise ValueError("request_count_unverified")
         authorize()
         captured = _json(raw)
+        authenticated_capture = captured
+        if wire_url != selected.relative_url:
+            if type(captured) is not dict or captured.get("relative_url") != wire_url:
+                raise ValueError("invalid_investigation_capture")
+            captured = {**captured, "relative_url": selected.relative_url}
+            if "redirect_location" in captured:
+                if captured["redirect_location"] is not None:
+                    redacted_query_redirects.add(selected.relative_url)
+                captured["redirect_location"] = None
         if general and (
             set(captured)
             == {
@@ -1625,7 +1719,7 @@ def execute_investigation(
                                 "request_id": selected.request_id,
                                 "response_id": response_id,
                                 "evidence_ref": evidence_ref,
-                                "capture": captured,
+                                "capture": authenticated_capture,
                             },
                             sort_keys=True,
                             ensure_ascii=True,
@@ -1825,7 +1919,14 @@ def execute_investigation(
                 "access": access_children,
                 "outcomes": [asdict(item) for item in verification_outcomes],
                 "findings": assessment_findings,
-                "status": status["status"],
+                "status": "PARTIAL"
+                if (
+                    status["status"] not in {"ERROR", "REFUSED", "TIMEOUT", "PARTIAL"}
+                    and any(
+                        item["pending"] for item in (*assessments, *access_children)
+                    )
+                )
+                else status["status"],
                 "metrics": {
                     **metrics,
                     "request_count": metrics["request_count"] + active_count,
@@ -1863,7 +1964,18 @@ def execute_investigation(
             case_artifacts,
             "case_report.md",
             "# General investigation\n\n```json\n"
-            + json.dumps(state, indent=2)
+            + json.dumps(
+                {
+                    "case_id": state["case_id"],
+                    "schema_version": state["schema_version"],
+                    "status": state["status"],
+                    "pending": state["pending"],
+                    "request_count": metrics["request_count"],
+                    "request_count_exact": metrics["request_count_exact"],
+                },
+                indent=2,
+                sort_keys=True,
+            )
             + "\n```\n",
         )
 
@@ -1876,7 +1988,9 @@ def execute_investigation(
         nonlocal assessment_findings, session
         from beescan.capabilities.catalog import (
             ACCESS_CONTROL_GET,
+            ACCESS_CONTROL_SINGLE_SESSION_GET,
             TRAVERSAL_NONRECURSIVE,
+            TRAVERSAL_START_PREFIX,
             Capability,
             EffortMode,
             ToolCatalog,
@@ -1921,6 +2035,13 @@ def execute_investigation(
             and web_invocation.profile.get("discovery")
             else None
         )
+        single_session_profile = (
+            web_invocation.profile
+            if web_invocation is not None
+            and web_invocation.profile
+            and web_invocation.profile.get("kind") == "single_session"
+            else None
+        )
         catalog = ToolCatalog(
             (
                 Capability("web.dast", "Governed traversal"),
@@ -1930,10 +2051,15 @@ def execute_investigation(
                 ToolDefinition("zap", ("web.dast",), "2.17.0"),
                 ToolDefinition("host-web-capture", ("web.access_control",), "1"),
             ),
-            (TRAVERSAL_NONRECURSIVE, ACCESS_CONTROL_GET),
+            (
+                TRAVERSAL_START_PREFIX,
+                TRAVERSAL_NONRECURSIVE,
+                ACCESS_CONTROL_GET,
+                ACCESS_CONTROL_SINGLE_SESSION_GET,
+            ),
         )
 
-        def defer_verification(decision, reason):
+        def defer_verification(decision, reason, budget_plan=None):
             source = decision.source
             if decision.family == "path_traversal":
                 record = {
@@ -1948,6 +2074,9 @@ def execute_investigation(
                     ),
                     "deferred": reason,
                 }
+                if budget_plan is not None:
+                    record["budget_plan"] = budget_plan
+                    status["verification_budget_plan"] = dict(budget_plan)
                 refs = source.entry.evidence_refs
                 assessments.append(record)
             else:
@@ -1983,7 +2112,7 @@ def execute_investigation(
                 if record["pending"] or record.get("deferred"):
                     continue
                 child = snapshot.json(record["run_id"], "case.json")["state"]
-                if child.get("schema_version") == 8:
+                if child.get("schema_version") in {8, 10}:
                     continue
                 inspected_access_paths.update(
                     item["relative_url"]
@@ -2004,23 +2133,50 @@ def execute_investigation(
                         capability
                         for capability, enabled in (
                             ("web.dast", active_policy is not None),
-                            ("web.access_control", access_profile is not None),
+                            (
+                                "web.access_control",
+                                access_profile is not None
+                                or single_session_profile is not None,
+                            ),
                         )
                         if enabled
                     ),
-                    available_profiles=tuple(
-                        profile
-                        for profile in (
-                            active_policy.profile if active_policy else None,
-                            ACCESS_CONTROL_GET.profile_id if access_profile else None,
-                        )
-                        if profile is not None
+                    available_profiles=(
+                        (active_policy.allowed_profiles or (active_policy.profile,))
+                        if active_policy
+                        else ()
+                    )
+                    + ((ACCESS_CONTROL_GET.profile_id,) if access_profile else ())
+                    + (
+                        (ACCESS_CONTROL_SINGLE_SESSION_GET.profile_id,)
+                        if single_session_profile
+                        else ()
                     ),
                     mode=mode,
                     outcomes=tuple(verification_outcomes),
+                    single_session_objects=(
+                        tuple(single_session_objects) if single_session_identity else ()
+                    ),
+                    expectation=(
+                        "owned_private"
+                        if single_session_profile is not None
+                        else "unknown"
+                    ),
+                    expectation_ref=(
+                        single_session_profile["authorization_reference"]
+                        if single_session_profile is not None
+                        else None
+                    ),
                     access_profile_id=access_profile,
                     inspected_access_paths=tuple(sorted(inspected_access_paths)),
-                    selectable_entries=tuple(verification_entries),
+                    selectable_entries=(
+                        tuple(
+                            entry
+                            for entry in verification_entries
+                            if entry.relation in {"image", "form"}
+                        )
+                        or tuple(verification_entries)
+                    ),
                     at=datetime.now(UTC),
                 )
             except ValueError as error:
@@ -2048,6 +2204,192 @@ def execute_investigation(
                     )
                 )
                 continue
+            if decision.reason == "authenticated_single_session_ownership":
+                bindings = tuple(
+                    single_session_sources.get(source_ref)
+                    for source_ref in {
+                        decision.source.own.source_ref,
+                        single_session_bindings.get("identity", {}).get("source_ref"),
+                    }
+                )
+                if None in bindings:
+                    raise PermissionError("single_session_source_unavailable")
+                transient = {
+                    "identity": single_session_bindings.get("identity"),
+                    "own": single_session_bindings.get(decision.source.own.object_ref),
+                    "foreign": single_session_bindings.get(
+                        decision.source.foreign.candidate_ref
+                    ),
+                }
+                if any(value is None for value in transient.values()):
+                    raise PermissionError("single_session_binding_unavailable")
+                source_digests = sorted(
+                    {
+                        binding["source_sha256"]
+                        for binding in transient.values()
+                        if binding is not None
+                        and binding.get("provenance_kind") != "task"
+                    }
+                )
+                source_projection = json.loads(json.dumps(asdict(decision.source)))
+                hypothesis_sha256 = digest(source_projection)
+                refs = tuple(
+                    sorted(
+                        {
+                            ref
+                            for binding in bindings
+                            if binding is not None
+                            for ref in binding["evidence_refs"]
+                        }
+                    )
+                )
+                if (
+                    single_session_profile is None
+                    or single_session_profile.get("verification_request_budget") != 3
+                    or not single_session_profile.get(
+                        "verification_authorization_reference"
+                    )
+                ):
+                    access_children.append(
+                        {
+                            "action_id": decision.action_id,
+                            "source_digests": source_digests,
+                            "source": source_projection,
+                            "hypothesis_sha256": hypothesis_sha256,
+                            "reason": "verification_authority_required",
+                            "run_id": None,
+                            "pending": False,
+                            "request_count": 0,
+                            "evidence_refs": list(refs),
+                            "step_count": 0,
+                            "kind": "single_session",
+                        }
+                    )
+                    verification_outcomes.append(
+                        VerificationOutcome(
+                            decision.family, decision.action_id, "REFUSED", refs
+                        )
+                    )
+                    status.update(
+                        reason="verification_authority_required",
+                        stop_reason="verification_authority_required",
+                    )
+                    return
+                remaining = (
+                    config["adaptive"]["max_requests"]
+                    - prior_case_metrics.get("request_count", 0)
+                    - status["request_count"]
+                )
+                seconds = math.floor(current_deadline - time.monotonic())
+                if remaining < 3 or seconds < 1:
+                    reason = (
+                        "request_budget_exhausted"
+                        if remaining < 3
+                        else "time_budget_exhausted"
+                    )
+                    access_children.append(
+                        {
+                            "action_id": decision.action_id,
+                            "source_digests": source_digests,
+                            "source": source_projection,
+                            "hypothesis_sha256": hypothesis_sha256,
+                            "reason": reason,
+                            "run_id": None,
+                            "pending": False,
+                            "request_count": 0,
+                            "evidence_refs": list(refs),
+                            "step_count": 0,
+                            "kind": "single_session",
+                        }
+                    )
+                    verification_outcomes.append(
+                        VerificationOutcome(
+                            decision.family,
+                            decision.action_id,
+                            "PARTIAL",
+                            refs,
+                            reason=reason,
+                        )
+                    )
+                    status.update(
+                        reason=reason,
+                        stop_reason=reason,
+                    )
+                    return
+                from beeagent_module.integrations.beescan.access_control import (
+                    execute_single_session_access,
+                )
+
+                child_id = generate_run_id("single-session-access")
+                from beeagent_module.integrations.beescan.dast import _api
+
+                if web_invocation is None:
+                    raise PermissionError("web_invocation_refused")
+                web_invocation.bind(
+                    _api(
+                        web_invocation.service.storage,
+                        child_id,
+                        web_invocation.service.logger,
+                    ),
+                    child_id,
+                )
+                record = {
+                    "action_id": decision.action_id,
+                    "source_digests": source_digests,
+                    "source": source_projection,
+                    "hypothesis_sha256": hypothesis_sha256,
+                    "reason": None,
+                    "run_id": child_id,
+                    "pending": True,
+                    "request_count": 0,
+                    "evidence_refs": [],
+                    "step_count": 3,
+                    "kind": "single_session",
+                }
+                access_children.append(record)
+                count_was_exact = status["request_count_exact"]
+                status["request_count_exact"] = False
+                general_checkpoint(pending=True)
+                completed = execute_single_session_access(
+                    web_invocation.service,
+                    web_invocation,
+                    decision.source,
+                    transient,
+                    execution_case_id=child_id,
+                    action_id=decision.action_id,
+                )
+                record.update(
+                    pending=False,
+                    request_count=completed["request_count"],
+                    evidence_refs=list(completed["evidence_refs"]),
+                    reason=completed["reason"],
+                )
+                findings = [_plain(item) for item in completed["result"].findings]
+                refs = completed["evidence_refs"]
+                result_status = completed["status"]
+                child_exact = completed["execution"].request_count_exact
+                execution_reason = completed["reason"]
+                assessment_findings.extend(findings)
+                verification_outcomes.append(
+                    VerificationOutcome(
+                        decision.family,
+                        decision.action_id,
+                        result_status,
+                        refs,
+                        tuple(f["finding_id"] for f in findings),
+                    )
+                )
+                status.update(
+                    request_count=status["request_count"] + record["request_count"],
+                    request_count_exact=count_was_exact and child_exact,
+                    status=result_status,
+                    evidence_refs=sorted(set(status["evidence_refs"]) | set(refs)),
+                )
+                general_checkpoint(pending=True)
+                if result_status in {"REFUSED", "ERROR", "TIMEOUT"}:
+                    status["reason"] = execution_reason
+                    return
+                return
             if (
                 len(verification_case.surfaces) + verification_step_count()
                 >= config["adaptive"]["max_steps"]
@@ -2069,6 +2411,38 @@ def execute_investigation(
             if decision.family == "path_traversal" and seconds < 10:
                 defer_verification(decision, "verification_time_insufficient")
                 return
+            if decision.family == "path_traversal" and decision.source.profile in {
+                "traversal-nonrecursive-v1",
+                "traversal-start-prefix-v1",
+            }:
+                if active_policy is None:
+                    raise PermissionError("web_dast_profile_unsupported")
+                from beeagent_module.integrations.beescan.dast_budget import (
+                    traversal_budget_plan,
+                )
+
+                action = decision.source
+                if action.entry not in verification_entries:
+                    raise PermissionError("transient_verification_source_unavailable")
+                entry = verification_entries[action.entry].reveal_to_host()
+                plan = traversal_budget_plan(
+                    entry,
+                    active_policy.request_budget,
+                    remaining,
+                    remaining,
+                    profile=action.profile,
+                )
+                if not plan["sufficient"]:
+                    defer_verification(
+                        decision,
+                        "request_budget_exhausted",
+                        {
+                            **plan,
+                            "approval_budget": active_policy.request_budget,
+                            "remaining_budget": remaining,
+                        },
+                    )
+                    return
             authorize(resolve=True)
             close_egress()
             authorize(resolve=True)
@@ -2093,9 +2467,9 @@ def execute_investigation(
                     ),
                 }
                 assessments.append(record)
-                general_checkpoint(pending=True)
                 count_was_exact = status["request_count_exact"]
                 status["request_count_exact"] = False
+                general_checkpoint(pending=True)
                 _persist(artifacts, "investigation_status.json", status)
                 child = execute_dast_investigation(
                     task=current_task,
@@ -2150,9 +2524,9 @@ def execute_investigation(
                         "kind": "administrative",
                     }
                     access_children.append(record)
-                    general_checkpoint(pending=True)
                     count_was_exact = status["request_count_exact"]
                     status["request_count_exact"] = False
+                    general_checkpoint(pending=True)
                     completed = execute_administrative_access(
                         web_invocation.service,
                         web_invocation,
@@ -2187,9 +2561,9 @@ def execute_investigation(
                         "step_count": 0,
                     }
                     access_children.append(record)
-                    general_checkpoint(pending=True)
                     count_was_exact = status["request_count_exact"]
                     status["request_count_exact"] = False
+                    general_checkpoint(pending=True)
                     execute_discovery(
                         web_invocation.service,
                         web_invocation,
@@ -2248,6 +2622,7 @@ def execute_investigation(
     def run_general():
         nonlocal intent, general_case, session, sensitive, ai_calls, ai_profile
         nonlocal assessment_state, assessment_findings, candidate_target
+        nonlocal single_session_identity
         import importlib
 
         from beescan.capabilities.catalog import Capability, ToolCatalog, ToolDefinition
@@ -2261,11 +2636,14 @@ def execute_investigation(
         current_deadline = deadline
         current_domain = domain
         if (
-            type(current_task) is not InvestigationTask
+            current_policy is None
+            or type(current_task) is not InvestigationTask
             or type(current_policy) is not InvestigationPolicy
             or type(current_deadline) is not float
             or current_domain is None
         ):
+            raise PermissionError("investigation_not_approved")
+        if current_policy.transport is None:
             raise PermissionError("investigation_not_approved")
 
         def next_action(decision):
@@ -2388,6 +2766,39 @@ def execute_investigation(
             return session
 
         session = open_discovery_egress()
+        binding = None
+        conversation_binding = (
+            getattr(web_invocation, "conversation_binding", None)
+            if web_invocation is not None
+            else None
+        )
+        if web_invocation is not None and conversation_binding:
+            binding = web_invocation.service.conversations.pending_logins.get(
+                conversation_binding[0]
+            )
+        credentials_available = bool(
+            binding
+            and binding.get("run_id") == run_id
+            and binding.get("expires", 0) > time.monotonic()
+        )
+        authenticated_session = bool(
+            web_invocation is not None
+            and conversation_binding
+            and any(kind in conversation_binding[1] for kind in ("bearer", "cookie"))
+        )
+        login_navigation = bool(
+            web_invocation is not None and multifamily and not authenticated_session
+        )
+        status["login_lifecycle"] = {
+            "credentials": "available" if credentials_available else "unavailable",
+            "binding": "matched" if credentials_available else "mismatched",
+            "authenticated_session": "available"
+            if authenticated_session
+            else "unavailable",
+            "authentication_navigation": "selected"
+            if login_navigation
+            else "not_selected",
+        }
         if web_invocation is not None:
             web_invocation.observe_execution(
                 run_id, "discovery", "RUNNING", provider="host-web-capture"
@@ -2399,6 +2810,7 @@ def execute_investigation(
                 available_capabilities=(api_domain.CAPABILITY,),
                 at=datetime.now(UTC),
                 continue_verification=multifamily,
+                prioritize_navigation=login_navigation,
                 excluded_relative_urls=tuple(
                     item["relative_url"] for item in skipped_resources
                 ),
@@ -2428,6 +2840,18 @@ def execute_investigation(
                 else status["capture_launch_count"]
             ) >= config["adaptive"]["max_requests"]:
                 status.update(reason="request_budget_exhausted")
+                break
+            if (
+                integrated
+                and "?" in selected.relative_url
+                and selected.relative_url not in transient_query_sources
+            ):
+                status.update(
+                    reason="no_eligible_source",
+                    next_actions=[
+                        "Rediscover the authorized source before continuing; query values are not retained."
+                    ],
+                )
                 break
             general_checkpoint(pending=True)
             facts, count = capture(selected, reauthorize=authorize)
@@ -2467,7 +2891,10 @@ def execute_investigation(
                     {
                         "relative_url": selected.relative_url,
                         "reason": "redirect_destination_refused"
-                        if location is not None
+                        if (
+                            location is not None
+                            or selected.relative_url in redacted_query_redirects
+                        )
                         else "redirect_location_missing",
                     }
                 )
@@ -2488,6 +2915,7 @@ def execute_investigation(
                     available_capabilities=(api_domain.CAPABILITY,),
                     at=datetime.now(UTC),
                     continue_verification=multifamily,
+                    prioritize_navigation=login_navigation,
                     excluded_relative_urls=tuple(
                         item["relative_url"] for item in skipped_resources
                     ),
@@ -2513,6 +2941,28 @@ def execute_investigation(
             persist_source(facts)
             if count != 1 or not verify_source(facts):
                 raise ValueError("unauthenticated_investigation_source")
+            if (
+                web_invocation is not None
+                and config.get("login_bootstrap", {}).get("enabled") is True
+                and facts.content_type in {"text/html", "application/xhtml+xml"}
+                and facts.response_id in transient_content
+            ):
+                web_invocation.service.conversations.observe_login_form(
+                    web_invocation,
+                    facts.request.child_run_id,
+                    digest(snapshot.json(facts.request.child_run_id, "source.json")),
+                    transient_content[facts.response_id].reveal_to_host(),
+                    selected.relative_url,
+                )
+                binding = getattr(web_invocation, "conversation_binding", None)
+                form = (
+                    web_invocation.service.conversations.login_forms.get(binding[0])
+                    if binding
+                    else None
+                )
+                if form and form.get("discovery_run") == run_id:
+                    status.update(reason="login_form_observed")
+                    break
             if redirect_chain:
                 redirect_resources.append(
                     {
@@ -2537,6 +2987,7 @@ def execute_investigation(
                     available_capabilities=(api_domain.CAPABILITY,),
                     at=datetime.now(UTC),
                     continue_verification=multifamily,
+                    prioritize_navigation=login_navigation,
                     excluded_relative_urls=tuple(
                         item["relative_url"] for item in skipped_resources
                     ),
@@ -2565,7 +3016,274 @@ def execute_investigation(
                 selected = intent.request("resource", decision.resource.relative_url)
                 depth = decision.resource.depth
                 continue
-            content = transient_content.pop(facts.response_id)
+            content = transient_content[facts.response_id]
+            if (
+                multifamily
+                and web_invocation is not None
+                and web_invocation.profile is not None
+                and web_invocation.profile.get("kind") == "single_session"
+                and facts.status_code == 200
+            ):
+                from beescan.domain.access_discovery import (
+                    DiscoveredObject,
+                    ForeignCandidate,
+                )
+
+                from beeagent_module.integrations.beescan.access_discovery import (
+                    observe,
+                )
+
+                profile = web_invocation.profile
+                identity, objects, _ = observe(
+                    content.reveal_to_host(),
+                    facts.content_type,
+                    current_policy.transport.origin,
+                    selected.relative_url,
+                    {
+                        "account_id": profile["principal_id"],
+                        "role": "operator",
+                    },
+                )
+                source_ref = (
+                    "source-"
+                    + hmac.digest(
+                        source_key, facts.response_id.encode(), "sha256"
+                    ).hex()[:48]
+                )
+                single_session_sources[source_ref] = {
+                    "run_id": facts.request.child_run_id,
+                    "evidence_refs": facts.evidence_refs,
+                    "source_sha256": digest(
+                        snapshot.json(facts.request.child_run_id, "source.json")
+                    ),
+                }
+                single_session_identity = (
+                    single_session_identity or identity is not None
+                )
+                session_id = (
+                    "session-"
+                    + hmac.digest(
+                        source_key,
+                        (run_id + profile["principal_id"]).encode(),
+                        "sha256",
+                    ).hex()[:48]
+                )
+                if identity is not None:
+                    identity_path, identity_selector, _, identity_value = identity
+                    if identity_value == profile["principal_id"]:
+                        single_session_bindings["identity"] = {
+                            "case_id": general_case.case_id,
+                            "source_ref": source_ref,
+                            "response_id": facts.response_id,
+                            "source_run_id": facts.request.child_run_id,
+                            "source_sha256": single_session_sources[source_ref][
+                                "source_sha256"
+                            ],
+                            "relative_url": identity_path,
+                            "identity_selector": identity_selector,
+                        }
+                task_candidates = _explicit_task_identifiers(
+                    current_task["task"], profile["principal_id"]
+                )
+                for record in objects:
+                    if len(single_session_objects) >= 64:
+                        break
+                    parsed = urlsplit(record["url"])
+                    if not parsed.query or not record["fields"]:
+                        continue
+                    try:
+                        pairs = parse_qsl(
+                            parsed.query, strict_parsing=True, keep_blank_values=True
+                        )
+                    except ValueError:
+                        continue
+                    for name, value in pairs[:8]:
+                        if len(single_session_objects) >= 64:
+                            break
+                        endpoint = parsed.path
+                        if name != record["object_key"] or value != str(record["id"]):
+                            continue
+                        try:
+                            if record["owner"] == profile["principal_id"]:
+                                if record["visibility"] != "private":
+                                    continue
+                                object_ref = (
+                                    "object-"
+                                    + hmac.digest(
+                                        source_key, str(record["id"]).encode(), "sha256"
+                                    ).hex()[:48]
+                                )
+                                if object_ref in single_session_bindings:
+                                    continue
+                                single_session_objects.append(
+                                    DiscoveredObject(
+                                        general_case.case_id,
+                                        profile["principal_id"],
+                                        session_id,
+                                        source_ref,
+                                        facts.response_id,
+                                        object_ref,
+                                        endpoint,
+                                        "shape-"
+                                        + hmac.digest(
+                                            source_key,
+                                            json.dumps(
+                                                (
+                                                    record["type"],
+                                                    record["object_key"],
+                                                    record["fields"],
+                                                ),
+                                                sort_keys=True,
+                                            ).encode(),
+                                            "sha256",
+                                        ).hex()[:48],
+                                        profile["principal_id"],
+                                        "private",
+                                        True,
+                                        True,
+                                        (name,),
+                                    )
+                                )
+                                single_session_bindings[object_ref] = {
+                                    "case_id": general_case.case_id,
+                                    "session_id": session_id,
+                                    "source_ref": source_ref,
+                                    "response_id": facts.response_id,
+                                    "source_run_id": facts.request.child_run_id,
+                                    "source_sha256": single_session_sources[source_ref][
+                                        "source_sha256"
+                                    ],
+                                    "relative_url": record["url"],
+                                    "endpoint": endpoint,
+                                    "parameter": name,
+                                    "object_ref": object_ref,
+                                    "object_id": record["id"],
+                                    "owner_id": record["owner"],
+                                    "object_selector": record.get(
+                                        "object_selector", record["object_key"]
+                                    ),
+                                    "owner_selector": record["owner_selector"],
+                                    "private_fields": record["fields"],
+                                }
+                                identity_binding = single_session_bindings.get(
+                                    "identity"
+                                )
+                                if len(task_candidates) == 1 and identity_binding:
+                                    candidate_value = next(iter(task_candidates))
+                                    candidate_ref = (
+                                        "candidate-"
+                                        + hmac.digest(
+                                            source_key,
+                                            candidate_value.encode(),
+                                            "sha256",
+                                        ).hex()[:48]
+                                    )
+                                    task_ref = (
+                                        "task-"
+                                        + hmac.digest(
+                                            source_key,
+                                            current_task["task"].encode(),
+                                            "sha256",
+                                        ).hex()[:48]
+                                    )
+                                    foreign = ForeignCandidate(
+                                        general_case.case_id,
+                                        profile["principal_id"],
+                                        session_id,
+                                        "task",
+                                        task_ref,
+                                        candidate_ref,
+                                        endpoint,
+                                        name,
+                                    )
+                                    if not any(
+                                        type(item) is ForeignCandidate
+                                        and item.candidate_ref == foreign.candidate_ref
+                                        and item.endpoint_path == foreign.endpoint_path
+                                        and item.parameter_name
+                                        == foreign.parameter_name
+                                        for item in single_session_objects
+                                    ):
+                                        single_session_objects.append(foreign)
+                                    if candidate_ref not in single_session_bindings:
+                                        foreign_url = (
+                                            endpoint
+                                            + "?"
+                                            + name
+                                            + "="
+                                            + candidate_value
+                                        )
+                                        single_session_bindings[candidate_ref] = {
+                                            **single_session_bindings[object_ref],
+                                            "provenance_kind": "task",
+                                            "task_sha256": digest(current_task["task"]),
+                                            "source_ref": task_ref,
+                                            "relative_url": foreign_url,
+                                            "endpoint": endpoint,
+                                            "parameter": name,
+                                            "candidate_ref": candidate_ref,
+                                            "object_id": candidate_value,
+                                            "owner_id": candidate_value,
+                                            "object_selector": record.get(
+                                                "object_selector", record["object_key"]
+                                            ),
+                                            "owner_selector": record["owner_selector"],
+                                            "private_fields": record["fields"],
+                                            "session_id": session_id,
+                                        }
+                            elif record["owner"] != profile["principal_id"]:
+                                candidate_ref = (
+                                    "candidate-"
+                                    + hmac.digest(
+                                        source_key, str(record["id"]).encode(), "sha256"
+                                    ).hex()[:48]
+                                )
+                                foreign = ForeignCandidate(
+                                    general_case.case_id,
+                                    profile["principal_id"],
+                                    session_id,
+                                    "authenticated_http",
+                                    source_ref,
+                                    candidate_ref,
+                                    endpoint,
+                                    name,
+                                )
+                                if not any(
+                                    type(item) is ForeignCandidate
+                                    and item.principal_id == foreign.principal_id
+                                    and item.session_id == foreign.session_id
+                                    and item.candidate_ref == foreign.candidate_ref
+                                    and item.endpoint_path == foreign.endpoint_path
+                                    and item.parameter_name == foreign.parameter_name
+                                    for item in single_session_objects
+                                ):
+                                    single_session_objects.append(foreign)
+                                if candidate_ref in single_session_bindings:
+                                    continue
+                                single_session_bindings[candidate_ref] = {
+                                    "case_id": general_case.case_id,
+                                    "session_id": session_id,
+                                    "source_ref": source_ref,
+                                    "response_id": facts.response_id,
+                                    "source_run_id": facts.request.child_run_id,
+                                    "source_sha256": single_session_sources[source_ref][
+                                        "source_sha256"
+                                    ],
+                                    "relative_url": record["url"],
+                                    "endpoint": endpoint,
+                                    "parameter": name,
+                                    "candidate_ref": candidate_ref,
+                                    "object_id": record["id"],
+                                    "owner_id": record["owner"],
+                                    "object_selector": record.get(
+                                        "object_selector", record["object_key"]
+                                    ),
+                                    "owner_selector": record["owner_selector"],
+                                    "private_fields": record["fields"],
+                                }
+                        except ValueError:
+                            continue
+            transient_content.pop(facts.response_id)
             observed_entries = ()
             if integrated:
                 from beescan.domain.assessment_selection import observe_entries
@@ -2586,13 +3304,59 @@ def execute_investigation(
                 at=datetime.now(UTC),
             )
             if integrated:
+                from beescan.domain.debug_disclosure import SensitiveValue
+
+                observed_links = {
+                    value.reveal_to_host()
+                    for descriptor, value in observed_entries
+                    if descriptor.relation in {"link", "form"}
+                }
+                safe_resources = []
+                for item in surface.resources:
+                    if "?" not in item.relative_url:
+                        safe_resources.append(item)
+                        continue
+                    if (
+                        item.relative_url not in observed_links
+                        or not read_only_resource(item.relative_url)
+                    ):
+                        continue
+                    parsed = urlsplit(item.relative_url)
+                    pairs = parse_qsl(
+                        parsed.query, strict_parsing=True, keep_blank_values=True
+                    )
+                    token = (
+                        "r"
+                        + hmac.digest(
+                            source_key, item.relative_url.encode("ascii"), "sha256"
+                        ).hex()[:24]
+                    )
+                    alias = (
+                        parsed.path
+                        + "?"
+                        + "&".join(key + "=" + token for key, _ in pairs)
+                    )
+                    try:
+                        if (
+                            api_domain.canonical_resource(
+                                intent.origin, surface.relative_url, alias
+                            )
+                            != alias
+                        ):
+                            continue
+                    except ValueError:
+                        continue
+                    previous = transient_query_sources.get(alias)
+                    if (
+                        previous is not None
+                        and previous.reveal_to_host() != item.relative_url
+                    ):
+                        raise ValueError("query_source_collision")
+                    transient_query_sources[alias] = SensitiveValue(item.relative_url)
+                    safe_resources.append(replace(item, relative_url=alias))
                 surface = replace(
                     surface,
-                    resources=tuple(
-                        item
-                        for item in surface.resources
-                        if "?" not in item.relative_url
-                    ),
+                    resources=tuple(safe_resources),
                 )
                 _persist(
                     records[facts.response_id][1],
@@ -2626,6 +3390,7 @@ def execute_investigation(
             if integrated and not multifamily:
                 from beescan.capabilities.catalog import (
                     TRAVERSAL_NONRECURSIVE,
+                    TRAVERSAL_START_PREFIX,
                     EffortMode,
                 )
                 from beescan.domain.assessment_selection import decide_assessment
@@ -2644,25 +3409,41 @@ def execute_investigation(
                 active_policy.authorize(
                     web_invocation or local_operator, at=datetime.now(UTC)
                 )
-                selected_assessment = decide_assessment(
-                    general_case,
-                    tuple(entry for entry, _ in observed_entries),
-                    TransientText(current_task["task"]),
-                    catalog=ToolCatalog(
-                        (Capability("web.dast", "Governed rule-6 assessment"),),
-                        (ToolDefinition("zap", ("web.dast",), "2.17.0"),),
-                        (TRAVERSAL_NONRECURSIVE,),
-                    ),
-                    available_capabilities=("web.dast",),
-                    profile=active_policy.profile,
-                    available_profiles=(active_policy.profile,),
-                    mode=(
-                        EffortMode(web_invocation.mode)
-                        if web_invocation is not None
-                        else EffortMode.STANDARD
-                    ),
-                    at=datetime.now(UTC),
+                profiles = active_policy.allowed_profiles or (active_policy.profile,)
+                ordered_profiles = tuple(
+                    p
+                    for p in (
+                        "traversal-start-prefix-v1",
+                        "traversal-nonrecursive-v1",
+                        "rule6-v1",
+                    )
+                    if p in profiles
                 )
+                selected_assessment = None
+                for selected_profile in ordered_profiles:
+                    selected_assessment = decide_assessment(
+                        general_case,
+                        tuple(entry for entry, _ in observed_entries),
+                        TransientText(current_task["task"]),
+                        catalog=ToolCatalog(
+                            (Capability("web.dast", "Governed rule-6 assessment"),),
+                            (ToolDefinition("zap", ("web.dast",), "2.17.0"),),
+                            (TRAVERSAL_START_PREFIX, TRAVERSAL_NONRECURSIVE),
+                        ),
+                        available_capabilities=("web.dast",),
+                        profile=selected_profile,
+                        available_profiles=profiles,
+                        mode=(
+                            EffortMode(web_invocation.mode)
+                            if web_invocation is not None
+                            else EffortMode.STANDARD
+                        ),
+                        at=datetime.now(UTC),
+                    )
+                    if selected_assessment.action is not None:
+                        break
+                if selected_assessment is None:
+                    raise PermissionError("web_dast_profile_unsupported")
                 status["assessment_guidance"] = selected_assessment.guidance
                 if selected_assessment.action is not None:
                     action = selected_assessment.action
@@ -2680,6 +3461,32 @@ def execute_investigation(
                     if remaining < 1 or seconds < 10:
                         status.update(reason="request_budget_exhausted", complete=False)
                         break
+                    if action.profile in {
+                        "traversal-nonrecursive-v1",
+                        "traversal-start-prefix-v1",
+                    }:
+                        from beeagent_module.integrations.beescan.dast_budget import (
+                            traversal_budget_plan,
+                        )
+
+                        plan = traversal_budget_plan(
+                            entry.reveal_to_host(),
+                            active_policy.request_budget,
+                            remaining,
+                            remaining,
+                            profile=action.profile,
+                        )
+                        if not plan["sufficient"]:
+                            status.update(
+                                reason="request_budget_exhausted",
+                                complete=False,
+                                verification_budget_plan={
+                                    **plan,
+                                    "approval_budget": active_policy.request_budget,
+                                    "remaining_budget": remaining,
+                                },
+                            )
+                            break
                     assessment_state = {
                         "action": _plain(action),
                         "action_id": action.action_id,
@@ -2691,13 +3498,13 @@ def execute_investigation(
                             snapshot.json(action.entry.source_run_id, "source.json")
                         ),
                     }
+                    status["request_count_exact"] = False
                     general_checkpoint(pending=True)
                     observations = snapshot.json(
                         action.entry.source_run_id, "assessment_observations.json"
                     )
                     if _plain(action.entry) not in observations["entries"]:
                         raise ValueError("assessment_source_changed")
-                    status["request_count_exact"] = False
 
                     def candidate_handoff(target):
                         nonlocal candidate_target
@@ -2755,6 +3562,82 @@ def execute_investigation(
                 verification_entries.update(
                     {descriptor: value for descriptor, value in observed_entries}
                 )
+                if verification_entries and discovery_selected(settings):
+                    from beescan.capabilities.catalog import (
+                        TRAVERSAL_NONRECURSIVE,
+                        TRAVERSAL_START_PREFIX,
+                        EffortMode,
+                    )
+                    from beescan.domain.assessment_selection import decide_assessment
+
+                    from beeagent_module.integrations.beescan.dast import _current
+                    from beeagent_module.integrations.beescan.dast_budget import (
+                        traversal_budget_plan,
+                    )
+
+                    active_policy = _current(settings, web_invocation=web_invocation)
+                    preferred_entries = tuple(
+                        entry
+                        for entry in verification_entries
+                        if entry.relation in {"image", "form"}
+                    )
+                    profiles = active_policy.allowed_profiles or (
+                        active_policy.profile,
+                    )
+                    ordered_profiles = tuple(
+                        p
+                        for p in (
+                            "traversal-start-prefix-v1",
+                            "traversal-nonrecursive-v1",
+                            "rule6-v1",
+                        )
+                        if p in profiles
+                    )
+                    preview = None
+                    for selected_profile in ordered_profiles:
+                        preview = decide_assessment(
+                            general_case,
+                            preferred_entries or tuple(verification_entries),
+                            TransientText(current_task["task"]),
+                            catalog=ToolCatalog(
+                                (Capability("web.dast", "Governed rule-6 assessment"),),
+                                (ToolDefinition("zap", ("web.dast",), "2.17.0"),),
+                                (TRAVERSAL_START_PREFIX, TRAVERSAL_NONRECURSIVE),
+                            ),
+                            available_capabilities=("web.dast",),
+                            profile=selected_profile,
+                            available_profiles=profiles,
+                            mode=EffortMode(web_invocation.mode)
+                            if web_invocation
+                            else EffortMode.STANDARD,
+                            at=datetime.now(UTC),
+                        )
+                        if preview.action is not None:
+                            break
+                    if (
+                        preview is not None
+                        and preview.action is not None
+                        and preview.action.entry.relation in {"image", "form"}
+                        and preview.action.profile
+                        in {
+                            "traversal-nonrecursive-v1",
+                            "traversal-start-prefix-v1",
+                        }
+                    ):
+                        remaining = (
+                            config["adaptive"]["max_requests"]
+                            - prior_case_metrics.get("request_count", 0)
+                            - status["request_count"]
+                        )
+                        plan = traversal_budget_plan(
+                            verification_entries[preview.action.entry].reveal_to_host(),
+                            active_policy.request_budget,
+                            max(0, remaining),
+                            max(0, remaining),
+                            profile=preview.action.profile,
+                        )
+                        if remaining <= plan["required_requests"]:
+                            break
             preference = None
             available_resources = [
                 item
@@ -2764,8 +3647,21 @@ def execute_investigation(
                 and item.depth <= general_case.max_depth
             ][:64]
             available = [item.action_id for item in available_resources]
+            if multifamily and not login_navigation:
+                preferred_resource = next(
+                    (
+                        item
+                        for item in available_resources
+                        if item.relative_url in transient_query_sources
+                    ),
+                    None,
+                )
+                if preferred_resource is not None:
+                    preference = preferred_resource.action_id
             if (
                 ai_calls == 0
+                and preference is None
+                and not login_navigation
                 and not surface.source_disclosure
                 and len(available_resources) > 1
                 and len({item.relation for item in available_resources}) == 1
@@ -2821,6 +3717,7 @@ def execute_investigation(
                     at=datetime.now(UTC),
                     preferred_action_id=preference,
                     continue_verification=multifamily,
+                    prioritize_navigation=login_navigation,
                     excluded_relative_urls=tuple(
                         item["relative_url"] for item in skipped_resources
                     ),
@@ -2833,6 +3730,7 @@ def execute_investigation(
                     available_capabilities=(api_domain.CAPABILITY,),
                     at=datetime.now(UTC),
                     continue_verification=multifamily,
+                    prioritize_navigation=login_navigation,
                     excluded_relative_urls=tuple(
                         item["relative_url"] for item in skipped_resources
                     ),
@@ -2880,7 +3778,11 @@ def execute_investigation(
                 break
             selected = intent.request("resource", decision.resource.relative_url)
             depth = decision.resource.depth
-        if multifamily and status["status"] not in {"REFUSED", "ERROR", "TIMEOUT"}:
+        if (
+            multifamily
+            and status["status"] not in {"REFUSED", "ERROR", "TIMEOUT"}
+            and status["reason"] != "login_form_observed"
+        ):
             run_verifications(current_task, current_deadline)
         close_egress()
         if web_invocation is not None:
@@ -2904,9 +3806,24 @@ def execute_investigation(
             )
             if status["status"] not in {"REFUSED", "ERROR", "TIMEOUT"}:
                 status.update(
-                    status="CANDIDATE" if assessment_findings else "PARTIAL",
+                    status=(
+                        "CANDIDATE"
+                        if assessment_findings
+                        else "NO_MATCH"
+                        if verification_outcomes
+                        and all(
+                            item.status == "NO_MATCH" for item in verification_outcomes
+                        )
+                        else "PARTIAL"
+                    ),
                     complete=(
-                        bool(assessment_findings)
+                        (
+                            bool(assessment_findings)
+                            or all(
+                                outcome.status == "NO_MATCH"
+                                for outcome in verification_outcomes
+                            )
+                        )
                         and status["stop_reason"] == "no_eligible_source"
                         and all(
                             outcome.status in {"CANDIDATE", "NO_MATCH"}

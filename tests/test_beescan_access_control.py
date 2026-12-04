@@ -20,6 +20,98 @@ from tests.test_beescan_web import (
 )
 
 
+def test_login_form_observation_is_bounded_and_source_bound():
+    from hashlib import sha256
+
+    from beeagent_module.integrations.beescan.access_discovery import (
+        observed_login_forms,
+    )
+
+    body = (
+        '<form method="post" action="/session">'
+        '<input name="account"><input type="password" name="pass">'
+        '<input type="hidden" name="csrf" value="one-time">'
+        "</form>"
+    )
+    assert observed_login_forms(body) == [
+        {
+            "action": "/session",
+            "fields": [
+                ("text", "account", ""),
+                ("password", "pass", ""),
+                ("hidden", "csrf", "one-time"),
+            ],
+            "source_sha256": sha256(body.encode()).hexdigest(),
+        }
+    ]
+    assert observed_login_forms(body.replace('name="pass"', 'name="account"')) == []
+    assert observed_login_forms(body.replace('method="post"', 'method="get"')) == []
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        ('<form method="get" action="/session"></form>', "form_method_invalid"),
+        ('<form method="post"></form>', "form_action_invalid"),
+        (
+            '<form method="post" action="/session" enctype="multipart/form-data"></form>',
+            "form_enctype_invalid",
+        ),
+        (
+            '<form method="post" action="/session"><input name="account"><input type="password" name="pass"><input type="file" name="file"></form>',
+            "input_type_unsupported",
+        ),
+        (
+            '<form method="post" action="/session"><input name="account"><input name="other"><input type="password" name="pass"></form>',
+            "credential_cardinality_invalid",
+        ),
+    ],
+)
+def test_login_form_observation_reports_bounded_structure_reason(body, reason):
+    from beeagent_module.integrations.beescan.access_discovery import (
+        observed_login_form_result,
+    )
+
+    forms, actual = observed_login_form_result(body)
+    assert forms == []
+    assert actual == reason
+
+
+def test_login_form_observation_ignores_standard_submit_control():
+    from beeagent_module.integrations.beescan.access_discovery import (
+        observed_login_form_result,
+    )
+
+    forms, result = observed_login_form_result(
+        '<form method="post" action="/session">'
+        '<input name="username"><input type="password" name="password">'
+        '<input type="hidden" name="csrf" value="bounded">'
+        '<input type="submit" value="Sign in"></form>'
+    )
+    assert result == "registered"
+    assert len(forms) == 1
+
+
+def test_login_form_observation_normalizes_username_input_type():
+    from beeagent_module.integrations.beescan.access_discovery import (
+        observed_login_form_result,
+    )
+
+    forms, result = observed_login_form_result(
+        '<form method="post" action="/session">'
+        '<input type="username" name="username">'
+        '<input type="password" name="password">'
+        '<input type="hidden" name="csrf" value="bounded">'
+        '<input type="submit" value="Sign in"></form>'
+    )
+    assert result == "registered"
+    assert forms[0]["fields"] == [
+        ("text", "username", ""),
+        ("password", "password", ""),
+        ("hidden", "csrf", "bounded"),
+    ]
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
@@ -426,6 +518,29 @@ def test_profile_fuzz_refusal(value):
         host.validate_access_settings({"beescan": {"access_control": value}})
 
 
+def test_single_session_profile_is_separate_from_two_principal_contract():
+    now = datetime.now(UTC)
+    profile = {
+        "kind": "single_session",
+        "profile_id": "single-session",
+        "origin": "https://example.test",
+        "operator_ids": ["alice"],
+        "valid_from": (now - timedelta(minutes=1)).isoformat(),
+        "expires_at": (now + timedelta(minutes=1)).isoformat(),
+        "authorization_reference": "authorization",
+        "principal_id": "alice",
+        "request_budget": 1,
+        "seconds": 10,
+        "read_only": True,
+        "local_lab": False,
+    }
+    settings = {"beescan": {"access_control": {"profiles": [profile]}}}
+    selected, credentials = host.select_profile(
+        settings, "single-session", {"user_id": "alice"}, "https://example.test"
+    )
+    assert selected == profile and credentials == []
+
+
 @pytest.mark.parametrize("value", [None, False, 0, [], {}])
 def test_malformed_profile_selection_has_no_fallback(tmp_path, monkeypatch, value):
     _, _, app, target = prepare(tmp_path, monkeypatch)
@@ -663,6 +778,80 @@ def test_autonomous_html_json_links_and_source_limits():
         principal,
     )
     assert identity is None and not objects and links == ["/api", "/read?id=123"]
+    identity, objects, links = observe(
+        '<input name="account_id" value="account-a">'
+        '<input name="visibility" value="private">'
+        '<input name="display_name" value="Alice">'
+        '<a href="/account?id=account-a">Account</a>',
+        "text/html",
+        "https://app.test",
+        "/",
+        principal,
+    )
+    assert identity == ("/", "input[name=account_id]", "", "account-a")
+    assert links == ["/account?id=account-a"]
+    assert objects == [
+        {
+            "url": "/account?id=account-a",
+            "object_key": "id",
+            "object_selector": "input[name=account_id]",
+            "id": "account-a",
+            "owner": "account-a",
+            "owner_selector": "input[name=account_id]",
+            "fields": ("display_name",),
+            "visibility": "private",
+            "type": "account",
+        }
+    ]
+    identity, objects, _ = observe(
+        "<dl><dt>Account ID</dt><dd>account-a</dd>"
+        "<dt>Username</dt><dd>account-a</dd>"
+        "<dt>Visibility</dt><dd>private</dd>"
+        "<dt>Display name</dt><dd>Alice</dd></dl>"
+        '<a href="/account?id=account-a">Account</a>',
+        "text/html",
+        "https://app.test",
+        "/",
+        principal,
+    )
+    assert identity is None and not objects
+    identity, objects, _ = observe(
+        '<input name="account_id" value="account-a">'
+        '<input name="visibility" value="public">'
+        '<input name="display_name" value="Alice">'
+        '<a href="/account?id=account-a">Account</a>',
+        "text/html",
+        "https://app.test",
+        "/",
+        principal,
+    )
+    assert identity == ("/", "input[name=account_id]", "", "account-a")
+    assert not objects
+    identity, objects, links = observe(
+        "<dl><dt>Account ID</dt><dd>account-a</dd>"
+        "<dt>Visibility</dt><dd>private</dd>"
+        "<dt>Display name</dt><dd>Alice</dd></dl>"
+        '<a href="/account?id=account-a">Account</a>',
+        "text/html",
+        "https://app.test",
+        "/",
+        principal,
+    )
+    assert identity == ("/", "dl[dt=account id]", "", "account-a")
+    assert links == ["/account?id=account-a"]
+    assert objects == [
+        {
+            "url": "/account?id=account-a",
+            "object_key": "id",
+            "object_selector": "dl[dt=account id]",
+            "id": "account-a",
+            "owner": "account-a",
+            "owner_selector": "dl[dt=account id]",
+            "fields": ("display_name",),
+            "visibility": "private",
+            "type": "account",
+        }
+    ]
     _, _, links = observe(
         '<link rel="stylesheet" href="/static/app.css"><a href="/api">API</a>',
         "text/html",

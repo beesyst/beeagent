@@ -158,4 +158,6 @@ git diff --check
 
 When relevant, inspect `logs/app.log`, the affected `storage/runs/<run_id>/` artifacts and `storage/interfaces/` durable state. Require consistent run IDs, complete/evidence markers, resource ceilings, lifecycle cleanup and non-sensitive content. Real network/kernel tests live under `integration_tests/` and require their separately approved prerequisites. Do not claim such tests passed just because the regular pytest suite completed.
 
+Run the BS-22 controlled browser acceptance with an installed Playwright Core module and Chrome executable: `BEEAGENT_PLAYWRIGHT_MODULE=/absolute/path/to/playwright-core BEEAGENT_BROWSER_EXECUTABLE=/usr/bin/google-chrome UV_CACHE_DIR=/tmp/beeagent-uv-cache python3 scripts/bs22_browser_gate.py`. The command requires the installed project environment and local managed-egress laboratory prerequisites, fails when the browser test is skipped or fails, prints the detailed evidence path, and writes a redacted summary to `artifacts/bs22-browser-acceptance-summary.json`.
+
 Do not run long production dashboard/history rebuilds merely to validate unrelated code. Never change settings, approvals, secrets, mailbox checkpoints or write-back state as an automatic test repair.

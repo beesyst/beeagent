@@ -236,12 +236,34 @@ def run_detection_provider(
     on_attempt=None,
     deadline=None,
     authentication=None,
+    allow_session_denied=False,
+    authentication_kind="bearer",
+    login_grant=None,
+    on_login_status=None,
 ):
-    authentication_kind = "bearer"
+    if authentication_kind not in {"bearer", "cookie"}:
+        raise ValueError("invalid_authentication_context")
+    if login_grant is not None:
+        from beeagent_module.integrations.beescan.login_bootstrap import LoginGrant
+
+        if (
+            not isinstance(login_grant, LoginGrant)
+            or investigation is None
+            or authentication is not None
+            or http_signals
+            or git_exposure
+            or investigation.get("relative_url") != login_grant.action
+        ):
+            raise PermissionError("login_grant_required")
+        if on_login_status is not None and not callable(on_login_status):
+            raise ValueError("invalid_login_status_callback")
+        login_grant.verify(policy)
     from beeagent_module.integrations.beescan.conversation import active_session
 
     session = active_session.get()
     if session is not None and investigation is not None:
+        if login_grant is not None:
+            raise PermissionError("login_session_ambiguous")
         if authentication is not None:
             raise PermissionError("ambiguous_authentication_context")
         selected = session(policy)
@@ -257,7 +279,11 @@ def run_detection_provider(
         )
     ):
         raise ValueError("invalid_authentication_context")
-    if type(git_exposure) is not bool or (git_exposure and http_signals):
+    if (
+        type(git_exposure) is not bool
+        or type(allow_session_denied) is not bool
+        or (git_exposure and http_signals)
+    ):
         raise ValueError("invalid_capture_selection")
     if investigation is not None and (
         git_exposure
@@ -309,6 +335,8 @@ def run_detection_provider(
     user_fd = _open_namespace(policy.user_namespace, 0x10000000, policy.operator_uid)
     net_fd = None
     auth_fd = None
+    post_fd = None
+    path_fd = None
     try:
         net_fd = _open_namespace(
             policy.network_namespace, 0x40000000, policy.operator_uid
@@ -420,6 +448,35 @@ def run_detection_provider(
                     "/authentication",
                 ]
                 descriptors += (auth_fd,)
+            cookie_path = None
+            if login_grant is not None:
+                post_fd = os.memfd_create(
+                    "beescan-login", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
+                )
+                os.write(post_fd, login_grant.body)
+                os.lseek(post_fd, 0, os.SEEK_SET)
+                fcntl.fcntl(
+                    post_fd,
+                    fcntl.F_ADD_SEALS,
+                    fcntl.F_SEAL_WRITE
+                    | fcntl.F_SEAL_GROW
+                    | fcntl.F_SEAL_SHRINK
+                    | fcntl.F_SEAL_SEAL,
+                )
+                cookie_path = directory / "login-cookie"
+                cookie_path.write_bytes(b"")
+                cookie_path.chmod(0o600)
+                capture_sandbox += [
+                    "--perms",
+                    "0400",
+                    "--ro-bind-data",
+                    str(post_fd),
+                    "/login-body",
+                    "--bind",
+                    str(cookie_path),
+                    "/login-cookie",
+                ]
+                descriptors += (post_fd,)
             if git_exposure:
                 from beescan.domain import git_head_signature
 
@@ -434,6 +491,8 @@ def run_detection_provider(
                     "/git_head_signature.py",
                 ]
             reauthorize()
+            if login_grant is not None:
+                login_grant.consume(policy)
             if session is not None and investigation is not None:
                 session(policy)
             from beeagent_module.integrations.beescan.egress import checkpoint
@@ -451,9 +510,38 @@ def run_detection_provider(
                 config["git_exposure"] = True
             if investigation is not None:
                 config.update(investigation=True, **investigation)
+                if "?" in investigation["relative_url"]:
+                    path_fd = os.memfd_create(
+                        "beescan-path", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
+                    )
+                    os.write(path_fd, investigation["relative_url"].encode("ascii"))
+                    os.lseek(path_fd, 0, os.SEEK_SET)
+                    fcntl.fcntl(
+                        path_fd,
+                        fcntl.F_ADD_SEALS,
+                        fcntl.F_SEAL_WRITE
+                        | fcntl.F_SEAL_GROW
+                        | fcntl.F_SEAL_SHRINK
+                        | fcntl.F_SEAL_SEAL,
+                    )
+                    capture_sandbox += [
+                        "--perms",
+                        "0400",
+                        "--ro-bind-data",
+                        str(path_fd),
+                        "/relative-url",
+                    ]
+                    descriptors += (path_fd,)
+                    config["relative_url"] = "/"
+                    config["relative_url_private"] = True
             if authentication is not None:
                 config["authenticated"] = True
                 config["authentication_kind"] = authentication_kind
+            if login_grant is not None:
+                config["login"] = True
+                config["login_source_path"] = login_grant.source_path
+                config["login_fields"] = login_grant.fields
+                config["login_session_bound"] = login_grant.session_bound
             try:
                 code, raw_capture = run(
                     [
@@ -476,12 +564,16 @@ def run_detection_provider(
                     attempt = None
                     try:
                         raw = read_regular(marker, limit=1, owner_uid=os.getuid())
-                        if raw in {b"0", b"1"}:
-                            attempt = raw == b"1"
+                        if raw in {b"0", b"1", b"2"}:
+                            attempt = int(raw)
+                    except OSError:
+                        pass
                     finally:
                         if not callable(on_attempt):
                             raise ValueError("invalid_capture_selection")
-                        on_attempt(attempt)
+                        if attempt is not None:
+                            for _ in range(attempt):
+                                on_attempt(True)
                     if attempt is None:
                         raise ValueError("request_count_unverified")
             if code == 3:
@@ -512,13 +604,12 @@ def run_detection_provider(
                     ):
                         raise ResponseLengthExceeded(failure["content_length"])
                 raise ValueError("capture_failed")
-            if (
-                session is not None
-                and authentication is not None
-                and investigation is not None
-            ):
+            if authentication is not None and investigation is not None:
                 response = json.loads(raw_capture, object_pairs_hook=_unique_object)
-                if response.get("status_code") in {401, 403}:
+                if (
+                    response.get("status_code") in {401, 403}
+                    and not allow_session_denied
+                ):
                     raise PermissionError("target_session_refused")
                 disclosed = [authentication]
                 if authentication_kind == "cookie":
@@ -530,6 +621,29 @@ def run_detection_provider(
                     value and value in response.get("body", "") for value in disclosed
                 ):
                     raise PermissionError("target_session_disclosed")
+            if login_grant is not None:
+                if cookie_path is None:
+                    raise PermissionError("login_capture_invalid")
+                response = json.loads(raw_capture, object_pairs_hook=_unique_object)
+                if (
+                    response.get("method") != "POST"
+                    or response.get("relative_url") != login_grant.action
+                    or response.get("request_count") != 1
+                    or response.get("origin") != policy.origin
+                    or response.get("connected_ip") != policy.connected_ip
+                ):
+                    raise PermissionError("login_capture_invalid")
+                status = response.get("status_code")
+                if type(status) is not int or not 100 <= status <= 599:
+                    raise PermissionError("login_capture_invalid")
+                if on_login_status is not None:
+                    on_login_status(status)
+                cookie = read_regular(
+                    cookie_path, limit=4096, owner_uid=os.getuid()
+                ).decode("ascii")
+                if not cookie or "\r" in cookie or "\n" in cookie:
+                    raise PermissionError("login_cookie_invalid")
+                return raw_capture, cookie
             if git_exposure or investigation is not None:
                 return raw_capture
             capture = parse_capture(raw_capture, policy, http_signals=http_signals)
@@ -553,6 +667,10 @@ def run_detection_provider(
                 raise ValueError("provider_failed")
             return output, capture
     finally:
+        if path_fd is not None:
+            os.close(path_fd)
+        if post_fd is not None:
+            os.close(post_fd)
         if auth_fd is not None:
             os.close(auth_fd)
         try:

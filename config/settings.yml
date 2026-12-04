@@ -121,8 +121,12 @@ beescan:
   dast:
     enabled: true
     approval: null
+    allowed_profiles: [traversal-nonrecursive-v1, traversal-start-prefix-v1]
   investigation:
     enabled: true
+    login_bootstrap:
+      enabled: true
+      id_trusted: operator
     trusted_local_enabled: true
     local_lab_enabled: false
     approval: null

@@ -4,8 +4,9 @@ import re
 import socket
 import ssl
 import sys
+from html.parser import HTMLParser
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit
 
 RESPONSE_FAILURES = frozenset(
     {
@@ -31,6 +32,153 @@ class ResponseLengthExceeded(ValueError):
     def __init__(self, content_length):
         self.content_length = content_length
         super().__init__("response_length_exceeds_limit")
+
+
+class LoginFormParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.forms = []
+        self.current = None
+
+    def handle_starttag(self, tag, attrs):
+        values = dict(attrs)
+        if tag == "form":
+            if (
+                len(values) == len(attrs)
+                and (values.get("method") or "").lower() == "post"
+                and (
+                    values.get("enctype") or "application/x-www-form-urlencoded"
+                ).lower()
+                == "application/x-www-form-urlencoded"
+                and isinstance(values.get("action"), str)
+                and values["action"]
+            ):
+                self.current = {"action": values["action"], "fields": [], "valid": True}
+            else:
+                self.current = None
+        elif tag == "input" and self.current is not None:
+            name = values.get("name")
+            kind = (values.get("type") or "text").lower()
+            if kind == "username":
+                kind = "text"
+            if kind in {"submit", "reset", "button", "image"}:
+                return
+            value = values.get("value") or ""
+            if (
+                len(values) != len(attrs)
+                or "disabled" in values
+                or not isinstance(name, str)
+                or re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name) is None
+                or kind not in {"text", "email", "password", "hidden"}
+                or len(self.current["fields"]) >= 8
+                or len(value) > 2048
+                or any(ord(char) < 32 or ord(char) > 126 for char in value)
+            ):
+                self.current["valid"] = False
+            else:
+                self.current["fields"].append(
+                    (kind, name, value if kind == "hidden" else "")
+                )
+
+    def handle_endtag(self, tag):
+        if tag != "form" or self.current is None:
+            return
+        fields = self.current["fields"]
+        if (
+            self.current["valid"]
+            and sum(kind in {"text", "email"} for kind, _, _ in fields) == 1
+            and sum(kind == "password" for kind, _, _ in fields) == 1
+            and len({name for _, name, _ in fields}) == len(fields)
+        ):
+            self.forms.append((self.current["action"], fields))
+        self.current = None
+
+
+def _session_form(stream, config, origin):
+    path = config["login_source_path"]
+    request = (
+        f"GET {path} HTTP/1.1\r\nHost: {origin.netloc}\r\n"
+        "Connection: close\r\nAccept: text/html\r\nUser-Agent: BeeAgent-BS2\r\n\r\n"
+    ).encode("ascii")
+    stream.sendall(request)
+    header = bytearray()
+    while not header.endswith(b"\r\n\r\n"):
+        char = stream.recv(1)
+        if not char or len(header) >= 8192:
+            raise ValueError("login_form_session_unavailable")
+        header.extend(char)
+    lines = header.decode("ascii").split("\r\n")
+    status = re.fullmatch(r"HTTP/1\.[01] ([2-5][0-9]{2}) [\x20-\x7e]*", lines[0])
+    if status is None or int(status[1]) != 200:
+        raise ValueError("login_form_session_unavailable")
+    cookies, lengths, types = [], [], []
+    for line in lines[1:-2]:
+        key, sep, value = line.partition(":")
+        if (
+            not sep
+            or not re.fullmatch(r"[A-Za-z0-9-]+", key)
+            or any(ord(char) < 32 or ord(char) > 126 for char in value)
+        ):
+            raise ValueError("login_form_session_unavailable")
+        key = key.lower()
+        if key == "set-cookie":
+            cookies.append(value.strip())
+        elif key == "content-length":
+            lengths.append(value.strip())
+        elif key == "content-type":
+            types.append(value.strip().lower())
+        elif key in {"transfer-encoding", "content-encoding"}:
+            raise ValueError("login_form_session_unavailable")
+    if (
+        len(cookies) > 8
+        or len(lengths) != 1
+        or not lengths[0].isdecimal()
+        or not 1 <= int(lengths[0]) <= 73728
+        or len(types) != 1
+        or not types[0].startswith("text/html")
+    ):
+        raise ValueError("login_form_session_unavailable")
+    body = bytearray()
+    while len(body) < int(lengths[0]):
+        chunk = stream.recv(int(lengths[0]) - len(body))
+        if not chunk:
+            raise ValueError("login_form_session_unavailable")
+        body.extend(chunk)
+    cookie = ""
+    if cookies:
+        pairs = []
+        for item in cookies:
+            parts = [piece.strip() for piece in item.split(";")]
+            pair = parts[0]
+            if not re.fullmatch(
+                r"[A-Za-z0-9_-]{1,80}=[A-Za-z0-9_.~+/%=-]{1,2048}", pair
+            ):
+                raise ValueError("login_form_session_unavailable")
+            for attribute in parts[1:]:
+                name, _, value = attribute.partition("=")
+                if name.lower() == "domain" or name.lower() == "path" and value != "/":
+                    raise ValueError("login_form_session_unavailable")
+            pairs.append(pair)
+        if len({pair.partition("=")[0] for pair in pairs}) != len(pairs):
+            raise ValueError("login_form_session_unavailable")
+        cookie = "; ".join(pairs)
+    parser = LoginFormParser()
+    parser.feed(body.decode("utf-8"))
+    parser.close()
+    if len(parser.forms) != 1:
+        raise ValueError("login_form_session_unavailable")
+    action, fields = parser.forms[0]
+    destination = urlsplit(urljoin(config["origin"] + path, action))
+    if (
+        destination.scheme + "://" + destination.netloc != config["origin"]
+        or destination.query
+        or destination.fragment
+        or destination.path != config["relative_url"]
+        or tuple((kind, name) for kind, name, _ in fields)
+        != tuple(tuple(item) for item in config["login_fields"])
+    ):
+        raise ValueError("login_form_session_unavailable")
+    return cookie, fields
 
 
 def normalized_headers(values, *, https):
@@ -77,6 +225,162 @@ def normalized_headers(values, *, https):
     return result
 
 
+def capture_login(stream, config, path, origin):
+    if config.get("investigation") is not True or config.get("login") is not True:
+        raise ValueError("invalid_login_operation")
+    if config.get("authenticated") is True:
+        raise ValueError("invalid_login_operation")
+    with open("/login-body", "rb") as source:
+        payload = source.read(4097)
+    if not 1 <= len(payload) <= 4096 or any(
+        char < 32 or char > 126 for char in payload
+    ):
+        raise ValueError("invalid_login_body")
+    session_cookie, fields = "", None
+    if config.get("login_session_bound") is True:
+        with open("/attempt", "r+b", buffering=0) as marker:
+            marker.write(b"1")
+            os.fsync(marker.fileno())
+        session_cookie, fields = _session_form(stream, config, origin)
+    try:
+        submitted = dict(parse_qsl(payload.decode("ascii"), strict_parsing=True))
+    except ValueError:
+        raise ValueError("invalid_login_body") from None
+    if fields is not None:
+        values = []
+        for kind, name, value in fields:
+            if kind == "hidden":
+                values.append((name, value))
+            elif name in submitted:
+                values.append((name, submitted[name]))
+            else:
+                raise ValueError("invalid_login_body")
+        payload = urlencode(values).encode("ascii")
+        stream.close()
+        family = socket.AF_INET6 if ":" in config["connected_ip"] else socket.AF_INET
+        connection = socket.socket(family, socket.SOCK_STREAM)
+        connection.settimeout(config["seconds"])
+        connection.connect((config["connected_ip"], config["port"]))
+        if origin.scheme == "https":
+            stream = ssl.create_default_context().wrap_socket(
+                connection, server_hostname=origin.hostname
+            )
+        else:
+            stream = connection
+    request = (
+        (
+            f"POST {path} HTTP/1.1\r\nHost: {origin.netloc}\r\n"
+            "Connection: close\r\nAccept: */*\r\nUser-Agent: BeeAgent-BS2\r\n"
+            "Content-Type: application/x-www-form-urlencoded\r\n"
+        )
+        + (f"Cookie: {session_cookie}\r\n" if session_cookie else "")
+        + (f"Content-Length: {len(payload)}\r\n\r\n")
+    )
+    request = request.encode("ascii") + payload
+    with open("/attempt", "r+b", buffering=0) as marker:
+        marker.write(b"2" if fields is not None else b"1")
+        os.fsync(marker.fileno())
+    try:
+        stream.sendall(request)
+        header = bytearray()
+        while not header.endswith(b"\r\n\r\n"):
+            char = stream.recv(1)
+            if not char or len(header) >= 8192:
+                raise ValueError("incomplete_response_header")
+            header.extend(char)
+        lines = header.decode("ascii").split("\r\n")
+        status = re.fullmatch(r"HTTP/1\.[01] ([2-5][0-9]{2}) [\x20-\x7e]*", lines[0])
+        if status is None:
+            raise ValueError("invalid_response_status")
+        status_code = int(status[1])
+        cookies, locations, lengths = [], [], []
+        for line in lines[1:-2]:
+            key, sep, value = line.partition(":")
+            if (
+                not sep
+                or not re.fullmatch(r"[A-Za-z0-9-]+", key)
+                or any(ord(char) < 32 or ord(char) > 126 for char in value)
+            ):
+                raise ValueError("invalid_response_header")
+            key = key.lower()
+            if key == "set-cookie":
+                cookies.append(value.strip())
+            if key == "location":
+                locations.append(value.strip())
+            if key == "content-length":
+                lengths.append(value.strip())
+            if key in {"transfer-encoding", "content-encoding"}:
+                raise ValueError("unsupported_response_encoding")
+    finally:
+        stream.close()
+    if status_code not in {200, 302, 303}:
+        return {
+            "origin": config["origin"],
+            "connected_ip": config["connected_ip"],
+            "port": config["port"],
+            "method": "POST",
+            "relative_url": path,
+            "request_count": 1,
+            "status_code": status_code,
+            "redirect_location": None,
+            "complete": True,
+        }
+    if (
+        len(cookies) != 1
+        or len(locations) > 1
+        or len(lengths) != 1
+        or not lengths[0].isdecimal()
+        or int(lengths[0]) > 1024
+    ):
+        raise ValueError("invalid_login_response")
+    parts = [piece.strip() for piece in cookies[0].split(";")]
+    pair = parts[0]
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}=[A-Za-z0-9_.~+/%=-]{1,2048}", pair):
+        raise ValueError("invalid_login_cookie")
+    for attribute in parts[1:]:
+        name, _, value = attribute.partition("=")
+        if name.lower() == "domain" or name.lower() == "path" and value != "/":
+            raise ValueError("invalid_login_cookie_scope")
+    location = locations[0] if locations else None
+    if location is not None and location.startswith(("http://", "https://")):
+        parsed = urlsplit(location)
+        if (
+            parsed.scheme != origin.scheme
+            or parsed.netloc != origin.netloc
+            or parsed.fragment
+        ):
+            raise ValueError("redirect_refused")
+        location = (parsed.path or "/") + ("?" + parsed.query if parsed.query else "")
+    if location is not None and (
+        not location.startswith("/")
+        or location.startswith("//")
+        or len(location) > 512
+        or any(
+            char
+            not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./?=&~-"
+            for char in location
+        )
+        or "//" in urlsplit(location).path
+        or any(part in {".", ".."} for part in urlsplit(location).path.split("/"))
+    ):
+        raise ValueError("redirect_refused")
+    with open("/login-cookie", "wb") as destination:
+        destination.write(pair.encode("ascii"))
+        destination.flush()
+        os.fsync(destination.fileno())
+    return {
+        "origin": config["origin"],
+        "connected_ip": config["connected_ip"],
+        "port": config["port"],
+        "method": "POST",
+        "relative_url": path,
+        "request_count": 1,
+        "status_code": status_code,
+        "redirect_location": location,
+        "complete": True,
+    }
+
+
 def capture(config):
     investigation = config.get("investigation", False)
     if type(investigation) is not bool:
@@ -93,6 +397,9 @@ def capture(config):
     path = "/.git/HEAD" if exposure else "/"
     if investigation:
         path = config["relative_url"]
+        if config.get("relative_url_private") is True:
+            with open("/relative-url", "rb") as source:
+                path = source.read(513).decode("ascii")
         if type(path) is not str:
             raise ValueError
         parsed = urlsplit(path)
@@ -122,6 +429,8 @@ def capture(config):
         else:
             stream = connection
         try:
+            if config.get("login") is True:
+                return 0, capture_login(stream, config, path, origin)
             authentication = ""
             if config.get("authenticated") is True:
                 if not investigation:

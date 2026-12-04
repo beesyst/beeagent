@@ -1,8 +1,11 @@
+import hashlib
 import json
 import logging
+import math
 import os
 from collections import Counter
 from datetime import UTC, datetime
+from urllib.parse import urlsplit
 
 from beeagent_module.integrations.beescan.case_state import digest, load_case
 from beeagent_module.integrations.beescan.progress import _REASONS, _count, _identifier
@@ -99,6 +102,9 @@ def _record(run_id, kind, status, *, outcome=None, **fields):
 
 def _dast(snapshot, run_id, action=None):
     from beeagent_module.integrations.beescan.dast import _restore
+    from beeagent_module.integrations.beescan.dast_runner import (
+        verification_fallback_required,
+    )
 
     intent, execution, _, report = _restore(snapshot, run_id)
     elapsed = (execution.ended_at - intent.started_at).total_seconds()
@@ -107,7 +113,59 @@ def _dast(snapshot, run_id, action=None):
     if marker and marker.get("run_id") != run_id:
         raise PermissionError("execution_diagnostics_changed")
     reason = marker.get("reason")
+    mediator = marker.get("mediator_diagnostic")
+    mediator_data = mediator if type(mediator) is dict else {}
+    phases = {
+        "connection_establishment",
+        "tls_handshake",
+        "request_write",
+        "response_headers",
+        "response_body",
+    }
+    categories = {
+        "OSError",
+        "TimeoutError",
+        "ValueError",
+        "TypeError",
+        "ProtocolError",
+        "RemoteProtocolError",
+        "LocalProtocolError",
+    }
+    mediator_phase = (
+        mediator_data.get("phase")
+        if type(mediator_data.get("phase")) is str and mediator_data["phase"] in phases
+        else None
+    )
+    mediator_error = (
+        mediator_data.get("exception_category")
+        if mediator_phase
+        and type(mediator_data.get("exception_category")) is str
+        and mediator_data["exception_category"] in categories
+        else None
+    )
     evidence = snapshot.json(run_id, "dast_evidence.json")
+    facts = evidence.get("verification", [])
+    fallback_budget_exhausted = (
+        intent.profile == "traversal-nonrecursive-v1"
+        and execution.state.value == "budget"
+        and verification_fallback_required(facts)
+    )
+    entry = action["action"]["entry"] if action else {}
+    http_records = [
+        {
+            "status_code": item["status_code"],
+            "request_sha256": item["request_sha256"],
+            "observed_at": item.get("observed_at"),
+            "duration_ms": item.get("duration_ms"),
+        }
+        for item in evidence["requests"][:64]
+        if type(item) is dict
+        and type(item.get("status_code")) is int
+        and 100 <= item["status_code"] <= 599
+        and type(item.get("request_sha256")) is str
+        and len(item["request_sha256"]) == 64
+        and all(c in "0123456789abcdef" for c in item["request_sha256"])
+    ]
     return _record(
         run_id,
         "verification",
@@ -118,6 +176,9 @@ def _dast(snapshot, run_id, action=None):
         provider=intent.provider_id,
         provider_version=intent.provider_version,
         profile=intent.profile,
+        endpoint_path=entry.get("endpoint_path"),
+        parameter_names=entry.get("parameter_names", []),
+        fallback_budget_exhausted=fallback_budget_exhausted,
         started_at=intent.started_at.isoformat(),
         ended_at=execution.ended_at.isoformat(),
         duration_ms=round(elapsed * 1000) if 0 <= elapsed <= 10**9 else None,
@@ -142,13 +203,17 @@ def _dast(snapshot, run_id, action=None):
         ],
         cleanup=execution.cleanup_verified,
         reason=reason if reason in _DAST_DIAGNOSTICS else None,
+        mediator_phase=mediator_phase if mediator_error else None,
+        mediator_error=mediator_error,
+        http_records=http_records,
         evidence_refs=list(report.data["evidence_refs"])[:8],
         artifact="dast_evidence.json",
     )
 
 
 def _discovery(snapshot, state, run_id, marker, *, integrated, verified_child):
-    steps = json.loads(snapshot.read(run_id, "investigation_steps.json"))
+    steps_data = snapshot.read(run_id, "investigation_steps.json")
+    steps = json.loads(steps_data)
     if (
         type(steps) is not list
         or len(steps) > 64
@@ -171,12 +236,69 @@ def _discovery(snapshot, state, run_id, marker, *, integrated, verified_child):
     if (status in _OUTCOMES or verified_child) and not state["pending"]:
         status = "COMPLETED"
     reason = state.get("reason")
+    http_records = []
+    for (source_id, name), raw in list(snapshot.files.items()):
+        if name != "source.json":
+            continue
+        source = json.loads(raw)
+        if source.get("parent_run_id") != run_id:
+            continue
+        facts = source.get("facts", {})
+        request = facts.get("request", {})
+        code = facts.get("status_code")
+        method = request.get("http_method")
+        relative = request.get("relative_url")
+        if (
+            type(code) is not int
+            or not 100 <= code <= 599
+            or method
+            not in {"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+            or type(relative) is not str
+            or len(relative) > 2048
+        ):
+            continue
+        try:
+            path = urlsplit(relative).path
+        except ValueError:
+            continue
+        if not path.startswith("/") or any(ord(c) < 32 for c in path):
+            continue
+        elapsed = facts.get("elapsed_seconds")
+        duration = (
+            round(elapsed * 1000)
+            if type(elapsed) in {int, float}
+            and math.isfinite(elapsed)
+            and 0 <= elapsed <= 10**6
+            else None
+        )
+        marker = snapshot.json(source_id, "capture_status.json")
+        observed_at = marker.get("observed_at")
+        try:
+            if (
+                type(observed_at) is not str
+                or datetime.fromisoformat(observed_at).tzinfo is None
+            ):
+                observed_at = None
+        except ValueError:
+            observed_at = None
+        http_records.append(
+            {
+                "status_code": code,
+                "request_sha256": digest(source),
+                "method": method,
+                "path": path[:512],
+                "duration_ms": duration,
+                "source_run_id": source_id,
+                "observed_at": observed_at,
+            }
+        )
     return _record(
         run_id,
         "discovery",
         status,
         provider="host-web-capture",
         capture_steps=len(steps),
+        http_records=http_records[:64],
         requests=count,
         request_budget=_count(
             marker.get("execution_context", {}).get("effective_request_budget")
@@ -202,6 +324,7 @@ def _discovery(snapshot, state, run_id, marker, *, integrated, verified_child):
         ],
         evidence_refs=list(dict.fromkeys(references))[:8],
         artifact="investigation_steps.json",
+        artifact_sha256=hashlib.sha256(steps_data).hexdigest(),
     )
 
 
@@ -216,7 +339,11 @@ def _access(snapshot, child, run_id, status, *, record=None):
         "COMPLETED" if status in _OUTCOMES else status,
         outcome=status,
         action_id=record["action_id"] if record else child.get("action_id"),
-        source_run_id=record["source"]["source_run_id"] if record else None,
+        source_run_id=(
+            record["source"]["source_run_id"]
+            if record and record.get("kind") != "single_session"
+            else None
+        ),
         profile=child.get("profile_id"),
         requests=_count(metrics.get("request_count"))
         if metrics.get("request_count_exact") is True

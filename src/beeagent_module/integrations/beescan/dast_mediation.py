@@ -6,6 +6,7 @@ import socketserver
 import ssl
 import threading
 import time
+from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 import h11
@@ -203,7 +204,10 @@ class DastMediation:
                 self.seen_targets.add(target)
             self.reserved += 1
         family = socket.AF_INET6 if ":" in self.connected_ip else socket.AF_INET
-        self.failure_diagnostic = {"phase": "connection_establishment", "exception_category": None}
+        self.failure_diagnostic = {
+            "phase": "connection_establishment",
+            "exception_category": None,
+        }
         raw = self.track(
             self.connect()
             if self.connect is not None
@@ -214,14 +218,22 @@ class DastMediation:
             raw.settimeout(self.remaining())
             if self.connect is None:
                 raw.connect((self.connected_ip, self.port))
-            self.failure_diagnostic = {"phase": "tls_handshake", "exception_category": None}
+            self.failure_diagnostic = {
+                "phase": "tls_handshake",
+                "exception_category": None,
+            }
             stream = self.track(
                 self.upstream_tls.wrap_socket(raw, server_hostname=self.hostname)
             )
             protocol = h11.Connection(h11.CLIENT, max_incomplete_event_size=8192)
             self.authorize()
             self.remaining()
-            self.failure_diagnostic = {"phase": "request_write", "exception_category": None}
+            self.failure_diagnostic = {
+                "phase": "request_write",
+                "exception_category": None,
+            }
+            observed_at = datetime.now(UTC).isoformat()
+            request_started = time.monotonic_ns()
             stream.sendall(
                 protocol.send(
                     h11.Request(
@@ -237,7 +249,10 @@ class DastMediation:
                 )
                 + protocol.send(h11.EndOfMessage())
             )
-            self.failure_diagnostic = {"phase": "response_headers", "exception_category": None}
+            self.failure_diagnostic = {
+                "phase": "response_headers",
+                "exception_category": None,
+            }
             response = self.event(protocol, stream, read_size=4096)
             if (
                 not isinstance(response, h11.Response)
@@ -247,7 +262,10 @@ class DastMediation:
             ):
                 raise ValueError("dast_response_status")
             body = bytearray()
-            self.failure_diagnostic = {"phase": "response_body", "exception_category": None}
+            self.failure_diagnostic = {
+                "phase": "response_body",
+                "exception_category": None,
+            }
             while True:
                 event = self.event(protocol, stream, read_size=4096)
                 if isinstance(event, h11.EndOfMessage):
@@ -258,6 +276,7 @@ class DastMediation:
                 ):
                     raise ValueError("dast_response_limit")
                 body.extend(event.data)
+            duration_ms = (time.monotonic_ns() - request_started) // 1_000_000
             with self.lock:
                 self.failure_diagnostic = {"phase": "none", "exception_category": None}
                 if self.observe is not None:
@@ -272,6 +291,8 @@ class DastMediation:
                         ).hexdigest(),
                         "response_sha256": hashlib.sha256(body).hexdigest(),
                         "status_code": response.status_code,
+                        "observed_at": observed_at,
+                        "duration_ms": duration_ms,
                     }
                 )
             return (

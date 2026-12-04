@@ -388,6 +388,48 @@ def authenticated_observations(state, snapshot):
     for record in state["access"][:8]:
         if record["pending"] or record.get("deferred"):
             continue
+        if record.get("kind") == "single_session":
+            if not record.get("run_id"):
+                continue
+            run_id = record["run_id"]
+            child = snapshot.json(run_id, "case.json")["state"]
+            recorded = snapshot.json(run_id, "investigation_result.json").get(
+                "observations"
+            )
+            if type(recorded) is not list or len(recorded) > 3:
+                raise ValueError("single_session_observation_changed")
+            for item in recorded:
+                if type(item) is not dict:
+                    raise ValueError("single_session_observation_changed")
+                refs = item.get("evidence_refs", [])
+                if (
+                    type(refs) is not list
+                    or not refs
+                    or set(refs) - set(child["evidence_refs"])
+                ):
+                    raise ValueError("single_session_observation_changed")
+                observations.append(
+                    {
+                        **source(
+                            {
+                                "relative_url": record["source"]["own"]["relative_url"],
+                                "parameter_names": record["source"]["own"][
+                                    "parameter_names"
+                                ],
+                                "evidence_refs": refs,
+                            }
+                        ),
+                        "run_id": run_id,
+                        "profile": "access-control-single-session-get-v1",
+                        "status": child["status"],
+                        "reason": child["reason"],
+                        "controls_complete": True,
+                        "controls": [],
+                        "evidence_ref": "investigation_result.json",
+                        "missing_control_indexes": [],
+                    }
+                )
+            continue
         run_id = record["run_id"]
         child = snapshot.json(run_id, "case.json")["state"]
         if child.get("schema_version") == 8:

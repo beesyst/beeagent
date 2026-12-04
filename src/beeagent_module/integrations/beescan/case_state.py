@@ -83,6 +83,12 @@ def _load_case(storage_dir, case_id):
         )
 
         return load_administrative_case(state, snapshot, case_id)
+    if type(state.get("schema_version")) is int and state["schema_version"] in {9, 10}:
+        from beeagent_module.integrations.beescan.access_control import (
+            load_single_session_case,
+        )
+
+        return load_single_session_case(state, snapshot, case_id)
     if type(state.get("schema_version")) is int and state["schema_version"] == 6:
         from beeagent_module.integrations.beescan.access_discovery import (
             load_discovery_case,

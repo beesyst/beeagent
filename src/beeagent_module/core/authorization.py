@@ -33,7 +33,7 @@ def has_rop_capability_authority(
 
 
 def _classify_path(path: str) -> tuple[str, str | None]:
-    if path == "/beescan" or path.startswith("/api/beescan/"):
+    if path == "/beescan" or path.startswith(("/api/beescan/", "/beescan/cases/")):
         return "beescan", None
     if path == "/":
         return SURFACE_DASHBOARD, None

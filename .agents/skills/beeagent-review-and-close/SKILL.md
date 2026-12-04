@@ -14,12 +14,12 @@ Use this workflow after implementation is complete and the user has supplied:
 - exact worktree information;
 - expected branch and base branch.
 
-This workflow is read-only.
+This workflow keeps repositories read-only and allows isolated allowlisted test suites through BeeMCP.
 
 Do not:
 
 - modify files;
-- run repository commands;
+- run arbitrary commands;
 - switch branches;
 - create commits;
 - push;
@@ -234,11 +234,11 @@ Follow the instruction and evidence precedence defined in `AGENTS.md`.
 
 The implementation report is supporting evidence, not the source of truth.
 
-BeeMCP cannot execute tests.
+When needed for review, verify the exact `target` and the available allowlisted `suite`, use `start_test_suite` to run it in isolation and collect the result with `get_test_result`. Apply the verification rules in `AGENTS.md`.
 
 When the approved Issue has no dependency change, do not inspect, regenerate, modify or separately validate `uv.lock`. When it explicitly requires a dependency change, inspect only the necessary minimal registry lock diff. Never request, evaluate or treat `uv lock --check` or any dedicated lockfile validation as merge evidence, and do not treat unrelated lock noise as an independent finding.
 
-Treat supplied command output as reported evidence and never claim MCP ran the commands.
+Treat supplied command output as reported evidence and distinguish it from direct BeeMCP test results.
 
 Evaluate every acceptance criterion as:
 
@@ -363,7 +363,7 @@ Then provide:
 
 1. acceptance-criteria coverage;
 2. files reviewed;
-3. supplied verification evidence;
+3. verification evidence;
 4. non-blocking limitations;
 5. reviewed branch;
 6. recommended squash commit;
@@ -371,7 +371,7 @@ Then provide:
 8. merge readiness;
 9. explicit next actions: commit the reviewed changes, push the feature branch, open or update the PR, wait for CI and squash merge after approval.
 
-Do not claim MCP ran tests.
+Report direct BeeMCP test runs by suite and outcome. Label supplied command output as reported evidence.
 
 ### CHANGES REQUIRED
 

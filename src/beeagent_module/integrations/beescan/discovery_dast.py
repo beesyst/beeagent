@@ -46,11 +46,33 @@ class SelectedAssessment:
         self.reauthorize()
         validate_action(self.case, self.action, at=datetime.now(UTC))
         validate_entry_url(self.action, self.entry, origin=policy.transport.origin)
+        if self.action.profile in {
+            "traversal-nonrecursive-v1",
+            "traversal-start-prefix-v1",
+        }:
+            if (
+                type(self.request_budget) is not int
+                or not 1 <= self.request_budget <= 100
+            ):
+                raise PermissionError("discovered_assessment_identity")
+            from beeagent_module.integrations.beescan.dast_budget import (
+                traversal_budget_plan,
+            )
+
+            plan = traversal_budget_plan(
+                self.entry.reveal_to_host(),
+                policy.request_budget,
+                self.request_budget,
+                self.request_budget,
+                profile=self.action.profile,
+            )
+            if not plan["sufficient"]:
+                raise PermissionError("verification_budget_insufficient")
         transport = policy.transport
         intent = self.case.intent
         if (
             policy.entry_selection != "authenticated_discovery"
-            or self.action.profile != policy.profile
+            or self.action.profile not in (policy.allowed_profiles or (policy.profile,))
             or (
                 transport.project_id,
                 transport.scope_id,
@@ -190,10 +212,15 @@ def validate_assessment(
 
     raw = dict(assessment["action"])
     entry = dict(raw["entry"])
+    has_prefix_fact = "initial_parameter_has_directory_prefix" in entry
     entry["evidence_refs"] = tuple(entry["evidence_refs"])
     entry["parameter_names"] = tuple(entry["parameter_names"])
     raw["entry"] = ObservedEntry(**entry)
     action = AssessmentAction(**raw)
+    if action.profile == "traversal-start-prefix-v1" and (
+        not has_prefix_fact or not action.entry.initial_parameter_has_directory_prefix
+    ):
+        raise ValueError("integrated_start_prefix_source_missing")
     if action.entry is None:
         raise ValueError("integrated_source_missing")
     if action.case_id != case_id or action.objective_id != discovery["objective_id"]:
@@ -213,14 +240,13 @@ def validate_assessment(
     observations = snapshot.json(
         action.entry.source_run_id, "assessment_observations.json"
     )
-    from beeagent_module.integrations.beescan.dast import _plain
 
     if (
         assessment["action_id"] != action.action_id
         or assessment["source_sha256"] != digest(record)
         or observations
         != {"source_sha256": digest(record), "entries": observations.get("entries")}
-        or _plain(action.entry) not in observations["entries"]
+        or assessment["action"]["entry"] not in observations["entries"]
         or action.entry.context_id != surface["context_id"]
         or action.entry.source_request_id != surface["request_id"]
         or action.entry.source_run_id != surface["source_run_id"]
@@ -233,7 +259,7 @@ def validate_assessment(
     if pending:
         return action
     intent, execution, _, report = _restore(snapshot, assessment["run_id"])
-    if action.profile == "traversal-nonrecursive-v1":
+    if action.profile in {"traversal-nonrecursive-v1", "traversal-start-prefix-v1"}:
         facts = snapshot.json(assessment["run_id"], "dast_evidence.json")[
             "verification"
         ]
@@ -301,6 +327,7 @@ def load_multifamily_case(state, snapshot, case_id):
         verification_coverage,
         verification_coverage_data,
     )
+    from beescan.domain.models import validate_identifier
 
     from beeagent_module.integrations.beescan.case_state import (
         _load_general_case,
@@ -390,6 +417,7 @@ def load_multifamily_case(state, snapshot, case_id):
     if len(set(identifiers)) != len(identifiers) or len(set(runs)) != len(runs):
         raise ValueError("repeated_multifamily_action")
     accepted = {}
+    pending_actions = {}
     findings = []
     count = discovery["metrics"]["request_count"]
     deferred = {}
@@ -418,9 +446,14 @@ def load_multifamily_case(state, snapshot, case_id):
             action = validate_assessment(
                 record, discovery, state["origin"], snapshot, case_id, pending=True
             )
-            if not state["pending"] or record["request_count"] != 0:
+            if (
+                not state["pending"]
+                or record["request_count"] != 0
+                or record["run_id"] is not None
+                or record["status"] != "PARTIAL"
+            ):
                 raise ValueError("incomplete_multifamily_assessment")
-            accepted[record["action_id"]] = (
+            pending_actions[record["action_id"]] = (
                 "path_traversal",
                 state["status"],
                 action.entry.evidence_refs,
@@ -442,6 +475,168 @@ def load_multifamily_case(state, snapshot, case_id):
     inspected_access_paths = set()
     compared_owner_paths = set()
     for record in state["access"]:
+        if record.get("kind") == "single_session":
+            foreign = record.get("source", {}).get("foreign", {})
+            provenance_kind = foreign.get("provenance_kind")
+            minimum_sources = 1 if provenance_kind == "task" else 2
+            if (
+                set(record)
+                != {
+                    "action_id",
+                    "source_digests",
+                    "source",
+                    "hypothesis_sha256",
+                    "reason",
+                    "run_id",
+                    "pending",
+                    "request_count",
+                    "evidence_refs",
+                    "step_count",
+                    "kind",
+                }
+                or type(record["source_digests"]) is not list
+                or not minimum_sources <= len(record["source_digests"]) <= 3
+                or len(set(record["source_digests"])) != len(record["source_digests"])
+                or record["hypothesis_sha256"] != digest(record["source"])
+                or type(record["evidence_refs"]) is not list
+                or set(record["source_digests"])
+                - {
+                    entry["source"].get("source_sha256")
+                    for entry in discovery["entries"]
+                }
+            ):
+                raise ValueError("invalid_single_session_verification")
+            from beescan.domain.access_discovery import (
+                DiscoveredObject,
+                ForeignCandidate,
+                SingleSessionAccessHypothesis,
+            )
+
+            try:
+                source = record["source"]
+                hypothesis = SingleSessionAccessHypothesis(
+                    DiscoveredObject(
+                        **{
+                            **source["own"],
+                            "parameter_names": tuple(source["own"]["parameter_names"]),
+                        }
+                    ),
+                    ForeignCandidate(**source["foreign"]),
+                    source["expectation"],
+                    source["expectation_ref"],
+                )
+            except KeyError, TypeError, ValueError:
+                raise ValueError("invalid_single_session_hypothesis") from None
+            if hypothesis.identity != record["action_id"]:
+                raise ValueError("single_session_action_changed")
+            if record["pending"] is True:
+                if (
+                    record["run_id"] is None
+                    or record["reason"] is not None
+                    or record["request_count"] != 0
+                    or record["step_count"] != 3
+                    or record["evidence_refs"]
+                ):
+                    raise ValueError("invalid_single_session_verification")
+                owner = snapshot.json(record["run_id"], "web_owner.json")
+                binding = owner.get("binding", {})
+                parent = snapshot.json(case_id, "web_owner.json").get("binding", {})
+                if (
+                    binding.get("run_id") != record["run_id"]
+                    or parent.get("run_id") != case_id
+                    or binding.get("case_id") != parent.get("case_id")
+                    or any(
+                        not isinstance(parent.get(key), str)
+                        or binding.get(key) != parent[key]
+                        for key in (
+                            "principal_id",
+                            "target",
+                            "task_sha256",
+                            "mode",
+                            "authority_sha256",
+                        )
+                    )
+                ):
+                    raise ValueError("single_session_child_changed")
+                pending_actions[record["action_id"]] = (
+                    "access_control",
+                    state["status"],
+                    (),
+                    (),
+                )
+                continue
+            if record["reason"] == "verification_execution_unavailable":
+                if (
+                    record["run_id"] is not None
+                    or record["pending"] is not False
+                    or record["request_count"] != 0
+                    or record["step_count"] != 0
+                ):
+                    raise ValueError("invalid_single_session_verification")
+                accepted[record["action_id"]] = (
+                    "access_control",
+                    "PARTIAL",
+                    tuple(record["evidence_refs"]),
+                    (),
+                )
+                continue
+            if record["reason"] in {
+                "verification_authority_required",
+                "request_budget_exhausted",
+                "time_budget_exhausted",
+            }:
+                if (
+                    record["run_id"] is not None
+                    or record["pending"] is not False
+                    or record["request_count"] != 0
+                    or record["step_count"] != 0
+                ):
+                    raise ValueError("invalid_single_session_verification")
+                if record["reason"] != "verification_authority_required":
+                    deferred[record["action_id"]] = record["reason"]
+                accepted[record["action_id"]] = (
+                    "access_control",
+                    "REFUSED"
+                    if record["reason"] == "verification_authority_required"
+                    else "PARTIAL",
+                    tuple(record["evidence_refs"]),
+                    (),
+                )
+                continue
+            child_envelope = snapshot.json(record["run_id"], "case.json")
+            child = child_envelope.get("state", {})
+            result = snapshot.json(record["run_id"], "investigation_result.json")
+            comparison = snapshot.json(record["run_id"], "single_session_access.json")
+            if (
+                record["pending"] is not False
+                or record["request_count"] != 3
+                or record["step_count"] != 3
+                or child_envelope.get("sha256") != digest(child)
+                or child.get("schema_version") != 10
+                or child.get("case_id") != record["run_id"]
+                or child.get("parent_case_id") != case_id
+                or child.get("action_id") != record["action_id"]
+                or child.get("source_sha256") != record["source_digests"]
+                or child.get("request_count") != 3
+                or child.get("request_count_exact") is not True
+                or tuple(child.get("evidence_refs", ()))
+                != tuple(record["evidence_refs"])
+                or comparison.get("action_id") != record["action_id"]
+                or comparison.get("source_sha256") != record["source_digests"]
+                or comparison.get("execution", {}).get("request_count") != 3
+                or result.get("status") != child.get("status")
+                or result.get("reason") != record["reason"]
+            ):
+                raise ValueError("single_session_child_changed")
+            accepted[record["action_id"]] = (
+                "access_control",
+                result["status"],
+                tuple(record["evidence_refs"]),
+                tuple(item["finding_id"] for item in result["findings"]),
+            )
+            findings.extend(result["findings"])
+            count += 3
+            continue
         surface = next(
             (
                 entry["surface"]
@@ -460,6 +655,22 @@ def load_multifamily_case(state, snapshot, case_id):
         )
         if record["action_id"] != expected_id:
             raise ValueError("access_discovery_source_changed")
+        if record["pending"] is True:
+            if (
+                not state["pending"]
+                or record["request_count"] != 0
+                or record["evidence_refs"] != []
+                or type(record["run_id"]) is not str
+            ):
+                raise ValueError("incomplete_multifamily_access")
+            validate_identifier(record["run_id"])
+            pending_actions[expected_id] = (
+                "access_control",
+                state["status"],
+                tuple(surface["evidence_refs"]),
+                (),
+            )
+            continue
         if record.get("kind") == "administrative":
             child_envelope = snapshot.json(record["run_id"], "case.json")
             child = child_envelope.get("state", {})
@@ -512,16 +723,6 @@ def load_multifamily_case(state, snapshot, case_id):
             accepted[expected_id] = (
                 "access_control",
                 "PARTIAL",
-                tuple(surface["evidence_refs"]),
-                (),
-            )
-            continue
-        if record["pending"] is True:
-            if not state["pending"] or record["request_count"] != 0:
-                raise ValueError("incomplete_multifamily_access")
-            accepted[expected_id] = (
-                "access_control",
-                state["status"],
                 tuple(surface["evidence_refs"]),
                 (),
             )
@@ -598,6 +799,8 @@ def load_multifamily_case(state, snapshot, case_id):
         findings.append(finding)
     for item in outcomes:
         expected = accepted.pop(item.action_id, None)
+        if expected is None and state["status"] in {"ERROR", "REFUSED", "TIMEOUT"}:
+            expected = pending_actions.pop(item.action_id, None)
         if expected != (
             item.family,
             item.status,
@@ -618,6 +821,14 @@ def load_multifamily_case(state, snapshot, case_id):
     }:
         raise ValueError("multifamily_accounting_changed")
     segment = discovery["segments"][-1]
+    if state["pending"]:
+        try:
+            snapshot.json(segment, "unified_report_receipt.json")
+        except FileNotFoundError:
+            if deferred or len(pending_actions) != 1:
+                raise ValueError("pending_deferred_verification_unavailable") from None
+            snapshot.verify()
+            return state, snapshot
     report = snapshot.json(segment, "report.json")
     marker = snapshot.json(segment, "investigation_status.json")
     executed_steps = (
@@ -628,14 +839,75 @@ def load_multifamily_case(state, snapshot, case_id):
     remaining_seconds = (
         intent.spec.time_budget_seconds - state["metrics"]["elapsed_seconds"]
     )
-    for reason in deferred.values():
+    for action_id, reason in deferred.items():
+        record = next(
+            (item for item in state["assessments"] if item["action_id"] == action_id),
+            None,
+        )
+        plan = record.get("budget_plan") if record else None
+        valid_plan = False
+        if record is not None and plan is not None:
+            from beeagent_module.integrations.beescan.dast_budget import (
+                traversal_budget_plan,
+            )
+
+            action = record["action"]
+            from urllib.parse import urlencode
+
+            descriptor = action["entry"]
+            entry = (
+                descriptor["endpoint_path"]
+                + "?"
+                + urlencode([(name, "x") for name in descriptor["parameter_names"]])
+            )
+            approval_budget = (
+                plan.get("approval_budget") if type(plan) is dict else None
+            )
+            remaining_budget = (
+                plan.get("remaining_budget") if type(plan) is dict else None
+            )
+            if (
+                action.get("profile")
+                not in {
+                    "traversal-nonrecursive-v1",
+                    "traversal-start-prefix-v1",
+                }
+                or type(approval_budget) is not int
+                or type(remaining_budget) is not int
+                or remaining_budget != intent.spec.request_budget - count
+            ):
+                raise ValueError("unproven_verification_budget_stop")
+            calculated = traversal_budget_plan(
+                entry,
+                approval_budget,
+                remaining_budget,
+                remaining_budget,
+                profile=action["profile"],
+            )
+            valid_plan = (
+                plan
+                == {
+                    **calculated,
+                    "approval_budget": approval_budget,
+                    "remaining_budget": remaining_budget,
+                }
+                and not calculated["sufficient"]
+            )
+            if not valid_plan or reason != "request_budget_exhausted":
+                raise ValueError("unproven_verification_budget_stop")
+        single_session = any(
+            item["action_id"] == action_id and item.get("kind") == "single_session"
+            for item in state["access"]
+        )
         if (
             reason == "request_budget_exhausted"
             and count < intent.spec.request_budget
+            and not valid_plan
+            and not (single_session and intent.spec.request_budget - count < 3)
             or reason == "step_budget_exhausted"
             and executed_steps < marker["execution_context"]["step_budget"]
             or reason == "time_budget_exhausted"
-            and remaining_seconds >= 1
+            and remaining_seconds >= (2 if single_session else 1)
             or reason == "verification_time_insufficient"
             and remaining_seconds >= 10
         ):
@@ -664,6 +936,8 @@ def load_multifamily_case(state, snapshot, case_id):
         if discovery["status"] in {"ERROR", "TIMEOUT", "REFUSED"}
         else "CANDIDATE"
         if findings
+        else "NO_MATCH"
+        if outcomes and all(item.status == "NO_MATCH" for item in outcomes)
         else "PARTIAL"
     )
     expected_coverage = json.loads(json.dumps(verification_coverage_data(outcomes)))

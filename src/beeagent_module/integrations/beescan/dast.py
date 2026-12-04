@@ -33,14 +33,28 @@ class DastPolicy:
     entry_selection: str = "exact_entry"
     max_candidates: int = 1
     profile: str = "rule6-v1"
+    allowed_profiles: tuple[str, ...] = ()
 
     @classmethod
     def from_config(cls, config):
         if (
             type(config) is not dict
-            or set(config) - {"entry_selection", "max_candidates", "archive", "profile"}
+            or set(config)
+            - {
+                "entry_selection",
+                "max_candidates",
+                "archive",
+                "profile",
+                "allowed_profiles",
+            }
             != set(cls.__dataclass_fields__)
-            - {"entry_selection", "max_candidates", "archive", "profile"}
+            - {
+                "entry_selection",
+                "max_candidates",
+                "archive",
+                "profile",
+                "allowed_profiles",
+            }
             or config.get("entry_selection") == "authenticated_discovery"
             and config.get("max_candidates") != 1
         ):
@@ -56,6 +70,10 @@ class DastPolicy:
         if type(values["entries"]) is not list:
             raise ValueError("invalid_dast_approval")
         values["entries"] = tuple(values["entries"])
+        if "allowed_profiles" in values:
+            if type(values["allowed_profiles"]) is not list:
+                raise ValueError("invalid_dast_approval")
+            values["allowed_profiles"] = tuple(values["allowed_profiles"])
         return cls(**values)
 
     def __post_init__(self):
@@ -65,7 +83,21 @@ class DastPolicy:
             type(self.transport) is not ProbePolicy
             or type(self.approved) is not bool
             or self.method != "active_dast"
-            or self.profile not in {"rule6-v1", "traversal-nonrecursive-v1"}
+            or self.profile
+            not in {
+                "rule6-v1",
+                "traversal-nonrecursive-v1",
+                "traversal-start-prefix-v1",
+            }
+            or type(self.allowed_profiles) is not tuple
+            or any(
+                type(p) is not str
+                or p not in {"traversal-nonrecursive-v1", "traversal-start-prefix-v1"}
+                for p in self.allowed_profiles
+            )
+            or len(set(self.allowed_profiles)) != len(self.allowed_profiles)
+            or self.allowed_profiles
+            and self.entry_selection != "authenticated_discovery"
             or self.profile != "rule6-v1"
             and self.entry_selection != "authenticated_discovery"
             or not self.transport.origin.startswith("https://")
@@ -116,12 +148,24 @@ def validate_dast_settings(config, enabled, *, validate_contracts=True):
     value = config["dast"]
     if (
         type(value) is not dict
-        or set(value) != {"enabled", "approval"}
+        or set(value)
+        not in ({"enabled", "approval"}, {"enabled", "approval", "allowed_profiles"})
         or type(value["enabled"]) is not bool
         or value["enabled"]
         and not enabled
         or value["approval"] is not None
         and type(value["approval"]) is not dict
+        or "allowed_profiles" in value
+        and (
+            type(value["allowed_profiles"]) is not list
+            or not value["allowed_profiles"]
+            or any(
+                type(p) is not str
+                or p not in {"traversal-nonrecursive-v1", "traversal-start-prefix-v1"}
+                for p in value["allowed_profiles"]
+            )
+            or len(set(value["allowed_profiles"])) != len(value["allowed_profiles"])
+        )
     ):
         raise RuntimeError("Invalid beescan.dast settings")
     if validate_contracts and value["approval"] is not None:
@@ -169,6 +213,8 @@ def _plain(value):
 
 def approval_identity(policy):
     binding = _plain(policy)
+    if not policy.allowed_profiles:
+        binding.pop("allowed_profiles")
     if policy.profile == "rule6-v1":
         binding.pop("profile")
     for key in ("valid_from", "expires_at"):
@@ -266,7 +312,10 @@ def _restore(snapshot, run_id):
     )
     outcome = ScannerOutcome(**outcome)
     records = snapshot.json(run_id, "dast_evidence.json")
-    verification = intent.profile == "traversal-nonrecursive-v1"
+    verification = intent.profile in {
+        "traversal-nonrecursive-v1",
+        "traversal-start-prefix-v1",
+    }
     fields = {"schema_version", "run_id", "intent_id", "requests"}
     if verification:
         fields.add("verification")
@@ -282,9 +331,30 @@ def _restore(snapshot, run_id):
     for item in records["requests"]:
         if (
             type(item) is not dict
-            or set(item) != {"request_sha256", "response_sha256", "status_code"}
+            or set(item)
+            not in (
+                {"request_sha256", "response_sha256", "status_code"},
+                {"request_sha256", "response_sha256", "status_code", "observed_at"},
+                {
+                    "request_sha256",
+                    "response_sha256",
+                    "status_code",
+                    "observed_at",
+                    "duration_ms",
+                },
+            )
             or type(item["status_code"]) is not int
             or not 100 <= item["status_code"] <= 599
+            or "observed_at" in item
+            and (
+                type(item["observed_at"]) is not str
+                or datetime.fromisoformat(item["observed_at"]).tzinfo is None
+            )
+            or "duration_ms" in item
+            and (
+                type(item["duration_ms"]) is not int
+                or not 0 <= item["duration_ms"] <= 60000
+            )
             or any(
                 type(item[key]) is not str
                 or re.fullmatch(r"[0-9a-f]{64}", item[key]) is None
@@ -317,11 +387,13 @@ def _restore(snapshot, run_id):
         if (
             execution.covered_checks != (intent.check_ids if covered else ())
             or any(
-                {
-                    key: item[key]
-                    for key in ("request_sha256", "response_sha256", "status_code")
-                }
-                not in records["requests"]
+                not any(
+                    all(
+                        item[key] == record[key]
+                        for key in ("request_sha256", "response_sha256", "status_code")
+                    )
+                    for record in records["requests"]
+                )
                 for item in facts
             )
             or bool(outcome.matches) != bool(positives)
@@ -475,6 +547,9 @@ def execute_dast_investigation(
         entries = (_assessment.entry.reveal_to_host(),)
         request_budget = min(request_budget, _assessment.request_budget)
         seconds = min(seconds, _assessment.seconds)
+    execution_profile = (
+        _assessment.action.profile if _assessment is not None else policy.profile
+    )
     run_id = "dast-" + uuid4().hex
     case_id = (
         _assessment.action.case_id
@@ -523,7 +598,11 @@ def execute_dast_investigation(
             if _assessment is not None
             else "check-" + hashlib.sha256(entries[0].encode()).hexdigest()[:48]
         )
-        rule_id = "6" if policy.profile == "rule6-v1" else "nonrecursive"
+        rule_id = {
+            "rule6-v1": "6",
+            "traversal-nonrecursive-v1": "nonrecursive",
+            "traversal-start-prefix-v1": "start-prefix",
+        }[execution_profile]
         intent = DastIntent(
             Project(transport.project_id, "Approved DAST assessment"),
             Target(
@@ -553,7 +632,7 @@ def execute_dast_investigation(
             run_id,
             "zap",
             "2.17.0",
-            policy.profile,
+            execution_profile,
             (rule_id,),
             (check_id,),
             request_budget,
@@ -621,11 +700,15 @@ def execute_dast_investigation(
                 request_budget=request_budget,
                 seconds=seconds,
                 authorize=authorize,
-                **({"profile": policy.profile} if policy.profile != "rule6-v1" else {}),
+                **(
+                    {"profile": execution_profile}
+                    if execution_profile != "rule6-v1"
+                    else {}
+                ),
             )
             if raw["alerts"]:
                 candidate_target = raw["alerts"][0]["target"]
-            if policy.profile != "rule6-v1":
+            if execution_profile != "rule6-v1":
                 if not raw["host_complete"]:
                     reason = (
                         "request_budget_exhausted"
@@ -664,13 +747,13 @@ def execute_dast_investigation(
             records, count = (), terminal["request_count"]
         snapshot.verify()
         safe = {
-            "schema_version": 2 if policy.profile != "rule6-v1" else 1,
+            "schema_version": 2 if execution_profile != "rule6-v1" else 1,
             "run_id": run_id,
             "intent_id": intent.identity,
             "requests": list(records),
             **(
                 {"verification": raw.get("verification", [])}
-                if policy.profile != "rule6-v1"
+                if execution_profile != "rule6-v1"
                 else {}
             ),
         }
@@ -711,7 +794,7 @@ def execute_dast_investigation(
         if type(lifecycle) is not dict:
             raise ValueError("dast_cleanup_unverified")
         covered = bool(matches) or (
-            policy.profile != "rule6-v1"
+            execution_profile != "rule6-v1"
             and raw["host_complete"]
             and verification_coverage(raw.get("verification", []))
         )
@@ -720,7 +803,7 @@ def execute_dast_investigation(
             run_id,
             "zap",
             "2.17.0",
-            policy.profile,
+            execution_profile,
             (rule_id,),
             failed_state
             or (
@@ -739,7 +822,7 @@ def execute_dast_investigation(
             run_id,
             "zap",
             "2.17.0",
-            policy.profile,
+            execution_profile,
             (rule_id,),
             tuple(matches),
         )

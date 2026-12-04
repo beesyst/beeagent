@@ -373,7 +373,7 @@ def test_auth_service_preserves_secure_cookie_in_prod(
         logger=_logger(),
         storage_dir=_make_storage(tmp_path),
     )
-    client = TestClient(app)
+    client = TestClient(app, base_url="https://testserver")
 
     response = client.post(
         "/auth/login",
@@ -1027,21 +1027,63 @@ class TestPrincipalScopedAuthorization:
         assert 'nav-link-title">Dashboard</span>' not in html
         assert 'nav-link-title">Operator</span>' not in html
 
-    def test_admin_navigation_shows_all_items(self, tmp_path: Path) -> None:
+    def test_admin_navigation_omits_runs_but_keeps_its_routes(
+        self, tmp_path: Path
+    ) -> None:
         client = self._client(tmp_path)
         self._login(client, "admin1", "admin1-test-token")
         html = client.get("/", headers={"accept": "text/html"}).text
         assert 'data-beeui-icon="dashboard"' in html
-        assert 'data-beeui-icon="activity"' in html
         assert 'data-beeui-icon="apps"' in html
-        assert 'href="/runs"' in html
         assert 'href="/modules"' in html
         assert 'href="/rop"' in html
         assert 'nav-link-title">Dashboard</span>' in html
         assert 'nav-link-title">ROP</span>' in html
-        assert 'nav-link-title">Runs</span>' in html
+        assert 'nav-link-title">Runs</span>' not in html
         assert 'nav-link-title">Modules</span>' in html
         assert 'nav-link-title">Operator</span>' not in html
+        assert client.get("/runs").status_code == 200
+        assert client.get("/api/runs").status_code == 200
+
+    def test_console_account_uses_one_profile_on_all_mounted_pages(
+        self, tmp_path: Path
+    ) -> None:
+        from copy import deepcopy
+
+        console = self._client(tmp_path).app
+        from fastapi import FastAPI
+
+        assert isinstance(console, FastAPI)
+        console.state.beeagent_adapter.beescan.reload_settings = lambda: deepcopy(
+            console.state.beeagent_settings
+        )
+        parent = FastAPI()
+        parent.mount("/console", console)
+        client = TestClient(parent)
+        login = client.post(
+            "/console/auth/login",
+            data={"user_id": "admin1", "token": "admin1-test-token"},
+            follow_redirects=False,
+        )
+        assert login.status_code == 302
+        csrf = client.get("/console/auth/csrf").json()["data"]["csrf_token"]
+        saved = client.post(
+            "/console/profile",
+            data={"display_name": "Console Operator", "location": ""},
+            headers={"X-CSRF-Token": csrf},
+            follow_redirects=False,
+        )
+        assert saved.status_code == 303
+        for path in ("/", "/rop", "/beescan", "/modules", "/profile"):
+            page = client.get(f"/console{path}?lang=ru")
+            assert page.status_code == 200, path
+            assert page.text.count('id="beeui-workspace-account"') == 1, path
+            assert 'href="/console/profile?lang=ru"' in page.text, path
+            assert "Console Operator" in page.text, path
+            assert "beeui-workspace-account dropup" in page.text, path
+            assert 'class="beeui-language-switcher"' not in page.text, path
+            assert 'class="beeui-theme-toggle"' not in page.text, path
+            assert page.headers["cache-control"] == "no-store"
 
     def test_rop_viewer_navigation_hides_ru_locale(self, tmp_path: Path) -> None:
         client = self._client(tmp_path)
@@ -1051,6 +1093,8 @@ class TestPrincipalScopedAuthorization:
         assert 'href="/runs' not in html
         assert 'href="/modules' not in html
         assert 'nav-link-title">Оператор</span>' not in html
+        assert html.count('id="beeui-workspace-account"') == 1
+        assert 'href="/profile?lang=ru"' in html
 
     def test_bitrix_external_session_bounded_rop(self, tmp_path: Path) -> None:
         from beeui_module.auth.models import UserRole
@@ -1196,7 +1240,11 @@ class TestPrincipalScopedAuthorization:
     def test_logout_invalidates_session(self, tmp_path: Path) -> None:
         client = self._client(tmp_path)
         self._login(client, "ropviewer", "ropviewer-test-token")
-        client.post("/auth/logout")
+        csrf = client.get("/auth/csrf").json()["data"]["csrf_token"]
+        assert (
+            client.post("/auth/logout", headers={"X-CSRF-Token": csrf}).status_code
+            == 200
+        )
         assert client.get("/rop", follow_redirects=False).status_code in (302, 401)
 
 

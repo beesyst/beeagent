@@ -298,6 +298,64 @@ def test_conversation_without_session_does_not_override_profile_credentials(
     assert callable(service.conversations.resolver(invocation))
 
 
+def test_execution_inspector_displays_bounded_mediator_diagnostics(monkeypatch):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from beeagent_module.integrations.beescan import dast, executions
+    from beeagent_module.interfaces.ui.conversation import execution_inspector
+
+    now = datetime.now(UTC)
+    intent = SimpleNamespace(
+        started_at=now,
+        provider_id="zap",
+        provider_version="2.17.0",
+        profile="traversal-nonrecursive-v1",
+        request_budget=10,
+        check_ids=["check"],
+    )
+    execution = SimpleNamespace(
+        ended_at=now,
+        state=SimpleNamespace(value="error"),
+        request_count=4,
+        covered_checks=[],
+        cleanup_verified=True,
+    )
+    report = SimpleNamespace(data={"status": "INCONCLUSIVE", "evidence_refs": []})
+    monkeypatch.setattr(
+        dast, "_restore", lambda *args: (intent, execution, None, report)
+    )
+    marker = {
+        "run_id": "dast-test",
+        "reason": "zap_worker_failed",
+        "mediator_diagnostic": {
+            "phase": "response_headers",
+            "exception_category": "OSError",
+            "raw": "private provider detail",
+        },
+    }
+
+    class Snapshot:
+        files = {("dast-test", "dast_execution_status.json"): json.dumps(marker)}
+
+        def json(self, *args):
+            return {"requests": [], "verification": []}
+
+    record = executions._dast(Snapshot(), "dast-test")
+    result = execution_inspector(record, "case", "run", False)
+    assert {"label": "Network mediator phase", "value": "response_headers"} in result[
+        "sections"
+    ]["technical"]
+    assert {"label": "Network error category", "value": "OSError"} in result[
+        "sections"
+    ]["technical"]
+    assert "private provider detail" not in json.dumps(result)
+    marker["mediator_diagnostic"]["phase"] = ["invalid"]
+    Snapshot.files[("dast-test", "dast_execution_status.json")] = json.dumps(marker)
+    record = executions._dast(Snapshot(), "dast-test")
+    assert record["mediator_phase"] is None and record["mediator_error"] is None
+
+
 def test_parent_deadline_after_child_preserves_completed_accounting(
     discovery_dast, monkeypatch
 ):
@@ -413,12 +471,12 @@ def test_logical_case_history_keeps_requests_runs_and_conclusions(
     ]
     assert all(
         item["name"] == "Result"
-        and "tab=results" in item["result"]["href"]
+        and item["result"]["href"] == f"/beescan/cases/{case_id}?lang=en"
         and not item["text"]
         for item in conclusions
     )
     block = conversation_tests.workspace(service, {"run_id": case_id}, actor)["layout"]
-    assert len(block) == 1 and block[0]["type"] == "chat_workspace"
+    assert [item["type"] for item in block] == ["chat_workspace"]
     before = first["message_count"]
     monkeypatch.setattr(
         service,
@@ -599,3 +657,89 @@ def test_authenticated_comparison_projection_is_bounded_and_redacted(outcome):
         ]
         == []
     )
+
+
+def test_inspector_network_link_preserves_case_and_run():
+    from beeagent_module.interfaces.ui.conversation import execution_inspector
+
+    record = {
+        "id": "execution-one",
+        "run_id": "dast-one",
+        "kind": "verification",
+        "status": "COMPLETED",
+        "provider": "zap",
+        "http_records": [{"status_code": 200}],
+    }
+    result = execution_inspector(record, "case-one", "run-one", False)
+    link = next(
+        item for item in result["sections"]["connections"] if item["value"] == "Network"
+    )
+    assert (
+        link["href"]
+        == "/beescan?tab=network&run_id=case-one&execution_run=run-one&lang=en"
+    )
+
+
+def test_inspector_explains_incomplete_fallback_with_exhausted_budget(monkeypatch):
+    from datetime import UTC, datetime
+    from types import SimpleNamespace
+
+    from beeagent_module.integrations.beescan import dast, executions
+    from beeagent_module.interfaces.ui.conversation import execution_inspector
+
+    now = datetime.now(UTC)
+    intent = SimpleNamespace(
+        started_at=now,
+        provider_id="zap",
+        provider_version="2.17.0",
+        profile="traversal-nonrecursive-v1",
+        request_budget=5,
+        check_ids=["check"],
+    )
+    execution = SimpleNamespace(
+        ended_at=now,
+        state=SimpleNamespace(value="budget"),
+        request_count=5,
+        covered_checks=[],
+        cleanup_verified=True,
+    )
+    report = SimpleNamespace(data={"status": "PARTIAL", "evidence_refs": []})
+    monkeypatch.setattr(
+        dast, "_restore", lambda *args: (intent, execution, None, report)
+    )
+    facts = [
+        {
+            "request_sha256": f"{i:064x}",
+            "response_sha256": "a" * 64,
+            "status_code": code,
+            "oracle": False,
+        }
+        for i, code in enumerate((200, 400, 400, 400, 400), 1)
+    ]
+
+    class Snapshot:
+        files = {}
+
+        def json(self, *args):
+            return {"requests": facts, "verification": facts}
+
+    action = {
+        "action_id": "action",
+        "action": {
+            "entry": {
+                "source_run_id": "source",
+                "endpoint_path": "/product",
+                "parameter_names": ["productId"],
+            }
+        },
+    }
+    record = executions._dast(Snapshot(), "dast-test", action)
+    inspector = execution_inspector(record, "case", "run", False)
+    technical = {
+        item["label"]: item["value"] for item in inspector["sections"]["technical"]
+    }
+    assert record["fallback_budget_exhausted"] is True
+    assert technical["Endpoint"] == "/product"
+    assert technical["Parameters"] == "productId"
+    assert "budget was exhausted" in technical["Partial verification reason"]
+    assert "valid authorization" in technical["Next step"]

@@ -1093,7 +1093,7 @@ Write:
 
 Keep analysis concise and avoid repeating the same evidence across sections.
 
-Do not claim BeeMCP ran tests.
+Report BeeMCP test execution only when actually performed through an allowlisted suite. Distinguish direct results from supplied evidence.
 
 ## Planning handoff
 

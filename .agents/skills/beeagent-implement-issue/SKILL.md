@@ -7,17 +7,17 @@ description: Implement one approved BeeAgent Issue in the exact target worktree 
 
 ## Purpose
 
-Use this workflow after an Issue has been approved and a dedicated target worktree and branch have been prepared.
+Use this workflow when a normalized task contract has been approved and the exact target worktree and branch are available.
 
 This workflow may modify the target repository and run local checks.
 
 Do not:
 
-- work outside the approved Issue;
+- work outside the approved task contract;
 - perform unrelated refactoring or cleanup;
 - create speculative abstractions;
 - commit, push, create a PR or merge;
-- change project version unless the Issue is explicitly release-related.
+- change project version unless the approved task contract is explicitly release-related.
 
 ## Required inputs
 
@@ -27,10 +27,18 @@ Obtain:
 - exact target worktree;
 - expected branch;
 - base branch;
-- approved Issue or normalized approved task contract;
-- Issue source when supplied;
+- normalized approved task contract supplied in the current prompt;
+- Issue number or URL as traceability metadata when supplied;
 - planning constraints;
 - related repository contracts when explicitly supplied.
+
+## Execution authority
+
+A complete normalized approved task contract supplied in the current prompt is sufficient execution authority instead of an Issue. It defines the target worktree, expected branch, Scope, Acceptance Criteria and any explicitly approved amendments or corrections. Issue numbers and URLs are traceability metadata; stale Issue text, old branch references and previous reports do not override the current contract.
+
+Do not fetch, reopen, synchronize or modify remote GitHub Issues or PRs through web, GitHub API, `gh` or connectors unless the user explicitly delegates that separate operation. Remote GitHub inspection is not a prerequisite. Ordinary fixes within approved behavior need no reopened Issue or new iteration. Changes beyond the authorized contract require user approval and an updated task contract from ChatGPT.
+
+Preserve local security, authorization, public contract, exact worktree, Git and mandatory verification gates. Stop for missing execution authority, an incorrect target, an unsafe or incompatible change, or an unapproved requirement; do not stop merely because a remote Issue was not read.
 
 ## Working contract
 
@@ -58,7 +66,7 @@ Stop when:
 
 - the path or branch differs from the requested target;
 - unrelated pre-existing changes make safe attribution impossible;
-- the Issue materially conflicts with `AGENTS.md` or repository contracts.
+- the current approved task contract materially conflicts with `AGENTS.md` or repository contracts.
 
 Do not silently switch branches or substitute another worktree.
 
@@ -67,7 +75,7 @@ Do not silently switch branches or substitute another worktree.
 Read before implementation:
 
 - `AGENTS.md`;
-- the approved Issue or normalized approved task contract;
+- the normalized approved task contract supplied in the current prompt;
 - the relevant `docs/ROADMAP.md` section;
 - `docs/SDLC.md`;
 - `docs/SECURITY.md`;
@@ -75,7 +83,7 @@ Read before implementation:
 
 Read related repository files only when required to verify a public contract.
 
-Do not modify a related repository unless the Issue explicitly assigns work to it.
+Do not modify a related repository unless the approved task contract explicitly assigns work to it.
 
 ## Change classification
 
@@ -87,7 +95,7 @@ Determine the actual change level:
 
 Use `docs/SDLC.md` and `docs/SECURITY.md` to derive required checks.
 
-If the actual implementation requires a higher change level than the Issue declares, report the mismatch before continuing.
+If the actual implementation requires a higher change level than the approved task contract declares, report the mismatch before continuing.
 
 ## Implementation
 
@@ -105,14 +113,14 @@ Requirements:
 - follow PEP 8;
 - keep runtime messages, logs and data fields in English;
 - do not add comments;
-- preserve compatibility unless the Issue explicitly permits a breaking change;
+- preserve compatibility unless the approved task contract explicitly permits a breaking change;
 - keep `pyproject.toml.version` unchanged for ordinary feature, fix, docs and chore work.
 
-When the approved Issue has no dependency change, do not inspect, regenerate, modify or separately validate `uv.lock`. When it explicitly requires a dependency change, allow only the necessary minimal registry lock update and inspect only that relevant diff. Never run or require `uv lock --check`, and do not treat unrelated lock noise as an independent finding.
+When the approved task contract has no dependency change, do not inspect, regenerate, modify or separately validate `uv.lock`. When it explicitly requires a dependency change, allow only the necessary minimal registry lock update and inspect only that relevant diff. Never run or require `uv lock --check`, and do not treat unrelated lock noise as an independent finding.
 
 ## Tests and verification
 
-Add or update only tests proportional to the Issue.
+Add or update only tests proportional to the approved task contract.
 
 Prefer existing test files and helpers.
 
@@ -176,4 +184,4 @@ End with:
 version not changed
 ```
 
-unless the approved Issue explicitly requires release versioning.
+unless the approved task contract explicitly requires release versioning.

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import csv
+import hashlib
+import hmac
 import io
 import json
 import logging
 import os
 import re
+import sqlite3
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, parse_qsl, quote, urlencode
@@ -16,8 +19,9 @@ from beeui_module.adapters.envelopes import (
 )
 from beeui_module.pages.config import load_beeui_config
 from beeui_module.pages.detail import render_beeui_detail_page
+from beeui_module.pages.router import build_console_account
 from beeui_module.web.app import create_beeui_app
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from starlette.concurrency import run_in_threadpool
@@ -52,6 +56,7 @@ from beeagent_module.core.rop_sender_blacklist import (
     load_sender_blacklist_entries,
 )
 from beeagent_module.core.rop_sources import RopSourcesError, load_rop_sources
+from beeagent_module.core.web_profiles import WebProfiles
 from beeagent_module.interfaces.ui.adapter import (
     BeeAgentUiAdapter,
     extract_rop_query_params,
@@ -302,6 +307,7 @@ def build_beeui_app(
     resolved_templates.env.autoescape = bool(
         beeui_settings["security"]["html_autoescape"]
     )
+    resolved_templates.env.globals["build_console_account"] = build_console_account
 
     app = create_beeui_app(
         settings=beeui_settings,
@@ -323,9 +329,21 @@ def build_beeui_app(
 
     _setup_beeagent_auth(app, beeui_settings, logger)
     _register_custom_routes(app, adapter, logger)
+    if beeui_settings["auth"]["enabled"]:
+        from beeagent_module.interfaces.ui.profile import register_profile_routes
+
+        register_profile_routes(app)
     _register_beescan_boundary(app, adapter)
 
     return app
+
+
+def _route_path(request: Request) -> str:
+    path = request.scope["path"]
+    root = request.scope.get("root_path", "").rstrip("/")
+    if root and path.startswith(root + "/"):
+        return path[len(root) :]
+    return path
 
 
 def _register_beescan_boundary(app, adapter):
@@ -334,7 +352,7 @@ def _register_beescan_boundary(app, adapter):
 
     @app.middleware("http")
     async def beescan_boundary(request, call_next):
-        path = request.url.path
+        path = _route_path(request)
         parts = path.strip("/").split("/")
         generic_run = None
         if len(parts) >= 2 and parts[0] == "runs":
@@ -342,13 +360,15 @@ def _register_beescan_boundary(app, adapter):
         elif len(parts) >= 3 and parts[:2] == ["api", "runs"]:
             generic_run = parts[2]
         candidate = generic_run or request.query_params.get("run_id")
+        is_workspace = path == "/beescan" or path.startswith(
+            ("/api/beescan/", "/beescan/cases/")
+        )
         if (
             candidate
             and is_beescan_run(adapter._storage_dir, candidate)
-            and (path != "/beescan" and not path.startswith("/api/beescan/"))
+            and not is_workspace
         ):
             return _forbidden_response()
-        is_workspace = path == "/beescan" or path.startswith("/api/beescan/")
         service = getattr(app.state, "beeui_auth_service", None)
         session = (
             service.verify_session(request.cookies.get(service.cookie_name()))
@@ -374,16 +394,46 @@ def _register_beescan_boundary(app, adapter):
                             "run_id",
                             "q",
                             "tab",
+                            "panel",
                             "page",
+                            "page_size",
                             "message_page",
                             "run_page",
                             "status",
                             "sort",
                             "severity",
+                            "http_status",
+                            "tool",
+                            "method",
+                            "execution_run",
+                            "execution_id",
+                            "terminal_session",
+                            "exchange",
                         }
                         or query.get("tab", "investigation")
-                        not in {"investigation", "results"}
+                        not in {
+                            "investigation",
+                            "nodes",
+                            "terminal",
+                            "network",
+                            "results",
+                        }
+                        or (
+                            "panel" in query
+                            and (
+                                query["panel"]
+                                not in {
+                                    "cases",
+                                    "overview",
+                                    "network",
+                                    "results",
+                                    "terminal",
+                                }
+                                or {"tab", "message_page", "run_page"} & query.keys()
+                            )
+                        )
                         or len(query.get("q", "")) > 128
+                        or query.get("page_size", "25") not in {"25", "50", "100"}
                     ):
                         return _forbidden_response()
                     results_severity(query)
@@ -391,6 +441,14 @@ def _register_beescan_boundary(app, adapter):
                         await run_in_threadpool(
                             adapter.beescan.inspect, query["run_id"], actor
                         )
+                    if query.get("panel") == "terminal" and query.get(
+                        "terminal_session"
+                    ):
+                        state = await run_in_threadpool(
+                            adapter.beescan.conversations.read, query["run_id"], actor
+                        )
+                        if query["terminal_session"] not in state["terminal_sessions"]:
+                            return _forbidden_response()
             except ValueError as error:
                 if _beescan_in_progress_error(error):
                     return _error_json("case_updating", status_code=409)
@@ -407,13 +465,61 @@ def _register_beescan_boundary(app, adapter):
         finally:
             web_actor.reset(token)
 
+    @app.get("/beescan/cases/{case_id}", include_in_schema=False)
+    async def beescan_case_detail(request: Request, case_id: str):
+        from beeui_module.pages.router import resolve_locale
+
+        from beeagent_module.interfaces.ui.beescan import FINDING_SEVERITIES
+        from beeagent_module.interfaces.ui.beescan_detail import case_detail
+
+        query = dict(request.query_params)
+        if (
+            re.fullmatch(r"web-[A-Za-z0-9][A-Za-z0-9_.-]{0,59}", case_id) is None
+            or len(query) != len(request.query_params.multi_items())
+            or set(query) - {"lang", "severity", "tab"}
+            or query.get("tab", "overview") not in {"overview", "nodes"}
+            or query.get("lang", "en") not in {"en", "ru"}
+            or ("severity" in query and query["severity"] not in FINDING_SEVERITIES)
+        ):
+            return _forbidden_response()
+        ui_config = app.state.beeagent_beeui_ui_config
+        locale = resolve_locale(request, ui_config.locale)
+        try:
+            page = await run_in_threadpool(
+                case_detail,
+                adapter.beescan,
+                case_id,
+                web_actor.get(),
+                locale,
+                query.get("severity"),
+                query.get("tab", "overview"),
+            )
+        except ValueError as error:
+            if _beescan_in_progress_error(error):
+                return _error_json("case_updating", status_code=409)
+            return _forbidden_response()
+        except OSError, KeyError, TypeError, RecursionError, OverflowError:
+            return _forbidden_response()
+        return render_beeui_detail_page(
+            request,
+            page,
+            templates=app.state.beeagent_beeui_templates,
+            route_prefix=app.state.beeagent_beeui_route_prefix,
+            ui_config=ui_config,
+            product_title=app.state.beeui_product["title"],
+            product_id=app.state.beeui_product["id"],
+        )
+
+    canvas_graph_cache = {}
+
     @app.get("/api/beescan/status", include_in_schema=False)
     async def beescan_status(request: Request):
         query = dict(request.query_params)
         if (
             "run_id" not in query
             or len(query) != len(request.query_params.multi_items())
-            or set(query) - {"run_id", "message_page", "run_page", "lang"}
+            or set(query) - {"run_id", "message_page", "run_page", "lang", "canvas"}
+            or query.get("canvas", "") not in {"", "controls", "graph", "network"}
             or query.get("lang", "en") not in {"en", "ru"}
         ):
             return _error_json("invalid_params", status_code=400)
@@ -433,6 +539,7 @@ def _register_beescan_boundary(app, adapter):
                     run_offset=int(query["run_page"]) * 25
                     if "run_page" in query
                     else None,
+                    graph_fingerprint=query.get("canvas") == "graph",
                 )
             elif not set(query) & {"message_page", "run_page"}:
                 data = adapter.beescan.inspect(query["run_id"], web_actor.get())
@@ -445,12 +552,177 @@ def _register_beescan_boundary(app, adapter):
             data["presentation"] = presentation(
                 data, settings["beescan"]["investigation"], locale, settings=settings
             )
+            if query.get("canvas"):
+                if not data.get("conversation"):
+                    raise ValueError("invalid_canvas_case")
+                from beeagent_module.interfaces.ui.beescan_detail import (
+                    _canvas_chat,
+                    _case_findings,
+                    _graph,
+                    workspace_research,
+                )
+
+                actor = web_actor.get()
+                if actor is None:
+                    raise PermissionError("web_authorization_required")
+                case = None
+                if query["canvas"] == "network":
+                    network = workspace_research(
+                        adapter.beescan,
+                        data["case_id"],
+                        actor,
+                        locale,
+                        {"tab": "network"},
+                        embedded=True,
+                    )["layout"][0]
+                    data["presentation"]["canvas_network"] = {
+                        "rows": network["rows"],
+                        "description": network["description"],
+                    }
+                else:
+                    case = adapter.beescan.inspect_case(data["case_id"], actor)
+                    if case["revision"] != data["revision"]:
+                        raise ValueError("web_status_changed")
+                if query["canvas"] == "controls":
+                    from beeui_module.blocks.chat_workspace import render_chat_workspace
+
+                    from beeagent_module.interfaces.ui.conversation import (
+                        history_actions,
+                    )
+
+                    chat = _canvas_chat(
+                        adapter.beescan, data["case_id"], actor, locale, {}
+                    )
+                    composer = render_chat_workspace(chat, "col-12")["composer"]
+                    if composer["args"].get("revision") != str(data["revision"]):
+                        raise ValueError("web_status_changed")
+                    data["presentation"]["canvas_composer"] = composer
+                    metadata = adapter.beescan.case_metadata(data["case_id"], actor)
+                    title = metadata.get("title") or "Noname"
+                    row = {
+                        "case_id": data["case_id"],
+                        "display_title": title,
+                        "status": data["status"],
+                    }
+                    href = "/beescan?" + urlencode(
+                        {"run_id": data["case_id"], "lang": locale}
+                    )
+                    action = history_actions(
+                        adapter.beescan,
+                        row,
+                        actor,
+                        href,
+                        "/beescan?" + urlencode({"lang": locale}),
+                        data["case_id"],
+                        locale == "ru",
+                    )[0]
+                    if (
+                        adapter.beescan.case_metadata(data["case_id"], actor)
+                        != metadata
+                    ):
+                        raise ValueError("web_status_changed")
+                    data["presentation"]["canvas_header"] = {
+                        "case_id": data["case_id"],
+                        "title": title,
+                        "version": hashlib.sha256(
+                            json.dumps(
+                                metadata, sort_keys=True, separators=(",", ":")
+                            ).encode()
+                        ).hexdigest(),
+                        "rename": action,
+                    }
+                    data["presentation"]["canvas_refresh"] = (
+                        {
+                            "href": "/api/beescan/status?"
+                            + urlencode(
+                                {
+                                    "run_id": data["case_id"],
+                                    "lang": locale,
+                                    "canvas": "graph",
+                                }
+                            ),
+                            "interval_ms": 1000,
+                            "max_attempts": 300,
+                        }
+                        if data["presentation"]["complete"] is not True
+                        else None
+                    )
+                elif query["canvas"] == "graph":
+                    if case is None:
+                        raise ValueError("invalid_canvas_case")
+                    from beeui_module.pages.research import _graph as normalize_graph
+
+                    graph_version = data.pop("_graph_version")
+                    cache_key = (
+                        actor["user_id"],
+                        actor["role"],
+                        data["case_id"],
+                        locale,
+                        graph_version,
+                    )
+                    graph = canvas_graph_cache.get(cache_key) if graph_version else None
+                    if graph is None:
+                        findings, _, _ = _case_findings(case, data["case_id"], locale)
+                        graph, _, _ = _graph(
+                            adapter.beescan, case, actor, locale, findings
+                        )
+                        safe_labels = {
+                            "action": "Действие" if locale == "ru" else "Action",
+                            "evidence": "Доказательство"
+                            if locale == "ru"
+                            else "Evidence",
+                            "finding": "Находка" if locale == "ru" else "Finding",
+                        }
+                        for node in graph["nodes"]:
+                            if node["kind"] in safe_labels:
+                                node["label"] = safe_labels[node["kind"]]
+                        graph = normalize_graph(graph)
+                        if graph_version:
+                            if len(canvas_graph_cache) >= 64:
+                                canvas_graph_cache.pop(next(iter(canvas_graph_cache)))
+                            canvas_graph_cache[cache_key] = graph
+                    data["presentation"]["canvas_graph"] = graph
             return _ok_json(data)
         except ValueError as error:
             if _beescan_in_progress_error(error):
                 return _error_json("case_updating", status_code=409)
             return _forbidden_response()
         except OSError, PermissionError, KeyError, TypeError:
+            return _forbidden_response()
+
+    @app.get("/api/beescan/cases", include_in_schema=False)
+    async def beescan_cases(request: Request):
+        from beeui_module.pages.router import resolve_locale
+
+        from beeagent_module.interfaces.ui.beescan_detail import canvas_case_items
+
+        query = dict(request.query_params)
+        if (
+            len(query) != len(request.query_params.multi_items())
+            or not {"run_id", "lang"} <= set(query)
+            or set(query) - {"run_id", "lang", "cursor", "q"}
+            or query["lang"] not in {"en", "ru"}
+            or len(query.get("cursor", "")) > 512
+            or len(query.get("q", "")) > 128
+        ):
+            return _error_json("invalid_params", status_code=400)
+        try:
+            actor = web_actor.get()
+            if actor is None:
+                raise PermissionError("web_authorization_required")
+            await run_in_threadpool(adapter.beescan.inspect, query["run_id"], actor)
+            locale = resolve_locale(request, app.state.beeagent_beeui_ui_config.locale)
+            items = await run_in_threadpool(
+                canvas_case_items,
+                adapter.beescan,
+                actor,
+                locale,
+                query["run_id"],
+                query.get("cursor"),
+                query.get("q", ""),
+            )
+            return _ok_json(items)
+        except OSError, ValueError, KeyError, TypeError:
             return _forbidden_response()
 
     @app.get("/api/beescan/execution", include_in_schema=False)
@@ -468,13 +740,30 @@ def _register_beescan_boundary(app, adapter):
                 re.fullmatch(pattern, query.get(key, ""))
                 for key, pattern in (
                     ("case_id", r"web-chat-[0-9a-f]{48}"),
-                    ("run_id", r"web-[0-9a-f]{48}"),
+                    ("run_id", r"(?:web-[0-9a-f]{48}|web-chat-[0-9a-f]{48})"),
                     ("execution_id", r"execution-[A-Za-z0-9][A-Za-z0-9_.-]{0,63}"),
                 )
             )
         ):
             return _error_json("invalid_params", status_code=400)
         try:
+            if query["run_id"] == query["case_id"]:
+                from beeagent_module.integrations.beescan.terminal_events import (
+                    terminal_inspector,
+                )
+
+                locale = resolve_locale(
+                    request, app.state.beeagent_beeui_ui_config.locale
+                )
+                result = await run_in_threadpool(
+                    terminal_inspector,
+                    adapter.beescan.conversations,
+                    query["case_id"],
+                    query["execution_id"],
+                    web_actor.get(),
+                    locale == "ru",
+                )
+                return _ok_json(result)
             item = await run_in_threadpool(
                 adapter.beescan.conversations.execution,
                 query["case_id"],
@@ -610,53 +899,89 @@ def _setup_beeagent_auth(
             }
         )
 
+    profiles = WebProfiles(app.state.beeagent_storage_dir)
+    app.state.beeagent_web_profiles = profiles
+    by_username = {record["username"]: record for record in principal_records}
+    by_id = {record["id"]: record for record in principal_records}
+
     class _BeeAgentAuthService(AuthService):
-        def _find_principal(
-            self,
-            username: str,
-            token: str,
-        ) -> dict[str, Any] | None:
-            import hmac
+        password_login_enabled = True
+        profile_enabled = True
+        require_login_https = str(
+            app.state.beeagent_settings.get("app", {}).get("env", "dev")
+        ).strip().lower() not in {"dev", "test", "local"}
 
-            for record in principal_records:
-                if record["username"] != username:
-                    continue
-                if hmac.compare_digest(token, record["token"]):
-                    return record
-            return None
-
-        def authenticate(
-            self,
-            user_id: str,
-            token: str,
-        ) -> tuple[Any, str | None]:
-            from beeui_module.auth.models import SessionData
-            from beeui_module.auth.sessions import (
-                create_session_cookie,
-                generate_csrf_token,
+        def display_name(self, session) -> str:
+            try:
+                row = profiles.read(session.user_id)
+            except OSError, sqlite3.Error:
+                return session.user_id
+            return (
+                row["display_name"] if row and row["display_name"] else session.user_id
             )
 
-            if not self.enabled:
-                return None, None
+        def authenticate(self, user_id: str, token: str) -> tuple[Any, str | None]:
+            try:
+                if not self.enabled or not re.fullmatch(
+                    r"[A-Za-z0-9_]{1,128}", user_id
+                ):
+                    return None, None
+                record = by_username.get(user_id)
+                row = None
+                if profiles.has_storage():
+                    if not profiles.reserve_login(user_id):
+                        return None, None
+                    row = profiles.read(record["id"]) if record else None
+                    password_matches = profiles.check_password(row, token)
+                    if (
+                        record is not None
+                        and row is not None
+                        and row["scheme"] is not None
+                    ):
+                        if not password_matches:
+                            return None, None
+                        return self.create_principal_session(
+                            record["id"],
+                            record["role"],
+                            auth_version=row["auth_version"],
+                        )
+                if record is not None and hmac.compare_digest(
+                    token.strip().encode("utf-8"), record["token"].encode("utf-8")
+                ):
+                    return self.create_principal_session(record["id"], record["role"])
+            except OSError, sqlite3.Error, ValueError:
+                pass
+            return None, None
 
-            record = self._find_principal(user_id, token)
-            if record is None:
-                logger.warning("Authentication failed for user_id=%s", user_id)
-                return None, None
+        def verify_session(self, cookie):
+            session = super().verify_session(cookie)
+            if session is None:
+                return None
+            try:
+                record = by_id.get(session.user_id)
+                if record is not None:
+                    row = profiles.read(session.user_id)
+                    version = row["auth_version"] if row else 0
+                    if (
+                        session.role != record["role"]
+                        or session.auth_version != version
+                    ):
+                        return None
+                elif session.auth_version:
+                    return None
+                if profiles.is_revoked(session.csrf_token):
+                    return None
+            except OSError, sqlite3.Error, ValueError:
+                return None
+            return session
 
-            csrf_token = generate_csrf_token()
-            session = SessionData(
-                user_id=record["id"],
-                role=record["role"],
-                csrf_token=csrf_token,
-            )
-            cookie = create_session_cookie(session, self._session_secret or "")
-            logger.info(
-                "Session created for user_id=%s role=%s",
-                record["id"],
-                record["role"].value,
-            )
-            return session, cookie
+        def revoke_session(self, session) -> None:
+            try:
+                profiles.revoke_session(
+                    session.csrf_token, session.created_at + self.session_age_max
+                )
+            except OSError, sqlite3.Error:
+                raise HTTPException(503, "Session revocation unavailable") from None
 
     primary_token = principal_records[0]["token"]
     auth_settings = {
@@ -842,7 +1167,8 @@ def _register_auth_middleware(app: FastAPI, logger: logging.Logger) -> None:
 
     @app.middleware("http")
     async def auth_middleware(request: Request, call_next):
-        if not _is_path_protected(str(request.url.path)):
+        path = _route_path(request)
+        if not _is_path_protected(path):
             return await call_next(request)
 
         from beeui_module.auth.service import AuthService
@@ -873,9 +1199,11 @@ def _register_auth_middleware(app: FastAPI, logger: logging.Logger) -> None:
         if session is None:
             return _unauthenticated_response(request)
 
-        source_management_route = str(request.url.path) == "/rop/sources.csv" or (
-            str(request.url.path) == "/rop"
-            and request.query_params.get("tab") == "sources"
+        if path in {"/profile", "/profile/password"}:
+            return await call_next(request)
+
+        source_management_route = path == "/rop/sources.csv" or (
+            path == "/rop" and request.query_params.get("tab") == "sources"
         )
         settings = getattr(request.app.state, "beeagent_settings", {}) or {}
         scopes = _principal_scopes(settings, session.user_id)
@@ -888,7 +1216,6 @@ def _register_auth_middleware(app: FastAPI, logger: logging.Logger) -> None:
             session.role.value, scopes, SCOPE_ROP_SOURCES_WRITE
         ):
             return _forbidden_response()
-        path = str(request.url.path)
         if SCOPE_WILDCARD in scopes:
             allowed = is_resource_allowed(
                 scopes,

@@ -15,13 +15,13 @@ Use this workflow once for independent post-implementation verification. Reuse i
 
 Do not:
 
-- expand the approved Issue;
+- expand the approved task contract;
 - add optional polish;
 - create speculative architecture;
 - perform unrelated cleanup;
 - create preventive closing patches without a demonstrated blocker;
 - commit, push, create a PR or merge;
-- change project version unless the Issue is explicitly release-related.
+- change project version unless the approved task contract is explicitly release-related.
 
 ## Required inputs
 
@@ -35,7 +35,7 @@ For every run obtain:
 
 For initial independent verification also obtain:
 
-- approved Issue or normalized approved task contract;
+- normalized approved task contract supplied in the current prompt;
 - planning constraints.
 
 For a correction run also obtain:
@@ -43,6 +43,14 @@ For a correction run also obtain:
 - explicit blocking findings from the completed final review.
 
 Do not require an implementation report or previous verification report.
+
+## Execution authority
+
+For initial verification, use the complete normalized approved task contract supplied in the current prompt. For a correction run, use the explicitly approved final-review blockers as the complete correction scope together with the supplied target information; do not require the full Issue. Explicitly approved amendments in the current task are part of its execution contract. Stale Issue text, old branch references and previous reports do not override the current authorized scope.
+
+Issue numbers and URLs are traceability metadata. Do not fetch, reopen, synchronize or modify remote GitHub Issues or PRs through web, GitHub API, `gh` or connectors unless the user explicitly delegates that separate operation. Remote GitHub inspection is not a prerequisite. Ordinary fixes within approved behavior need no reopened Issue or new iteration. Changes beyond the authorized contract require user approval and an updated task contract from ChatGPT.
+
+Preserve local security, authorization, public contract, exact worktree, Git and mandatory verification gates. Stop for missing execution authority, an incorrect target, an unsafe or incompatible change, or an unapproved requirement; do not stop merely because a remote Issue was not read.
 
 ## Working contract
 
@@ -68,7 +76,7 @@ Before verification:
 2. verify the current branch;
 3. inspect `git status`;
 4. inventory committed, staged, unstaged and untracked changes relative to the base branch;
-5. distinguish current-Issue changes from unrelated changes.
+5. distinguish current-task changes from unrelated changes.
 
 Stop when:
 
@@ -92,7 +100,7 @@ Read for every run:
 
 For initial independent verification also read:
 
-- the approved Issue or normalized approved task contract;
+- the normalized approved task contract supplied in the current prompt;
 - the relevant roadmap section;
 - supplied planning constraints.
 
@@ -137,7 +145,7 @@ Verify as applicable:
 
 Determine the actual change level from `docs/SDLC.md` and `docs/SECURITY.md`.
 
-When the approved Issue has no dependency change, do not inspect, regenerate, modify or separately validate `uv.lock`. When it explicitly requires a dependency change, allow only the necessary minimal registry lock update and inspect only that relevant diff. Never run or require `uv lock --check`, and do not treat unrelated lock noise as an independent finding.
+When the approved task contract has no dependency change, do not inspect, regenerate, modify or separately validate `uv.lock`. When it explicitly requires a dependency change, allow only the necessary minimal registry lock update and inspect only that relevant diff. Never run or require `uv lock --check`, and do not treat unrelated lock noise as an independent finding.
 
 Do not report the following syntax as a finding solely because it lacks additional parentheses:
 
@@ -150,7 +158,7 @@ except json_mod.JSONDecodeError, OSError:
 Apply corrections only when required by:
 
 - an unsatisfied Acceptance Criterion;
-- incorrect or unsafe current-Issue behavior;
+- incorrect or unsafe current-task behavior;
 - an architecture or source-of-truth violation;
 - a public-contract incompatibility;
 - missing required verification;
@@ -158,7 +166,7 @@ Apply corrections only when required by:
 
 Corrections must be:
 
-- limited to the current Issue;
+- limited to the current approved task contract or approved final-review blocker scope;
 - minimal and complete;
 - consistent with existing configuration and contracts;
 - free of duplicated logic;
@@ -230,7 +238,7 @@ After:
 <implemented required behavior>
 
 Why:
-<current-Issue requirement and verification evidence>
+<current-task requirement and verification evidence>
 ```
 
 Do not include a diff.
@@ -247,4 +255,4 @@ End with:
 version not changed
 ```
 
-unless the approved Issue explicitly requires release versioning.
+unless the approved task contract explicitly requires release versioning.

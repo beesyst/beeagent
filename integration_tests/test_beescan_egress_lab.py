@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from dataclasses import asdict, replace
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -88,9 +89,11 @@ def managed_lab(approved, monkeypatch, request):
     fixture_root = root / "filesystem"
     document_root = fixture_root / "www/images"
     nonrecursive = str(request.param).startswith("dast-nonrecursive")
+    start_prefix = str(request.param).startswith("dast-start-prefix")
     if (
         request.param in {"dast-vulnerable", "dast-vulnerable-alt", "dast-fixed"}
         or nonrecursive
+        or start_prefix
     ):
         document_root.mkdir(parents=True)
         (document_root / "fixture.txt").write_text("Synthetic public fixture\n")
@@ -101,6 +104,24 @@ def managed_lab(approved, monkeypatch, request):
         def respond(self):
             requests.append((self.command, self.path))
             if access_application is not None:
+                handler = getattr(access_application, "respond", None)
+                if handler is not None:
+                    status, result, content_type, extra_headers = handler(
+                        self.command, self.path, dict(self.headers), self.rfile
+                    )
+                    body = (
+                        result.encode()
+                        if type(result) is str
+                        else json.dumps(result).encode()
+                    )
+                    self.send_response(status)
+                    self.send_header("Content-Type", content_type)
+                    for key, value in extra_headers.items():
+                        self.send_header(key, value)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 authorization = self.headers.get("Authorization", "")
                 credential = (
                     authorization.removeprefix("Bearer ")
@@ -122,24 +143,39 @@ def managed_lab(approved, monkeypatch, request):
                 self.end_headers()
                 self.wfile.write(body)
                 return
-            if nonrecursive or request.param in {
-                "dast-vulnerable",
-                "dast-vulnerable-alt",
-                "dast-fixed",
-            }:
+            if (
+                nonrecursive
+                or start_prefix
+                or request.param
+                in {
+                    "dast-vulnerable",
+                    "dast-vulnerable-alt",
+                    "dast-fixed",
+                }
+            ):
                 from urllib.parse import parse_qs, urlsplit
 
                 parsed = urlsplit(self.path)
                 alternate = str(request.param).endswith("-alt")
                 field = "document" if alternate else "file"
-                expected = "/retrieve" if alternate else "/"
+                expected = (
+                    "/image" if start_prefix else "/retrieve" if alternate else "/"
+                )
                 if parsed.path == "/" and not parsed.query:
                     link = (
-                        "/retrieve?document=fixture.txt"
-                        if alternate
-                        else "/?file=fixture.txt"
+                        "/image?file=images/fixture.txt"
+                        if start_prefix
+                        else (
+                            "/retrieve?document=fixture.txt"
+                            if alternate
+                            else "/?file=fixture.txt"
+                        )
                     )
-                    body = f'<a href="{link}">fixture</a>'.encode()
+                    body = (
+                        f'<img src="{link}">'.encode()
+                        if start_prefix
+                        else f'<a href="{link}">fixture</a>'.encode()
+                    )
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html")
                     self.send_header("Content-Length", str(len(body)))
@@ -150,6 +186,22 @@ def managed_lab(approved, monkeypatch, request):
                     self.send_error(404)
                     return
                 selected = parse_qs(parsed.query).get(field, ["fixture.txt"])[0]
+                if start_prefix:
+                    if not selected.startswith("images/"):
+                        self.send_error(404)
+                        return
+                    candidate = (fixture_root / "www" / selected).resolve()
+                    boundary = (
+                        document_root if "fixed" in str(request.param) else fixture_root
+                    )
+                    allowed = candidate.is_relative_to(boundary) and candidate.is_file()
+                    body = candidate.read_bytes() if allowed else b"Not found"
+                    self.send_response(200 if allowed else 404)
+                    self.send_header("Content-Type", "text/plain")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
                 doubledecode = "doubledecode" in str(request.param)
                 if doubledecode and selected != "fixture.txt" and "%" not in selected:
                     self.send_error(400)
@@ -192,6 +244,7 @@ def managed_lab(approved, monkeypatch, request):
 
         do_HEAD = respond
         do_GET = respond
+        do_POST = respond
 
         def log_message(self, format: str, *args: object) -> None:
             pass
@@ -1328,13 +1381,13 @@ def test_dast_mediation_binds_absolute_form_to_canonical_target(dast_mediator):
     status, body = request(probe.origin + target)
     assert status == 200
     assert requests == [("GET", target)]
-    assert mediator.records == [
-        {
-            "request_sha256": hashlib.sha256(target.encode()).hexdigest(),
-            "response_sha256": hashlib.sha256(body).hexdigest(),
-            "status_code": 200,
-        }
-    ]
+    assert len(mediator.records) == 1
+    record = mediator.records[0]
+    assert record["request_sha256"] == hashlib.sha256(target.encode()).hexdigest()
+    assert record["response_sha256"] == hashlib.sha256(body).hexdigest()
+    assert record["status_code"] == 200
+    assert datetime.fromisoformat(record["observed_at"]).utcoffset() == timedelta(0)
+    assert type(record["duration_ms"]) is int and 0 <= record["duration_ms"] <= 60000
     status, body = request("https://foreign.invalid" + target)
     assert status == 403 and body == b""
     assert requests == [("GET", target)]
@@ -1736,6 +1789,7 @@ def test_dast_operator_case_report_and_resume(
         "dast-nonrecursive-reflection",
         "dast-nonrecursive-ambiguous",
         "dast-nonrecursive-budget",
+        "dast-nonrecursive-doubledecode",
     ],
     indirect=True,
 )
@@ -1824,19 +1878,27 @@ def test_dast_autonomous_discovery_to_zap(managed_lab, monkeypatch, request, cap
         "dast-vulnerable-alt",
         "dast-nonrecursive",
         "dast-nonrecursive-alt",
+        "dast-nonrecursive-doubledecode",
     }
     expected = (
         "CANDIDATE"
         if vulnerable
         else "NO_MATCH"
         if nonrecursive
-        and fixture not in {"dast-nonrecursive-ambiguous", "dast-nonrecursive-budget"}
+        and fixture
+        not in {
+            "dast-nonrecursive-ambiguous",
+            "dast-nonrecursive-budget",
+            "dast-nonrecursive-reflection",
+        }
         else "PARTIAL"
     )
     code = handle_beescan_cli(args, **options)
     captured = capsys.readouterr()
     assert code == (0 if expected in {"CANDIDATE", "NO_MATCH"} else 5), captured
     result = json.loads(captured.out)
+    if fixture == "dast-nonrecursive-reflection":
+        assert result["reason"] == "verification_controls_ambiguous"
     assert result["status"] == expected
     assert requests[0] == ("GET", "/")
     state, snapshot = load_case(storage, result["case_id"])
@@ -1855,18 +1917,25 @@ def test_dast_autonomous_discovery_to_zap(managed_lab, monkeypatch, request, cap
             if fixture.endswith("-alt")
             else "/?file=fixture.txt"
         )
-        limit = 3 if fixture == "dast-nonrecursive-budget" else 5
-        assert requests[1:] == [
-            ("GET", target) for target in verification_targets(entry)[:limit]
-        ]
-        active = state["assessment"]
-        evidence = snapshot.json(active["run_id"], "dast_evidence.json")
-        assert len(evidence["verification"]) == limit
-        assert evidence["verification"][2]["oracle"] is vulnerable or fixture in {
-            "dast-nonrecursive-ambiguous",
-            "dast-nonrecursive-budget",
-        }
-        assert active["action"]["profile"] == "traversal-nonrecursive-v1"
+        if fixture == "dast-nonrecursive-budget":
+            assert requests == [("GET", "/")]
+            assert state["assessment"] is None
+            assert result["verification_budget_plan"]["required_requests"] == 9
+            assert result["verification_budget_plan"]["effective_requests"] == 3
+        else:
+            targets = verification_targets(entry)
+            if fixture == "dast-nonrecursive-doubledecode":
+                targets += verification_targets(entry, "superfluous-url-decode")[1:]
+            assert requests[1:] == [("GET", target) for target in targets]
+            active = state["assessment"]
+            evidence = snapshot.json(active["run_id"], "dast_evidence.json")
+            assert len(evidence["verification"]) == len(targets)
+            oracle_index = 6 if fixture == "dast-nonrecursive-doubledecode" else 2
+            assert (
+                evidence["verification"][oracle_index]["oracle"] is vulnerable
+                or fixture == "dast-nonrecursive-ambiguous"
+            )
+            assert active["action"]["profile"] == "traversal-nonrecursive-v1"
     for path in storage.rglob("*"):
         if path.is_file():
             assert "fixture.txt" not in path.read_text()
@@ -1918,6 +1987,8 @@ sys.exit(handle_beescan_cli(['investigate','--resume',v['case'],'--task','Assess
         ), resumed.stderr.decode()
         assert json.loads(resumed.stdout)["reason"] == "authenticated_case_reused"
         assert len(requests) == before
+        if fixture == "dast-nonrecursive-budget":
+            return
         from beeagent_module.integrations.beescan.case_state import digest
 
         case_path = storage / "runs" / result["case_id"] / "module-beescan/case.json"
@@ -2091,8 +2162,9 @@ def test_dast_managed_failure_cleanup(managed_lab, monkeypatch, fault, profile):
 
 
 @pytest.mark.parametrize("managed_lab", [True], indirect=True)
-def test_dast_response_body_oserror_preserves_safe_phase_diagnostic(
-    managed_lab, monkeypatch
+@pytest.mark.parametrize("phase", ["response_headers", "response_body"])
+def test_dast_response_oserror_preserves_safe_phase_diagnostic(
+    managed_lab, monkeypatch, phase
 ):
     from beeagent_module.integrations.beescan import dast_runner
     from beeagent_module.integrations.beescan.dast_mediation import DastMediation
@@ -2101,7 +2173,7 @@ def test_dast_response_body_oserror_preserves_safe_phase_diagnostic(
     original = DastMediation.event
 
     def interrupted(self, protocol, connection, *, read_size=1):
-        if self.failure_diagnostic["phase"] == "response_body":
+        if self.failure_diagnostic["phase"] == phase:
             raise OSError("private transport failure")
         return original(self, protocol, connection, read_size=read_size)
 
@@ -2132,7 +2204,7 @@ def test_dast_response_body_oserror_preserves_safe_phase_diagnostic(
     assert status["completed_count"] == 0
     assert status["denial_reasons"].get("OSError", 0) >= 1
     assert status["mediator_diagnostic"] == {
-        "phase": "response_body",
+        "phase": phase,
         "exception_category": "OSError",
     }
     assert status["cleanup_verified"]

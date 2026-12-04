@@ -38,6 +38,7 @@ def general(execution, monkeypatch):
         "unresolved_source": False,
         "builder": False,
         "positional_builder": False,
+        "page_bodies": {},
     }
 
     def capture(policy, *, reauthorize, investigation, on_attempt, deadline):
@@ -108,6 +109,8 @@ def general(execution, monkeypatch):
             body, media = "No disclosure", "text/plain"
         if path == "/" and state["assessment_body"] is not None:
             body = state["assessment_body"]
+        if path in state["page_bodies"]:
+            body, media = state["page_bodies"][path], "text/html"
         return json.dumps(
             {
                 "origin": policy.origin,
@@ -908,6 +911,88 @@ def test_integrated_deadline_preserves_case_and_accounting(
     assert snapshot.json(result["run_id"], "report.json")["status"] == "TIMEOUT"
 
 
+def test_large_case_report_remains_bounded(general):
+    run, state, _, harness = general
+    state["assessment_body"] = "".join(
+        f'<a href="/item-{index:03d}">Item {index}</a>' for index in range(64)
+    )
+    state["page_bodies"] = {
+        f"/item-{page:03d}": "".join(
+            f'<a href="/child-{page:03d}-{index:03d}">Item</a>' for index in range(8)
+        )
+        for page in range(20)
+    }
+    result = run("Assess web security")
+    case, snapshot = load_case(harness.root, result["case_id"])
+    snapshot.verify()
+    assert len(json.dumps(case, indent=2).encode()) > 65536
+    report = harness.root / "runs" / result["case_id"] / "module-beescan/case_report.md"
+    assert report.stat().st_size < 65536
+    full = json.loads(report.with_name("case_report.json").read_text())
+    assert full == case
+
+
+def test_multifamily_pending_checkpoint_is_recoverable(discovery_dast, monkeypatch):
+    from beeagent_module.integrations.beescan import dast
+
+    run, state, calls, harness, active = discovery_dast
+    state["assessment_body"] = '<img src="/retrieve?document=record-7">'
+    observed = []
+
+    def interrupted(**kwargs):
+        from copy import deepcopy
+
+        from beeagent_module.integrations.beescan.case_state import digest
+
+        case_id = kwargs["_assessment"].case.case_id
+        path = harness.root / "runs" / case_id / "module-beescan/case.json"
+        original = path.read_bytes()
+        case, snapshot = load_case(harness.root, case_id)
+        snapshot.verify()
+        assert case["pending"] and not case["metrics"]["request_count_exact"]
+        assert case["assessments"][0]["pending"]
+        assert case["assessments"][0]["run_id"] is None
+        entry = case["assessments"][0]["action"]["entry"]
+        assert entry["evidence_refs"]
+        assert snapshot.json(entry["source_run_id"], "source.json")
+        for mutation in ("pending", "count", "source", "outcome"):
+            altered = deepcopy(case)
+            record = altered["assessments"][0]
+            if mutation == "pending":
+                record["pending"] = False
+            elif mutation == "count":
+                record["request_count"] = 1
+            elif mutation == "source":
+                record["source_sha256"] = "0" * 64
+            else:
+                altered["outcomes"].append(
+                    {
+                        "family": "path_traversal",
+                        "action_id": record["action_id"],
+                        "status": "CANDIDATE",
+                        "evidence_refs": entry["evidence_refs"],
+                        "finding_ids": [],
+                        "reason": None,
+                    }
+                )
+            path.write_text(json.dumps({"state": altered, "sha256": digest(altered)}))
+            with pytest.raises((ValueError, FileNotFoundError)):
+                load_case(harness.root, case_id)
+        path.write_bytes(original)
+        observed.append(case_id)
+        raise OSError("controlled_child_interruption")
+
+    monkeypatch.setattr(dast, "execute_dast_investigation", interrupted)
+    result = run("Assess web security")
+    assert observed and result["status"] == "ERROR", result
+    case, snapshot = load_case(harness.root, observed[0])
+    snapshot.verify()
+    before = list(calls)
+    resumed = run("Assess web security", resume_case_id=case["case_id"])
+    assert resumed["status"] == "REFUSED"
+    assert calls == before and not active
+
+
 def test_multifamily_partial_traversal_continues_to_disclosure(discovery_dast):
     run, state, calls, harness, active = discovery_dast
     state.update(
@@ -1577,6 +1662,31 @@ def test_multifamily_eligible_budget_stop_is_partial(
             load_multifamily_case(substituted, snapshot, result["case_id"])
 
 
+def test_multifamily_terminal_verification_decision_stops_without_retry(
+    discovery_dast, monkeypatch
+):
+    from dataclasses import replace
+
+    from beescan.domain import assessment_selection
+
+    run, state, _calls, _harness, active = discovery_dast
+    state["assessment_body"] = '<img src="/read?file=fixture">'
+    original = assessment_selection.decide_verification
+    decisions = []
+
+    def terminal(*args, **kwargs):
+        decisions.append(1)
+        return replace(
+            original(*args, **kwargs), family=None, reason="no_eligible_source"
+        )
+
+    monkeypatch.setattr(assessment_selection, "decide_verification", terminal)
+    result = run("Assess web security")
+    assert decisions == [1]
+    assert active == []
+    assert result["status"] != "TIMEOUT"
+
+
 def test_multifamily_unavailable_profile_is_unsupported(discovery_dast):
     run, state, calls, harness, active = discovery_dast
     state["assessment_body"] = '<img src="/read?file=fixture">'
@@ -1600,3 +1710,105 @@ def test_access_discovery_ignores_valueless_attributes():
         '<input name="q" value="ok"></form>'
     )
     assert parser.links == ["/search?q=ok"]
+
+
+def test_real_investigation_defers_before_zap_when_plan_exceeds_approval(
+    discovery_dast,
+):
+    from beeagent_module.integrations.beescan.case_state import load_case
+
+    run, state, calls, harness, active = discovery_dast
+    state["assessment_body"] = '<img src="/read?file=fixture">'
+    state["dast"]["approval"]["profile"] = "traversal-nonrecursive-v1"
+    state["dast"]["approval"]["request_budget"] = 5
+    result = run("Assess Path Traversal")
+    assert active == []
+    assert result["reason"] == "request_budget_exhausted"
+    saved, snapshot = load_case(harness.root, result["case_id"])
+    assert result["verification_budget_plan"]["required_requests"] == 9
+    assert result["verification_budget_plan"]["effective_requests"] == 5
+    assert saved["assessment"] is None
+    snapshot.verify()
+
+
+def test_multifamily_preflight_persists_budget_refusal(discovery_dast):
+    from beeagent_module.integrations.beescan.case_state import load_case
+
+    run, state, calls, harness, active = discovery_dast
+    state["assessment_body"] = '<img src="/read?file=fixture">'
+    state["dast"]["approval"]["profile"] = "traversal-nonrecursive-v1"
+    state["dast"]["approval"]["request_budget"] = 5
+    result = run("Assess web security")
+    assert active == []
+    assert (
+        result["coverage_summary"]["path_traversal"]["reason"]
+        == "request_budget_exhausted"
+    ), result.get("coverage_summary")
+    saved, snapshot = load_case(harness.root, result["case_id"])
+    assert saved["assessments"][0]["budget_plan"]["required_requests"] == 9
+    assert saved["assessments"][0]["budget_plan"]["effective_requests"] == 5
+    assert saved["assessments"][0]["run_id"] is None
+    snapshot.verify()
+
+
+def test_multifamily_preflight_rejects_insufficient_global_budget(discovery_dast):
+    from beeagent_module.integrations.beescan.case_state import load_case
+
+    run, state, calls, harness, active = discovery_dast
+    state["assessment_body"] = '<img src="/read?file=fixture">'
+    state["dast"]["approval"]["profile"] = "traversal-nonrecursive-v1"
+    state["dast"]["approval"]["request_budget"] = 10
+    harness.config["adaptive"]["max_requests"] = 9
+    result = run("Assess web security")
+    assert active == []
+    saved, snapshot = load_case(harness.root, result["case_id"])
+    plan = saved["assessments"][0]["budget_plan"]
+    assert plan["required_requests"] == 9
+    assert plan["effective_requests"] < 9
+    assert plan["approval_budget"] == 10
+    assert plan["remaining_budget"] == plan["effective_requests"]
+    snapshot.verify()
+
+
+def test_multifamily_reserves_complete_verification_budget(discovery_dast):
+    run, state, calls, harness, active = discovery_dast
+    state["assessment_body"] = '<img src="/read?file=fixture">'
+    state["dast"]["approval"]["profile"] = "traversal-nonrecursive-v1"
+    state["dast"]["approval"]["request_budget"] = 10
+    harness.config["adaptive"]["max_requests"] = 10
+    result = run("Assess web security")
+    assert len(calls) == 1
+    assert active and active[0][1] == 9
+    assert result["request_count"] <= 10
+
+
+def test_multifamily_does_not_reserve_for_an_ordinary_query_link(discovery_dast):
+    run, state, calls, harness, active = discovery_dast
+    state["assessment_body"] = '<a href="/product?id=1">Product</a>'
+    state["dast"]["approval"]["profile"] = "traversal-nonrecursive-v1"
+    state["dast"]["approval"]["request_budget"] = 10
+    harness.config["adaptive"]["max_requests"] = 10
+    run("Assess web security for path traversal")
+    assert len(calls) > 1
+
+
+def test_multifamily_discovers_nested_query_without_persisting_values(discovery_dast):
+    from beeagent_module.integrations.beescan.case_state import load_case
+
+    run, state, calls, harness, active = discovery_dast
+    state["assessment_body"] = '<a href="/catalogue?ref=transient-id-91">Details</a>'
+    state["page_bodies"]["/catalogue?ref=transient-id-91"] = (
+        '<img src="/asset?name=transient-file-92">'
+    )
+    state["dast"]["approval"]["profile"] = "traversal-nonrecursive-v1"
+    state["dast"]["approval"]["request_budget"] = 10
+    harness.config["adaptive"]["max_requests"] = 20
+    result = run("Assess web security for path traversal")
+    assert "/catalogue?ref=transient-id-91" in calls
+    assert active and active[0][0] == ("/asset?name=transient-file-92",)
+    _, snapshot = load_case(harness.root, result["case_id"])
+    snapshot.verify()
+    for path in harness.root.rglob("*.json"):
+        content = path.read_text()
+        assert "transient-id-91" not in content
+        assert "transient-file-92" not in content

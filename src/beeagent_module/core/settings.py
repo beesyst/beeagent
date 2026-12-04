@@ -292,6 +292,7 @@ def validate_settings(
     from beeagent_module.integrations.beescan.policy import validate_beescan_settings
 
     _validate_ai_profiles_settings(settings)
+    _validate_bitrix_embedded_app_settings(settings)
     validate_beescan_settings(settings, validate_contracts=not bootstrap)
 
     rop_enabled = _is_module_enabled(settings, "beeagent-rop")
@@ -304,7 +305,6 @@ def validate_settings(
         _validate_beedrill_ai_assist_settings(settings)
     _validate_bitrix_settings(settings, require_writeback_credentials=rop_enabled)
     _validate_bitrix_widget_settings(settings)
-    _validate_bitrix_embedded_app_settings(settings)
 
     if rop_enabled:
         _validate_rop_settings(settings, project_root)

@@ -57,5 +57,8 @@ storage/*
 storage/mock/*
 !storage/mock/rop_batch_sample.json
 
+# Local test and browser evidence; keep outside source commits.
+artifacts/
+
 scripts/*
 note.txt

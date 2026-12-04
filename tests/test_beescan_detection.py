@@ -576,6 +576,63 @@ def test_namespace_cleanup_closes_user_even_if_net_close_fails(approved, monkeyp
         original_close(net_fd)
 
 
+@pytest.mark.parametrize(
+    "marker, expected",
+    [(b"0", 0), (b"1", 1), (b"2", 2), (b"x", None), (b"xx", None), (None, None)],
+)
+def test_capture_attempt_marker_accounting(approved, monkeypatch, marker, expected):
+    from beeagent_module.integrations.beescan import egress
+
+    policy, _, _ = approved
+    original_stat = Path.stat
+    executables = {
+        "/usr/bin/nsenter",
+        "/usr/bin/bwrap",
+        "/usr/sbin/nft",
+        "/usr/bin/prlimit",
+        "/usr/bin/python3",
+    }
+
+    def stat(path, *args, **kwargs):
+        if str(path) in executables:
+            return SimpleNamespace(st_uid=0, st_mode=0)
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(runner.Path, "stat", stat)
+    monkeypatch.setattr(runner.os, "access", lambda *args: True)
+    monkeypatch.setattr(
+        runner, "_open_namespace", lambda *args: os.open("/dev/null", os.O_RDONLY)
+    )
+    monkeypatch.setattr(
+        runner.fcntl, "ioctl", lambda descriptor, *args: os.dup(descriptor)
+    )
+    monkeypatch.setattr(runner, "validate_firewall", lambda *args: None)
+    monkeypatch.setattr(egress, "checkpoint", lambda *args: None)
+    monkeypatch.setattr(runner, "_sandbox", lambda *args: [])
+    calls = []
+
+    def process(argv, **kwargs):
+        if "/attempt" not in argv:
+            return 0, b"{}"
+        path = Path(argv[argv.index("/attempt") - 1])
+        if marker is None:
+            path.unlink()
+        else:
+            path.write_bytes(marker)
+        return 1, b""
+
+    monkeypatch.setattr(runner, "bounded_process", process)
+    reason = "request_count_unverified" if expected is None else "capture_failed"
+    with pytest.raises(ValueError, match=reason):
+        runner.run_detection_provider(
+            policy,
+            reauthorize=lambda: None,
+            investigation={"relative_url": "/", "body_bytes_max": 1024},
+            on_attempt=calls.append,
+        )
+    assert calls == [True] * (expected if expected is not None else 0)
+
+
 def test_expiry_at_execution_boundary_refuses(approved, monkeypatch):
     policy, _, root = approved
     monkeypatch.setattr(host, "verify_resolution", lambda policy: None)

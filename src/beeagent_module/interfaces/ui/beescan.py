@@ -66,6 +66,127 @@ def results_severity(query):
     return severity
 
 
+def _case_target(row):
+    return (row.get("intake") or row.get("context") or {}).get("target") or row.get(
+        "owner_target"
+    )
+
+
+def _results_row(service, row, actor, locale):
+    from beeagent_module.interfaces.ui.conversation import (
+        _STATUS_TONES,
+        case_href,
+        status_label,
+    )
+    from beeagent_module.interfaces.ui.read_model import _format_date_display
+
+    ru = locale == "ru"
+    case_id = row["case_id"]
+    summary = row.get("summary", {})
+    complete = summary.get("findings_complete", row.get("findings_complete", False))
+    findings = summary.get("findings", row["findings"])
+    reviews = {}
+    readiness = row.get("report_readiness", "unavailable")
+    run_id = row["run_id"]
+    if not row.get("conversation") and (
+        findings or row["status"] in {"CANDIDATE", "MATCH", "PARTIAL", "INCONCLUSIVE"}
+    ):
+        try:
+            view = service.inspect(case_id, actor)
+            complete = view.get("evidence_authenticated") is True
+            if complete:
+                findings = view["findings"]
+                reviews = view["finding_reviews"]
+                readiness = view["report_readiness"]
+                run_id = view["run_id"]
+        except OSError, ValueError, KeyError, TypeError:
+            complete = False
+    if row.get("conversation"):
+        for child in reversed(summary.get("runs", [])):
+            if (
+                child["authenticated"]
+                and child.get("report_readiness", "unavailable") != "unavailable"
+            ):
+                run_id = child["run_id"]
+                readiness = child["report_readiness"]
+                break
+    report_labels = {
+        "ready": ("Готов", "Ready"),
+        "incomplete": ("Неполный отчёт", "Incomplete report"),
+        "review_required": ("Требуется проверка", "Review required"),
+        "draft": ("Черновик", "Draft"),
+        "rejected": ("Отклонён", "Rejected"),
+        "inconclusive": ("Недостаточно данных", "Inconclusive"),
+    }
+    states = readiness.split(", ")
+    report_labels_for_row = [
+        report_labels[state][0 if ru else 1]
+        for state in states
+        if state in report_labels
+    ]
+    target = _case_target(row)
+    unavailable = "Недоступно" if ru else "Unavailable"
+    verified = (
+        [
+            finding
+            for finding in findings
+            if finding.get("review_disposition", reviews.get(finding["finding_id"]))
+            == "verified"
+        ]
+        if complete
+        else []
+    )
+    indicators = (
+        [
+            {
+                "label": f"{level[0].upper()} {sum(finding.get('severity') == level for finding in verified)}",
+                "href": case_href(case_id, locale, level),
+            }
+            for level in FINDING_SEVERITIES
+        ]
+        if complete
+        else [{"label": unavailable, "href": case_href(case_id, locale)}]
+    )
+    if complete:
+        candidates = sum(
+            finding.get(
+                "review_disposition", reviews.get(finding["finding_id"], "candidate")
+            )
+            == "candidate"
+            for finding in findings
+        )
+        if candidates:
+            indicators.append(
+                {
+                    "label": ("Кандидаты" if ru else "Candidates") + f" {candidates}",
+                    "href": case_href(case_id, locale),
+                }
+            )
+    return {
+        "title": {"label": row.get("display_title", case_id)},
+        "created": {"label": _format_date_display(row.get("created_at"), locale)},
+        "target": {
+            "label": target or "—",
+            "href": case_href(case_id, locale) if target else None,
+        },
+        "status": {
+            "label": status_label(row["status"], ru),
+            "tone": _STATUS_TONES.get(row["status"], "secondary"),
+        },
+        "findings": indicators,
+        "report": {
+            "label": " · ".join(report_labels_for_row)
+            if report_labels_for_row
+            else unavailable,
+            "href": case_href(case_id, locale) if report_labels_for_row else None,
+        },
+        "details": {
+            "label": "Подробнее" if ru else "Details",
+            "href": case_href(case_id, locale),
+        },
+    }
+
+
 def _workspace_context(service, query, actor):
     from datetime import UTC, datetime
 
@@ -79,6 +200,7 @@ def _workspace_context(service, query, actor):
         "q",
         "tab",
         "page",
+        "page_size",
         "status",
         "sort",
         "severity",
@@ -91,11 +213,21 @@ def _workspace_context(service, query, actor):
     if type(search) is not str or len(search) > 128:
         raise ValueError("invalid_beescan_search")
     page = query.get("page", "1")
-    if not isinstance(page, str) or not page.isdecimal() or not 1 <= int(page) <= 10000:
+    if (
+        not isinstance(page, str)
+        or not page.isdecimal()
+        or len(page) > 5
+        or not 1 <= int(page) <= 10000
+    ):
         raise ValueError("invalid_beescan_page")
+    page_size = query.get("page_size", "25")
+    if type(page_size) is not str or page_size not in {"25", "50", "100"}:
+        raise ValueError("invalid_beescan_page_size")
+    page_size = int(page_size)
     status_filter = query.get("status", "")
     if status_filter not in {
         "",
+        "READY",
         "QUEUED",
         "RUNNING",
         "CANDIDATE",
@@ -209,7 +341,7 @@ def _workspace_context(service, query, actor):
             + " "
             + row["status"]
             + " "
-            + (row["intake"]["target"] if row["intake"] else "")
+            + (_case_target(row) or "")
         ).casefold()
     ]
     if status_filter:
@@ -220,15 +352,17 @@ def _workspace_context(service, query, actor):
         )
     search_empty = bool(search and not records)
     total_records = len(records)
-    offset = (int(page) - 1) * 25
-    records = records[offset : offset + 25]
+    page = int(page)
+    offset = (page - 1) * page_size
+    records = records[offset : offset + page_size]
     return {
         "search_empty": search_empty,
         "title": labels["title"],
         "labels": labels,
         "selected": selected,
         "records": records,
-        "page": int(page),
+        "page": page,
+        "page_size": page_size,
         "total_records": total_records,
         "status_filter": status_filter,
         "sort": sort,
@@ -568,6 +702,44 @@ def inspection(selected, config, locale="en", *, settings=None):
             },
         ]
     )
+    single_session = selected.get("single_session")
+    if single_session:
+        sections.insert(
+            1,
+            {
+                "id": "single-session-access",
+                "title": "Single-session access control"
+                if not ru
+                else "Контроль доступа одной сессии",
+                "items": [
+                    item(
+                        "profile",
+                        "Профиль" if ru else "Profile",
+                        single_session["profile"],
+                    ),
+                    item(
+                        "own",
+                        "Свой объект" if ru else "Own object",
+                        single_session["own"],
+                    ),
+                    item(
+                        "foreign",
+                        "Чужой объект" if ru else "Foreign object",
+                        single_session["foreign"],
+                    ),
+                    item(
+                        "controls",
+                        "Контроли" if ru else "Controls",
+                        ", ".join(
+                            control["slot"] + ": " + control["status"]
+                            for control in single_session["controls"]
+                        )
+                        or unavailable,
+                        explanation,
+                    ),
+                ],
+            },
+        )
     if ambiguous_controls:
         sections[-1]["items"].append(
             item(
@@ -664,31 +836,18 @@ def workspace(service, query, actor):
         )
     )
     if tab == "results":
-        severity = query.get("severity")
-        case_summary = selected.get("summary") if selected and severity else None
-        if case_summary is not None:
-            selected = None
-        elif selected and severity:
-            selected = {
-                **selected,
-                "findings": [
-                    finding
-                    for finding in selected["findings"]
-                    if selected["evidence_authenticated"]
-                    and finding.get("severity") == severity
-                ],
-            }
         table_query = {
             "lang": locale,
             "tab": "results",
+            "page_size": model["page_size"],
+            **({"run_id": query["run_id"]} if query.get("run_id") else {}),
             **({"q": model["search"]} if model["search"] else {}),
             **({"status": model["status_filter"]} if model["status_filter"] else {}),
             **({"sort": model["sort"]} if model["sort"] != "recent" else {}),
         }
         table_href = "/beescan?" + urlencode(table_query)
-        pages = max(1, (model["total_records"] + 24) // 25)
-        context = inspection(
-            selected, config, locale, settings=service.reload_settings()
+        pages = max(
+            1, (model["total_records"] + model["page_size"] - 1) // model["page_size"]
         )
         layout = [
             {
@@ -698,7 +857,12 @@ def workspace(service, query, actor):
                 "title": labels["cases"],
                 "mobile": "md",
                 "toolbar": {
-                    "hidden": {"lang": locale, "tab": "results"},
+                    "hidden": {
+                        "lang": locale,
+                        "tab": "results",
+                        "page_size": str(model["page_size"]),
+                        **({"run_id": query["run_id"]} if query.get("run_id") else {}),
+                    },
                     "fields": [
                         {
                             "name": "q",
@@ -716,6 +880,9 @@ def workspace(service, query, actor):
                                 *[
                                     {"value": value, "label": value}
                                     for value in (
+                                        "READY",
+                                        "QUEUED",
+                                        "RUNNING",
                                         "CANDIDATE",
                                         "NO_MATCH",
                                         "MATCH",
@@ -753,99 +920,60 @@ def workspace(service, query, actor):
                 "columns": [
                     {
                         "key": "title",
-                        "label": "Название" if ru else "Case title",
+                        "label": "Название" if ru else "Name",
                         "cell": "text",
                     },
-                    {"key": "target", "label": labels["target"], "cell": "text"},
+                    {"key": "target", "label": labels["target"], "cell": "link"},
                     {
                         "key": "created",
-                        "label": "Дата" if ru else "Created",
+                        "label": "Дата" if ru else "Date",
                         "cell": "text",
                     },
-                    {"key": "mode", "label": labels["mode"], "cell": "text"},
                     {
                         "key": "status",
                         "label": "Статус" if ru else "Status",
-                        "cell": "text",
+                        "cell": "badge",
                     },
                     {
                         "key": "findings",
-                        "label": "Находки" if ru else "Findings",
-                        "cell": "text",
+                        "label": labels["findings"],
+                        "cell": "actions",
+                        "actions_align": "start",
                     },
                     {
                         "key": "report",
                         "label": "Отчёт" if ru else "Report",
-                        "cell": "text",
+                        "cell": "link",
                     },
-                    {"key": "actions", "label": "", "cell": "actions"},
+                    {
+                        "key": "details",
+                        "label": "Подробнее" if ru else "Details",
+                        "cell": "link",
+                    },
                 ],
                 "rows": [
-                    {
-                        "title": {"label": row.get("display_title", row["case_id"])},
-                        "created": {"label": row.get("created_at", "—")},
-                        "target": {
-                            "label": row["intake"]["target"] if row["intake"] else "—"
-                        },
-                        "mode": {"label": row["mode"].title()},
-                        "status": {"label": row["status"]},
-                        "findings": {
-                            "label": ("См. запуски" if ru else "See child runs")
-                            if row.get("conversation")
-                            else str(len(row["findings"]))
-                        },
-                        "report": {"label": row.get("report_readiness", "unavailable")},
-                        "actions": [
-                            {
-                                "href": table_href
-                                + "&"
-                                + urlencode(
-                                    {"run_id": row["run_id"], "page": model["page"]}
-                                ),
-                                "label": "Подробнее" if ru else "Details",
-                            },
-                            {
-                                "action_id": "beescan_rename",
-                                "label": "Переименовать" if ru else "Rename",
-                                "flow": "direct_execute",
-                                "args": {"case_id": row["case_id"]},
-                                "fields": [
-                                    {
-                                        "name": "title",
-                                        "label": "Название" if ru else "Title",
-                                        "type": "text",
-                                        "required": True,
-                                        "max_length": 160,
-                                        "value": row.get(
-                                            "display_title", row["case_id"]
-                                        )[:160],
-                                    }
-                                ],
-                            },
-                            {
-                                "action_id": "beescan_archive",
-                                "label": "Архивировать" if ru else "Archive",
-                                "flow": "direct_execute",
-                                "confirmation": "Archive Case?",
-                                "args": {"case_id": row["case_id"]},
-                                "fields": [
-                                    {
-                                        "name": "confirmation",
-                                        "label": "Введите ARCHIVE"
-                                        if ru
-                                        else "Type ARCHIVE",
-                                        "type": "text",
-                                        "required": True,
-                                        "value": "",
-                                    }
-                                ],
-                            },
-                        ],
-                    }
+                    _results_row(service, row, actor, locale)
                     for row in model["records"]
                 ],
                 "pagination": {
-                    "label": "Страницы" if ru else "Pages",
+                    "label": f"{model['page']} / {pages} · {model['total_records']}",
+                    "page": model["page"],
+                    "total": model["total_records"],
+                    "page_size": {
+                        "current": str(model["page_size"]),
+                        "options": [
+                            {
+                                "value": str(size),
+                                "label": str(size),
+                                "active": size == model["page_size"],
+                                "href": "/beescan?"
+                                + urlencode(
+                                    {**table_query, "page_size": size, "page": 1}
+                                ),
+                            }
+                            for size in (25, 50, 100)
+                        ],
+                    },
                     "pages": [
                         {
                             "number": number,
@@ -858,103 +986,6 @@ def workspace(service, query, actor):
                 },
             }
         ]
-        if case_summary is not None:
-            from beeagent_module.interfaces.ui.conversation import results_href
-
-            findings = (
-                [
-                    finding
-                    for finding in case_summary["findings"]
-                    if finding.get("severity") == severity
-                ]
-                if case_summary.get("findings_complete")
-                else []
-            )
-            label = "Находки" if ru else "Findings"
-            title = f"{label} · {severity.title()}"
-            if findings:
-                layout.append(
-                    {
-                        "type": "quick_links",
-                        "width": 12,
-                        "title": title,
-                        "items": [
-                            {
-                                "label": finding["title"],
-                                "href": results_href(finding["run_id"], locale)
-                                + "&"
-                                + urlencode({"severity": severity}),
-                            }
-                            for finding in findings
-                        ],
-                    }
-                )
-            else:
-                layout.append(
-                    {
-                        "type": "state_grid",
-                        "width": 12,
-                        "title": title,
-                        "items": [
-                            {
-                                "label": label,
-                                "value": (
-                                    "0"
-                                    if case_summary.get("findings_complete")
-                                    else ("Недоступно" if ru else "Unavailable")
-                                ),
-                            }
-                        ],
-                    }
-                )
-        elif not selected:
-            layout.append(
-                {
-                    "type": "state_grid",
-                    "width": 12,
-                    "title": "Результаты" if ru else "Results",
-                    "items": [
-                        {
-                            "label": labels["cases"],
-                            "value": "Выберите кейс для просмотра результатов."
-                            if ru
-                            else "Select a Case to inspect saved results.",
-                        }
-                    ],
-                }
-            )
-        else:
-            layout.extend(
-                {
-                    "type": "state_grid",
-                    "width": 6,
-                    "title": section["title"],
-                    "items": [
-                        {
-                            "label": item["label"],
-                            "value": item["value"]
-                            + (" · " + item["detail"] if item["detail"] else ""),
-                        }
-                        for item in section["items"]
-                    ],
-                }
-                for section in context["sections"]
-            )
-        if severity and selected:
-            layout.append(
-                {
-                    "type": "state_grid",
-                    "width": 6,
-                    "title": "Фильтр находок" if ru else "Finding filter",
-                    "items": [
-                        {
-                            "label": severity.title(),
-                            "value": str(len(selected["findings"])),
-                        }
-                    ],
-                }
-            )
-        layout.extend(review_workspace(service, selected, actor, locale))
         return {"layout": layout}
     layout = []
     normalized = (
@@ -1016,7 +1047,7 @@ def workspace(service, query, actor):
         fields.append(
             {
                 "name": "test_profile_id",
-                "label": "Test principals (required for two-principal access-control assessment)",
+                "label": "Test access profile (required for access-control assessment)",
                 "type": "select",
                 "required": False,
                 "value": "",
@@ -1133,6 +1164,71 @@ def workspace(service, query, actor):
         }
     )
     return {"layout": layout}
+
+
+def _remediation_card(finding, review, assertions, locale):
+    ru = locale == "ru"
+    unavailable = "Недоступно" if ru else "Unavailable"
+    disposition = review["review_disposition"]
+    status = (
+        ("Подтверждено независимой проверкой" if ru else "Independently reviewed")
+        if disposition == "verified"
+        else (
+            ("Недостаточно доказательств" if ru else "Inconclusive evidence")
+            if disposition == "inconclusive"
+            else ("Кандидат, требуется проверка" if ru else "Candidate awaiting review")
+        )
+    )
+    return {
+        "type": "state_grid",
+        "width": 12,
+        "title": "Защитные рекомендации" if ru else "Defensive remediation",
+        "items": [
+            {"label": label, "value": value or unavailable}
+            for label, value in (
+                ("Находка" if ru else "Finding", finding["title"]),
+                ("Основание вывода" if ru else "Basis for confidence", status),
+                (
+                    "Независимые доказательства" if ru else "Independent evidence",
+                    ", ".join(review.get("evidence_refs", [])),
+                ),
+                (
+                    "Наблюдение оператора" if ru else "Operator-reported observation",
+                    assertions.get("observed_behavior"),
+                ),
+                (
+                    "Влияние по отчёту оператора" if ru else "Operator-reported impact",
+                    assertions.get("impact"),
+                ),
+                (
+                    "Рекомендация из отчёта" if ru else "Recorded remediation",
+                    assertions.get("remediation"),
+                ),
+                (
+                    "Ожидаемое поведение" if ru else "Expected behavior",
+                    assertions.get("expected_behavior"),
+                ),
+                (
+                    "Безопасная повторная проверка" if ru else "Safe follow-up",
+                    (
+                        "Добавьте регрессионный тест ожидаемого поведения в тестовой среде. "
+                        "Сохраните результаты для независимой проверки."
+                        if ru
+                        else "Add a regression test for the expected behavior in a test environment. "
+                        "Save the results for independent review."
+                    ),
+                ),
+                (
+                    "Открытые вопросы" if ru else "Unknowns",
+                    (
+                        "Результат исправления ещё предстоит подтвердить."
+                        if ru
+                        else "The result of remediation remains to be verified."
+                    ),
+                ),
+            )
+        ],
+    }
 
 
 def review_workspace(service, selected, actor, locale):
@@ -1341,6 +1437,7 @@ def review_workspace(service, selected, actor, locale):
                 "actions": actions,
             }
         )
+        assertions = {}
         if latest:
             import json
 
@@ -1386,6 +1483,8 @@ def review_workspace(service, selected, actor, locale):
                     ],
                 }
             )
+        if status["review_disposition"] in {"verified", "candidate", "inconclusive"}:
+            previews.append(_remediation_card(finding, status, assertions, locale))
         for report in status["reports"]:
             for output in (
                 "json",

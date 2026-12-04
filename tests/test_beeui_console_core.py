@@ -74,10 +74,9 @@ def test_console_navigation_is_flat() -> None:
         (resolve_localized_text(item.title, "en", "en"), item.path, item.icon)
         for item in config.navigation
     ] == [
-        ("BeeScan", "/beescan", "shield"),
         ("Dashboard", "/", "dashboard"),
+        ("BeeScan", "/beescan", "shield"),
         ("ROP", "/rop", "users"),
-        ("Runs", "/runs", "activity"),
         ("Modules", "/modules", "apps"),
     ]
     assert all(not item.children for item in config.navigation)
@@ -85,13 +84,12 @@ def test_console_navigation_is_flat() -> None:
         route_prefix="", navigation=config.navigation, active_path="/rop"
     )
     assert [item["path"] for item in navigation] == [
-        "/beescan",
         "/",
+        "/beescan",
         "/rop",
-        "/runs",
         "/modules",
     ]
-    assert [item["active"] for item in navigation] == [False, False, True, False, False]
+    assert [item["active"] for item in navigation] == [False, False, True, False]
 
 
 def test_beeui_app_builds(tmp_path: Path) -> None:

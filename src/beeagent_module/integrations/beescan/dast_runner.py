@@ -231,7 +231,12 @@ def run_zap(
     profile="rule6-v1",
 ):
     if (
-        profile not in {"rule6-v1", "traversal-nonrecursive-v1"}
+        profile
+        not in {
+            "rule6-v1",
+            "traversal-nonrecursive-v1",
+            "traversal-start-prefix-v1",
+        }
         or origin != transport.origin
         or type(request_budget) is not int
         or not 1 <= request_budget <= 100
@@ -246,12 +251,15 @@ def run_zap(
         )
     ):
         raise ValueError("invalid_zap_request")
-    targets = (
-        verification_targets(entries[0])
-        + verification_targets(entries[0], "superfluous-url-decode")[1:]
-        if profile != "rule6-v1"
-        else ()
-    )
+    if profile == "traversal-nonrecursive-v1":
+        targets = (
+            verification_targets(entries[0])
+            + verification_targets(entries[0], "superfluous-url-decode")[1:]
+        )
+    elif profile == "traversal-start-prefix-v1":
+        targets = verification_targets(entries[0], "start-prefix")
+    else:
+        targets = ()
     if targets and len(entries) != 1:
         raise ValueError("invalid_zap_request")
     observations = {}
@@ -441,7 +449,7 @@ def run_zap(
                             "origin": origin,
                             "entries": entries,
                             "seconds": seconds - 2,
-                            **({"profile": profile} if targets else {}),
+                            "profile": profile,
                         }
                     ),
                 ],
@@ -453,7 +461,9 @@ def run_zap(
                 capture_stderr=False,
             )
             worker_diagnostic["exit_code"] = code
-            worker_diagnostic["signal"] = -code if code is not None and code < 0 else None
+            worker_diagnostic["signal"] = (
+                -code if code is not None and code < 0 else None
+            )
             worker_diagnostic["mediator_failed"] = mediator.failed
             if code or mediator.failed:
                 try:
@@ -482,11 +492,16 @@ def run_zap(
                 worker_diagnostic["reason_code"] = failure
                 raise ValueError("zap_execution_incomplete")
             result = json.loads(output)
+            expected_rule = {
+                "rule6-v1": "6",
+                "traversal-nonrecursive-v1": "nonrecursive",
+                "traversal-start-prefix-v1": "start-prefix",
+            }[profile]
             if (
                 type(result) is not dict
                 or set(result) != {"complete", "rule_id", "alerts", "entries"}
                 or result["complete"] is not True
-                or result["rule_id"] != ("nonrecursive" if targets else "6")
+                or result["rule_id"] != expected_rule
                 or type(result["entries"]) is not int
                 or result["entries"] != len(entries)
                 or type(result["alerts"]) is not list
@@ -501,7 +516,7 @@ def run_zap(
                     type(alert) is not dict
                     or set(alert)
                     != {"rule_id", "target", "request_sha256", "response_sha256"}
-                    or alert["rule_id"] != "6"
+                    or alert["rule_id"] != expected_rule
                     or type(alert["target"]) is not str
                     or not alert["target"].startswith("/")
                     or alert["target"].startswith("//")
@@ -536,7 +551,14 @@ def run_zap(
                     ]
                     if len(records) != 1 or target not in observations:
                         break
-                    facts.append({**records[0], "oracle": observations[target][1]})
+                    facts.append(
+                        {
+                            "request_sha256": records[0]["request_sha256"],
+                            "response_sha256": records[0]["response_sha256"],
+                            "status_code": records[0]["status_code"],
+                            "oracle": observations[target][1],
+                        }
+                    )
                 result["verification"] = facts
                 result["host_complete"] = result["host_complete"] and len(
                     mediator.records
@@ -544,7 +566,9 @@ def run_zap(
                 covered = result["host_complete"] and verification_coverage(facts)
                 result["alerts"] = [
                     {
-                        "rule_id": "nonrecursive",
+                        "rule_id": "start-prefix"
+                        if profile == "traversal-start-prefix-v1"
+                        else "nonrecursive",
                         "target": targets[index],
                         "request_sha256": facts[index]["request_sha256"],
                         "response_sha256": facts[index]["response_sha256"],

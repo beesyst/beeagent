@@ -572,6 +572,8 @@ def load_web_dast(service, settings, case_id, finding_id, actor):
             if record["pending"] or record.get("deferred") is not None:
                 continue
             child = snapshot.json(record["run_id"], "case.json")["state"]
+            if child.get("schema_version") == 10:
+                continue
             if child.get("schema_version") == 8:
                 comparison = snapshot.json(
                     record["run_id"], "administrative_comparison.json"

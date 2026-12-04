@@ -170,6 +170,22 @@ def test_configuration_and_policy(settings, approved):
 
 
 @pytest.mark.parametrize(
+    "value",
+    [None, {}, {"enabled": "false"}, {"enabled": 1}, {"enabled": False, "extra": True}],
+)
+def test_login_bootstrap_settings_fail_closed(settings, value):
+    settings["beescan"]["investigation"]["login_bootstrap"] = value
+    with pytest.raises(RuntimeError, match="login_bootstrap"):
+        host.validate_investigation_settings(settings, require_ai_key=False)
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_login_bootstrap_settings_accept_explicit_boolean(settings, value):
+    settings["beescan"]["investigation"]["login_bootstrap"] = {"enabled": value}
+    host.validate_investigation_settings(settings, require_ai_key=False)
+
+
+@pytest.mark.parametrize(
     "key,value",
     [
         ("request_budget", 4),
@@ -1423,13 +1439,14 @@ def test_installed_editable_it10_contract(approved, mutation_media, html):
     domain, revision = host._load_domain(local_lab=editable, policy=approved)
     assert domain is web_investigation
     expected = (
-        Path("/home/bee/Pro/beescan/src/beescan/domain/web_investigation.py")
+        host.get_project_root().parent
+        / "beescan/src/beescan/domain/web_investigation.py"
         if editable
         else distribution.locate_file("beescan/domain/web_investigation.py")
     )
     assert Path(domain.__file__).resolve() == Path(str(expected)).resolve()
     if editable:
-        assert revision == "editable:/home/bee/Pro/beescan"
+        assert revision == "editable:" + str(host.get_project_root().parent / "beescan")
     else:
         assert direct["vcs_info"]["vcs"] == "git"
         assert revision == direct["vcs_info"]["commit_id"]
@@ -1531,10 +1548,10 @@ def editable_dependency(tmp_path, monkeypatch):
     import importlib
     import importlib.metadata
 
-    expected = Path("/home/bee/Pro/beescan")
+    expected = tmp_path / "beescan"
+    expected.mkdir()
     project = tmp_path / "beeagent"
     project.mkdir()
-    (tmp_path / "beescan").symlink_to(expected, target_is_directory=True)
     (project / "pyproject.toml").write_text(
         '[tool.uv.sources]\nbeescan = { path = "../beescan", editable = true }\n'
     )
@@ -1560,7 +1577,7 @@ def editable_dependency(tmp_path, monkeypatch):
         monkeypatch.setattr(
             importlib.import_module(name), "__file__", str(expected / "src" / suffix)
         )
-    return distribution
+    return distribution, expected
 
 
 def test_editable_loader_uses_exact_source(editable_dependency, approved):
@@ -1570,7 +1587,7 @@ def test_editable_loader_uses_exact_source(editable_dependency, approved):
 
     domain, revision = host._load_domain(local_lab=True, policy=approved)
     assert domain is web_investigation
-    assert revision == "editable:/home/bee/Pro/beescan"
+    assert revision == "editable:" + str(editable_dependency[1])
     policy = replace(
         approved,
         transport=replace(
@@ -1620,7 +1637,7 @@ def test_editable_loader_requires_controlled_lab_approval(approved, change):
 
 
 @pytest.mark.parametrize(
-    "change", ["stale_git", "wrong_path", "noneditable", "mixed_module"]
+    "change", ["stale_git", "wrong_path", "noneditable", "mixed_module", "symlink"]
 )
 def test_editable_loader_rejects_stale_or_substituted_install(
     approved, monkeypatch, editable_dependency, change
@@ -1628,7 +1645,11 @@ def test_editable_loader_rejects_stale_or_substituted_install(
     import importlib.metadata
     import sys
 
-    if change == "mixed_module":
+    if change == "symlink":
+        expected = editable_dependency[1]
+        expected.rmdir()
+        expected.symlink_to(expected.parent / "foreign", target_is_directory=True)
+    elif change == "mixed_module":
         monkeypatch.setitem(
             sys.modules,
             "beescan.domain.web_investigation",

@@ -8,9 +8,9 @@ import pytest
 from beeagent_module.integrations.beescan.dast import DastPolicy, approval_identity
 from beeagent_module.integrations.beescan.dast_runner import (
     traversal_oracle,
+    verification_coverage,
     verification_fallback_required,
     verification_match_indexes,
-    verification_coverage,
 )
 from beeagent_module.integrations.beescan.dast_worker import (
     fallback_required,
@@ -49,6 +49,7 @@ def policy(approved):
 def test_explicit_profile_approval_and_legacy_identity(policy):
     legacy = asdict(policy)
     legacy.pop("profile")
+    legacy.pop("allowed_profiles")
     for key in ("valid_from", "expires_at"):
         legacy["transport"].pop(key)
     import json
@@ -59,8 +60,13 @@ def test_explicit_profile_approval_and_legacy_identity(policy):
     )
     new = replace(policy, profile="traversal-nonrecursive-v1")
     assert approval_identity(new) != approval_identity(policy)
+    combined = replace(
+        new, allowed_profiles=("traversal-nonrecursive-v1", "traversal-start-prefix-v1")
+    )
+    assert approval_identity(combined) != approval_identity(new)
     config = asdict(new)
     config["entries"] = []
+    config["allowed_profiles"] = []
     for key in ("valid_from", "expires_at"):
         config["transport"][key] = config["transport"][key].isoformat()
     assert DastPolicy.from_config(config) == new
@@ -103,6 +109,18 @@ def test_superfluous_decode_targets_preserve_encoded_source_parameter():
     assert all(target.endswith("&format=text") for target in targets)
     assert fallback_required((200, 400, 400, 400, 400))
     assert not fallback_required((200, 404, 400, 404, 404))
+
+
+def test_start_prefix_profile_binds_the_observed_directory_value(policy):
+    profile = replace(policy, profile="traversal-start-prefix-v1")
+    assert approval_identity(profile) != approval_identity(policy)
+    targets = verification_targets("/image?filename=images/logo.png", "start-prefix")
+    assert len(set(targets)) == 5
+    assert targets[0] == "/image?filename=images/logo.png"
+    assert all("filename=images/" in target for target in targets[1:])
+    assert all("../etc/" in target for target in targets[1:])
+    absolute = verification_targets("/image?filename=/images/logo.png", "start-prefix")
+    assert all("filename=/images/" in target for target in absolute[1:])
 
 
 @pytest.mark.parametrize(
@@ -243,13 +261,16 @@ def test_superfluous_decode_fallback_requires_ambiguous_primary_controls():
 
 def test_incomplete_verification_evidence_cannot_be_covered():
     assert verification_coverage([]) is False
-    assert verification_coverage(
-        [
-            {
-                "request_sha256": "a" * 64,
-                "response_sha256": "b" * 64,
-                "status_code": 200,
-                "oracle": False,
-            }
-        ]
-    ) is False
+    assert (
+        verification_coverage(
+            [
+                {
+                    "request_sha256": "a" * 64,
+                    "response_sha256": "b" * 64,
+                    "status_code": 200,
+                    "oracle": False,
+                }
+            ]
+        )
+        is False
+    )
