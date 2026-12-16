@@ -826,11 +826,26 @@ class BeeAgentUiAdapter:
         payload: dict[str, Any],
         actor: dict[str, str] | None = None,
     ) -> AdapterResult | AdapterErrorResult:
+        if action_id == "beescan_publish_retry":
+            try:
+                return ok_result(self.beescan.retry_publication(payload, actor))
+            except OSError, ValueError, RuntimeError, KeyError, TypeError:
+                self.beescan.logger.warning(
+                    "Conversation result publication retry refused: category=%s",
+                    "publication_unavailable",
+                )
+                return error_result(
+                    "publication_unavailable",
+                    "Не удалось безопасно повторить публикацию результата."
+                    if get_current_locale() == "ru"
+                    else "The result could not be safely republished.",
+                )
         if action_id in {
             "beescan_conversation_create",
             "beescan_terminal_create",
             "beescan_terminal_execute",
             "beescan_terminal_close",
+            "beescan_idor_result_reveal",
             "beescan_ask",
             "beescan_send",
             "beescan_access",
@@ -869,6 +884,22 @@ class BeeAgentUiAdapter:
                     and payload.get("key") == "target"
                     else "permission_denied",
                     "conversation_replay_or_conflict": "case_conflict",
+                    "conversation_revision_conflict": "revision_conflict",
+                    "idor_result_expired": "idor_result_expired",
+                    "idor_result_unavailable": "idor_result_unavailable",
+                    "idor_result_refused": "idor_result_refused",
+                    "idor_result_parent_mismatch": "idor_result_parent_mismatch",
+                    "idor_result_candidate_mismatch": "idor_result_candidate_mismatch",
+                    "idor_result_finding_mismatch": "idor_result_finding_mismatch",
+                    "idor_result_evidence_mismatch": "idor_result_evidence_mismatch",
+                    "idor_result_profile_mismatch": "idor_result_profile_mismatch",
+                    "idor_result_principal_mismatch": "idor_result_principal_mismatch",
+                    "idor_result_origin_mismatch": "idor_result_origin_mismatch",
+                    "idor_result_outcome_unavailable": "idor_result_outcome_unavailable",
+                    "case_login_active": "case_login_active",
+                    "case_not_empty": "case_operation_active",
+                    "web_ownership_invalid": "case_ownership_unverified",
+                    "web_ownership_refused": "case_ownership_unverified",
                     "invalid_web_nonce": "action_expired",
                     "web_nonce_refused": "action_expired",
                     "target_context_required": "context_required",
@@ -879,7 +910,12 @@ class BeeAgentUiAdapter:
                     "invalid_terminal_command": "invalid_input",
                     "invalid_terminal_arguments": "invalid_input",
                     "invalid_terminal_path": "invalid_input",
-                }.get(str(failure), "permission_denied")
+                }.get(
+                    str(failure),
+                    "idor_result_refused"
+                    if action_id == "beescan_idor_result_reveal"
+                    else "permission_denied",
+                )
                 self.beescan.logger.warning(
                     "Conversation action refused: category=%s", code
                 )
@@ -918,7 +954,110 @@ class BeeAgentUiAdapter:
                     "invalid_terminal_command": "Command contains unsupported syntax.",
                     "invalid_terminal_arguments": "Command arguments are invalid.",
                     "invalid_terminal_path": "Workspace path is invalid.",
+                    "case_login_active": (
+                        "Login завершится, прежде чем Case можно будет удалить."
+                        if get_current_locale() == "ru"
+                        else "The active Login must finish before this Case can be deleted."
+                    ),
+                    "case_not_empty": (
+                        "Операция для Case ещё выполняется. Дождитесь её завершения."
+                        if get_current_locale() == "ru"
+                        else "A Case operation is still running. Wait for it to finish."
+                    ),
+                    "case_ownership_unverified": (
+                        "Владелец данных Case не подтверждён. Удаление отклонено."
+                        if get_current_locale() == "ru"
+                        else "Case data ownership could not be verified. Deletion was refused."
+                    ),
+                    "idor_result_expired": (
+                        "Одноразовая выдача истекла. Значение не сохранено; явно подтвердите новую проверку."
+                        if get_current_locale() == "ru"
+                        else "The one-time reveal expired. The value was not saved; explicitly approve a new verification."
+                    ),
+                    "idor_result_unavailable": (
+                        "Одноразовая выдача уже использована или недоступна. Для нового запроса явно подтвердите проверку."
+                        if get_current_locale() == "ru"
+                        else "The one-time reveal was already used or is unavailable. Explicitly approve a new verification before requesting another."
+                    ),
+                    "idor_result_refused": (
+                        "Проверка разрешения или доказательств не пройдена. API key не выдан."
+                        if get_current_locale() == "ru"
+                        else "The authorization or evidence check failed. No API key was issued."
+                    ),
+                    "idor_result_parent_mismatch": (
+                        "Связь между Case, Run и выполнением изменилась. API key не выдан."
+                        if get_current_locale() == "ru"
+                        else "The Case, Run, and child execution binding changed. No API key was issued."
+                    ),
+                    "idor_result_candidate_mismatch": (
+                        "Выполнение больше не находится в терминальном статусе CANDIDATE. API key не выдан."
+                        if get_current_locale() == "ru"
+                        else "The execution is no longer a terminal CANDIDATE. No API key was issued."
+                    ),
+                    "idor_result_finding_mismatch": (
+                        "Finding не связан с сохранённым выполнением. API key не выдан."
+                        if get_current_locale() == "ru"
+                        else "The Finding is not bound to the saved execution. No API key was issued."
+                    ),
+                    "idor_result_evidence_mismatch": (
+                        "Подписанные Evidence не совпадают с результатом выполнения. API key не выдан."
+                        if get_current_locale() == "ru"
+                        else "Signed Evidence does not match the execution result. No API key was issued."
+                    ),
+                    "idor_result_profile_mismatch": (
+                        "Профиль проверки изменился или недоступен. API key не выдан."
+                        if get_current_locale() == "ru"
+                        else "The verification profile changed or is unavailable. No API key was issued."
+                    ),
+                    "idor_result_principal_mismatch": (
+                        "Principal проверки изменился. API key не выдан."
+                        if get_current_locale() == "ru"
+                        else "The verification principal changed. No API key was issued."
+                    ),
+                    "idor_result_origin_mismatch": (
+                        "Origin проверки изменился. API key не выдан."
+                        if get_current_locale() == "ru"
+                        else "The verification origin changed. No API key was issued."
+                    ),
+                    "idor_result_outcome_unavailable": (
+                        "Выдача потреблена, но её статус не удалось сохранить. API key не возвращён."
+                        if get_current_locale() == "ru"
+                        else "The one-time reveal was consumed, but its status could not be saved. The API key was not returned."
+                    ),
                 }.get(str(failure), "Conversation action refused")
+                if action_id == "beescan_conversation_create" and str(failure) in {
+                    "invalid_web_nonce",
+                    "web_nonce_refused",
+                }:
+                    message = (
+                        "Срок действия разрешения на создание кейса истёк. Кейс не создан; нажмите «+» ещё раз."
+                        if get_current_locale() == "ru"
+                        else "Case creation authorization expired. No Case was created; click + to retry."
+                    )
+                elif (
+                    action_id
+                    in {
+                        "beescan_terminal_create",
+                        "beescan_terminal_execute",
+                        "beescan_terminal_close",
+                    }
+                    and str(failure) == "conversation_replay_or_conflict"
+                ):
+                    message = (
+                        "Кейс изменился до подтверждения действия Terminal. Команда не выполнена; обновите панель Terminal и повторите её."
+                        if get_current_locale() == "ru"
+                        else "This Case changed before Terminal accepted the action. The command did not run; refresh the Terminal panel and retry."
+                    )
+                elif action_id in {
+                    "beescan_terminal_create",
+                    "beescan_terminal_execute",
+                    "beescan_terminal_close",
+                } and str(failure) in {"invalid_web_nonce", "web_nonce_refused"}:
+                    message = (
+                        "Срок действия Terminal истёк. Команда не выполнена; обновите панель и повторите её."
+                        if get_current_locale() == "ru"
+                        else "Terminal authorization expired. The command did not run; refresh the panel and retry."
+                    )
                 return error_result(code, message)
         if action_id in {
             "beescan_start",
@@ -971,11 +1110,52 @@ class BeeAgentUiAdapter:
             except PermissionError as error:
                 reason = str(error)
                 if action_id == "beescan_delete" and reason in {
+                    "child_run_missing",
+                    "child_run_evidence_missing",
+                    "child_run_receipt_missing",
+                    "child_run_receipt_invalid",
+                    "child_run_binding_invalid",
+                    "child_run_external_dependency",
+                    "attachment_ownership_unconfirmed",
+                    "attachment_missing",
+                    "web_report_binding_invalid",
+                    "web_report_receipt_unavailable",
+                    "incomplete_review_ownership_unconfirmed",
+                    "human_evidence_intent_invalid",
+                    "human_evidence_ownership_ambiguous",
+                    "human_evidence_missing",
+                    "human_evidence_claim_changed",
+                    "web_ownership_invalid",
+                    "web_ownership_refused",
+                }:
+                    return error_result(
+                        "ownership_unconfirmed",
+                        "Не удалось удалить кейс: невозможно подтвердить принадлежность связанных данных. Кейс сохранён."
+                        if get_current_locale() == "ru"
+                        else "Cannot delete the Case: ownership of related data cannot be confirmed. The Case was preserved.",
+                    )
+                if action_id == "beescan_delete" and reason == "child_run_active":
+                    return error_result(
+                        "child_run_active",
+                        "Удаление недоступно: дочерний Run ещё выполняется."
+                        if get_current_locale() == "ru"
+                        else "Cannot delete the Case while a child Run is active.",
+                    )
+                if action_id == "beescan_delete" and reason == "case_login_active":
+                    return error_result(
+                        "case_login_active",
+                        "Login ещё выполняется. Дождитесь его завершения перед удалением Case."
+                        if get_current_locale() == "ru"
+                        else "Login is still running. Wait for it to finish before deleting this Case.",
+                    )
+                if action_id == "beescan_delete" and reason in {
                     "case_not_empty",
                     "case_has_child_run",
                 }:
                     return error_result(
-                        "permission_denied",
+                        "case_operation_active"
+                        if reason == "case_not_empty"
+                        else "permission_denied",
                         "Удаление недоступно: у кейса есть дочерний запуск."
                         if get_current_locale() == "ru"
                         and reason == "case_has_child_run"
@@ -998,7 +1178,32 @@ class BeeAgentUiAdapter:
                 return error_result(
                     "permission_denied", "BeeScan authorization refused"
                 )
-            except OSError, ValueError, RuntimeError, KeyError, TypeError:
+            except FileNotFoundError:
+                if action_id == "beescan_delete":
+                    return error_result(
+                        "ownership_unconfirmed",
+                        "Не удалось удалить кейс: невозможно подтвердить принадлежность связанных данных. Кейс сохранён."
+                        if get_current_locale() == "ru"
+                        else "Cannot delete the Case: ownership of related data cannot be confirmed. The Case was preserved.",
+                    )
+                return error_result("invalid_input", "BeeScan action refused")
+            except OSError:
+                if action_id == "beescan_delete":
+                    return error_result(
+                        "delete_retry_required",
+                        "Не удалось завершить удаление кейса из-за временной ошибки. Повторите действие для безопасного завершения."
+                        if get_current_locale() == "ru"
+                        else "The Case deletion could not be completed because of a temporary error. Retry the action to complete it safely.",
+                    )
+                return error_result("invalid_input", "BeeScan action refused")
+            except ValueError, RuntimeError, KeyError, TypeError:
+                if action_id == "beescan_delete":
+                    return error_result(
+                        "invalid_input",
+                        "Не удалось безопасно удалить кейс. Кейс сохранён."
+                        if get_current_locale() == "ru"
+                        else "The Case could not be deleted safely. The Case was preserved.",
+                    )
                 return error_result("invalid_input", "BeeScan action refused")
         if action_id in {
             "rop_source_add",

@@ -2,6 +2,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import ssl
 import threading
 import time
@@ -177,7 +178,12 @@ def test_web_traversal_reserves_budget(
     assert all(page.status_code == 200 for page in pages.values())
     if budget >= 10:
         assert "data-graph-canvas" in pages["nodes"].text
-        assert "data-node-inspect=" in pages["nodes"].text
+        graph_data = re.search(r"data-graph-data>([^<]+)</script>", pages["nodes"].text)
+        assert graph_data
+        graph_projection = json.loads(graph_data.group(1))
+        assert graph_projection["nodes"]
+        assert all(node.startswith("entity:") for node in graph_projection["nodes"])
+        assert 'data-node-kind="entity"' in pages["nodes"].text
         assert 'data-beeui-table-id="beescan-network"' in pages["network"].text
         assert "ZAP" in pages["network"].text
         from beeagent_module.integrations.beescan.executions import records_for_run

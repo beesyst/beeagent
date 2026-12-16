@@ -4,12 +4,14 @@ const { chromium } = require(process.argv[2]);
 const [loginCase, output, base] = process.argv.slice(3);
 
 (async () => {
-  const browser = await chromium.launch({ executablePath: process.env.BEEAGENT_BROWSER_EXECUTABLE, headless: true, args: ['--no-sandbox'] });
-  const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+  const browser = await chromium.launch({ executablePath: process.env.BEEAGENT_BROWSER_EXECUTABLE, headless: true, chromiumSandbox: true });
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
   const evidence = {
     events: [],
     errors: [],
     http: [],
+    terminal_posts: [],
+    terminal_context_reads: [],
     static_assets: {},
     documents: 0,
     latency: {
@@ -35,6 +37,14 @@ const [loginCase, output, base] = process.argv.slice(3);
       try {
         const body = JSON.parse(request.postData());
         evidence.actions = (evidence.actions || []).concat(body.action_id);
+        if (body.action_id.startsWith('beescan_terminal_')) {
+          evidence.terminal_posts.push({
+            action_id: body.action_id,
+            case_id: body.payload.case_id,
+            revision: body.payload.revision,
+            command: body.payload.command || null,
+          });
+        }
         if (body.action_id === 'beescan_terminal_create') requestKinds.set(request, 'create_post');
         if (body.action_id === 'beescan_terminal_execute' && body.payload?.command === 'ls') requestKinds.set(request, 'action_post');
       } catch (_) {}
@@ -59,7 +69,7 @@ const [loginCase, output, base] = process.argv.slice(3);
       terminalGetFinishedAt = performance.now();
     }
   });
-  page.on('response', response => {
+  page.on('response', async response => {
     const url = new URL(response.url());
     if (url.pathname.endsWith('/static/js/managed_terminal.js')) {
       evidence.static_assets.managed_terminal = {
@@ -69,6 +79,36 @@ const [loginCase, output, base] = process.argv.slice(3);
     }
     if (url.pathname === '/api/actions/execute' || url.pathname === '/beescan' || url.pathname === '/api/beescan/status') {
       evidence.http.push({ path: url.pathname, method: response.request().method(), case_id: url.searchParams.get('run_id'), tab: url.searchParams.get('tab'), canvas: url.searchParams.get('canvas'), status: response.status() });
+    }
+    if (url.pathname === '/api/beescan/status' && url.searchParams.get('canvas') === 'controls') {
+      try {
+        const body = await response.json();
+        evidence.terminal_context_reads.push({
+          case_id: body.data?.case_id,
+          revision: body.data?.revision,
+          composer_revision: body.data?.presentation?.canvas_composer?.args?.revision,
+        });
+      } catch (_) {}
+    }
+    if (url.pathname === '/api/actions/execute' && response.request().method() === 'POST') {
+      try {
+        const requestBody = JSON.parse(response.request().postData());
+        if (requestBody.action_id.startsWith('beescan_terminal_')) {
+          const body = await response.json();
+          const post = evidence.terminal_posts.find(item =>
+            item.action_id === requestBody.action_id &&
+            item.revision === requestBody.payload.revision &&
+            item.command === (requestBody.payload.command || null) &&
+            !Object.hasOwn(item, 'status')
+          );
+          if (post) Object.assign(post, {
+            status: response.status(),
+            ok: body.ok,
+            error_code: body.error?.code || null,
+            error_message: body.error?.message || null,
+          });
+        }
+      } catch (_) {}
     }
   });
   async function shot(label) { await page.screenshot({ path: `${output}.${label}.png`, fullPage: true }); }
@@ -114,6 +154,16 @@ const [loginCase, output, base] = process.argv.slice(3);
     await page.waitForURL(url => /^web-chat-[a-f0-9]{48}$/.test(url.searchParams.get('run_id')));
     const caseA = new URL(page.url()).searchParams.get('run_id');
     evidence.case_a = caseA;
+    const staleContext = JSON.parse(await page.locator('[data-managed-terminal]').getAttribute('data-terminal-context'));
+    const refusal = await page.request.post(`${base}/api/beescan/__test_login_refusal`, { data: { case_id: caseA } });
+    const refusalBody = await refusal.json();
+    assert(refusal.ok() && refusalBody.ok, 'Login refusal fixture failed');
+    evidence.login_refusal = {
+      rendered_revision: staleContext.revision,
+      current_revision: refusalBody.revision,
+    };
+    assert.notEqual(evidence.login_refusal.rendered_revision, evidence.login_refusal.current_revision);
+    evidence.events.push({ label: 'login_refusal' });
     const countCreates = () => evidence.actions.filter(id => id === 'beescan_conversation_create').length;
     assert.equal(countCreates(), 1);
     assert.equal(new URL(page.url()).searchParams.get('lang'), 'ru');
@@ -156,9 +206,9 @@ const [loginCase, output, base] = process.argv.slice(3);
 
     const shell1 = await page.locator('[data-terminal-session-link]').first().getAttribute('data-terminal-id');
     for (const panel of ['results', 'network']) {
-      await page.locator(`[data-workspace-tool="${panel}"]`).click();
+      await page.locator(`[data-workspace-tool="${panel}"][aria-label]`).click();
       await page.locator(`[data-workspace-panel="${panel}"]`).waitFor();
-      await page.locator('[data-workspace-tool="terminal"]').click();
+      await page.locator('[data-workspace-tool="terminal"][aria-label]').click();
       await waitForVisibleTerminalPrompt();
       assert.equal(await terminal.getAttribute('data-terminal-selected'), shell1);
       assert.equal(await page.locator('[data-terminal-history="ls"]').count(), 1);
@@ -203,7 +253,7 @@ const [loginCase, output, base] = process.argv.slice(3);
     evidence.case_b = caseB;
     assert.equal(countCreates(), 2);
     if (!await page.locator('[data-workspace-panel="terminal"]').isVisible()) {
-      await page.locator('[data-workspace-tool="terminal"]').click();
+      await page.locator('[data-workspace-tool="terminal"][aria-label]').click();
     }
     await waitForVisibleTerminalPrompt();
     assert.equal(await page.locator('[data-terminal-session-link]').count(), 1);
@@ -212,20 +262,39 @@ const [loginCase, output, base] = process.argv.slice(3);
     assert.equal(await page.locator('[data-terminal-history="pwd"]').count(), 0);
     await page.goto(`${base}/beescan?run_id=${encodeURIComponent(caseA)}&lang=ru&panel=network`);
     await page.waitForFunction(id => document.querySelector('[data-canvas-workspace]')?.dataset.workspaceCaseId === id, caseA);
-    await page.locator('[data-workspace-tool="terminal"]').click();
+    await page.locator('[data-workspace-tool="terminal"][aria-label]').click();
     await waitForVisibleTerminalPrompt();
     await page.locator('[data-terminal-session-link]').filter({ hasText: 'Shell 1' }).click();
     await page.waitForFunction(id => document.querySelector('[data-managed-terminal]')?.dataset.terminalSelected === id, shell1);
     assert.equal(await page.locator('[data-terminal-history="pwd"]').count(), 3);
     assert.equal(await terminal.getAttribute('data-terminal-selected'), shell1);
     evidence.events.push({ label: 'case_a_b_a_isolation' });
+    await page.setViewportSize({ width: 390, height: 844 });
+    const mobileLayout = await page.evaluate(() => ({
+      viewport: innerWidth,
+      documentWidth: document.documentElement.scrollWidth,
+      terminalVisible: Boolean(document.querySelector('[data-workspace-panel="terminal"]')?.getClientRects().length),
+    }));
+    assert.equal(mobileLayout.viewport, 390);
+    assert(mobileLayout.documentWidth <= mobileLayout.viewport, JSON.stringify(mobileLayout));
+    assert(mobileLayout.terminalVisible, JSON.stringify(mobileLayout));
+    evidence.mobile_layout = mobileLayout;
+    await shot('mobile-terminal');
     assert.equal(evidence.documents, documentBaseline + 3, 'ordinary terminal actions navigated the document');
     assert.deepEqual(evidence.errors, []);
-    assert.match(evidence.static_assets.managed_terminal?.url || '', /managed_terminal\.js\?v=7$/);
+    assert.match(evidence.static_assets.managed_terminal?.url || '', /managed_terminal\.js\?v=8$/);
     assert.equal(typeof evidence.static_assets.managed_terminal?.cache_control, 'string');
     assert(evidence.http.some(item => item.path === '/beescan' && item.method === 'GET' && item.tab === 'terminal'), 'terminal refresh did not use the terminal read-model');
     evidence.latency.shell_2_post_ms = createPostDurations[0] ?? null;
     assert.equal((evidence.actions || []).filter(id => id === 'beescan_terminal_create').length, 1, 'Explicit creation is only needed for Shell 2');
+    assert(evidence.terminal_posts.length >= 6);
+    assert(evidence.terminal_posts.every(item => item.ok === true), JSON.stringify(evidence.terminal_posts));
+    assert(evidence.terminal_posts.every(item => item.case_id === caseA), 'Terminal POST escaped its Case');
+    assert(evidence.terminal_posts.every(item => {
+      return evidence.terminal_context_reads.some(read =>
+        read.case_id === item.case_id && read.composer_revision === item.revision
+      );
+    }), JSON.stringify({ posts: evidence.terminal_posts, context_reads: evidence.terminal_context_reads }));
     assert.deepEqual(evidence.actions.sort(), [
       'beescan_conversation_create', 'beescan_conversation_create',
       'beescan_terminal_create', 'beescan_terminal_execute', 'beescan_terminal_execute',
@@ -237,6 +306,7 @@ const [loginCase, output, base] = process.argv.slice(3);
     assert(Number.isInteger(evidence.latency.action_post_ms) && evidence.latency.action_post_ms >= 0, 'Action POST latency missing');
     assert(Number.isInteger(evidence.latency.terminal_get_ms) && evidence.latency.terminal_get_ms >= 0, 'Terminal GET latency missing');
     assert(Number.isInteger(evidence.latency.dom_xterm_ms), 'DOM and xterm latency missing');
+    evidence.screenshots = ['shell-1', 'pwd-graph', 'mobile-terminal'].map(label => `${output}.${label}.png`);
     fs.writeFileSync(`${output}.json`, JSON.stringify(evidence, null, 2));
   } catch (error) {
     evidence.failure = { message: error.message, stack: error.stack };

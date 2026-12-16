@@ -237,7 +237,7 @@ def test_dns_accepts_only_pinned_destination(policy, monkeypatch, approved_ip, e
 
     def resolve(argv, **limits):
         assert argv[-1] == "postbook.example.test"
-        assert limits == {"seconds": 3, "limit": 4096, "memory_mb": 256}
+        assert limits == {"seconds": 5, "limit": 4096, "memory_mb": 256}
         return 0, json.dumps([approved_ip, *extra]).encode()
 
     monkeypatch.setattr(

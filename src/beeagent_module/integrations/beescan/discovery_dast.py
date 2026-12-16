@@ -631,7 +631,7 @@ def load_multifamily_case(state, snapshot, case_id):
             accepted[record["action_id"]] = (
                 "access_control",
                 result["status"],
-                tuple(record["evidence_refs"]),
+                tuple(sorted(set(record["evidence_refs"]))),
                 tuple(item["finding_id"] for item in result["findings"]),
             )
             findings.extend(result["findings"])

@@ -153,6 +153,18 @@ Do not report the following syntax as a finding solely because it lacks addition
 except json_mod.JSONDecodeError, OSError:
 ```
 
+### Runtime failure diagnostics
+
+For failures observed through Web UI, verify the actual running process before changing code: executable, working directory, loaded package path, effective storage and log directories.
+
+Resolve Case, child Run, lifecycle and evidence from that runtime, not from an assumed worktree directory.
+
+If evidence is missing, determine whether the cause is a different runtime, storage location, permissions, missing publication or another confirmed failure. Do not invent a root cause.
+
+When ChatGPT needs independent inspection, provide a bounded, sanitized diagnostic JSON under /tmp, without secrets, cookies or raw HTTP bodies.
+
+First reproduce the failure, then apply the minimum fix, prove RED → GREEN and verify the affected Web entrypoint. Preserve all mandatory SDLC and security checks for final acceptance.
+
 ## Corrections
 
 Apply corrections only when required by:
@@ -182,10 +194,11 @@ Do not introduce a new requirement merely because it might be useful later.
 
 Run all checks required by the actual change level.
 
+Select FAST during correction cycles and RELEASE for final integrated readiness according to the canonical policy in `AGENTS.md`. Preserve the security checks required by the changed boundary in either stage.
+
 Include as applicable:
 
 - targeted regression tests;
-- `uv run pytest -q`;
 - expected entrypoint or smoke scenario;
 - logs inspection;
 - artifacts inspection;

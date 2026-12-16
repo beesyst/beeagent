@@ -8,6 +8,7 @@ __pycache__/
 venv/
 env/
 ENV/
+node_modules/
 
 # Packaging/builds
 *.egg-info/
@@ -61,4 +62,5 @@ storage/mock/*
 artifacts/
 
 scripts/*
+!scripts/bs22_browser_gate.py
 note.txt

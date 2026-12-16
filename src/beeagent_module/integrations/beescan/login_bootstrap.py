@@ -5,7 +5,7 @@ import secrets
 import time
 from datetime import UTC, datetime, timedelta
 from ipaddress import ip_address
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit
 
 from beeagent_module.integrations.beescan.case_state import digest
 from beeagent_module.integrations.beescan.dast import _api
@@ -20,23 +20,23 @@ _SEAL = object()
 
 
 def _read_login_session_diagnostic(
-    path, settings, case_id, source_run_id, source_sha256
+    record, settings, case_id, source_run_id, source_sha256
 ):
     from beeagent_module.integrations.beescan.web import _sign
 
-    record = json.loads(path.read_text())
-    if set(record) != {"diagnostic", "signature"}:
+    if type(record) is not dict or set(record) != {"diagnostic", "signature"}:
         raise PermissionError("login_diagnostic_invalid")
     diagnostic = record["diagnostic"]
+    if type(diagnostic) is not dict:
+        raise PermissionError("login_diagnostic_invalid")
     if (
-        type(diagnostic) is not dict
-        or not hmac.compare_digest(
-            _sign(settings, diagnostic), str(record["signature"])
-        )
-        or diagnostic.get("case_id") != case_id
+        diagnostic.get("case_id") != case_id
         or diagnostic.get("source_run_id") != source_run_id
-        or diagnostic.get("source_sha256") != source_sha256
     ):
+        raise PermissionError("login_diagnostic_foreign_case")
+    if diagnostic.get("source_sha256") != source_sha256:
+        raise PermissionError("login_diagnostic_source_mismatch")
+    if not hmac.compare_digest(_sign(settings, diagnostic), str(record["signature"])):
         raise PermissionError("login_diagnostic_invalid")
     return diagnostic
 
@@ -51,6 +51,24 @@ def _persist_login_session_diagnostic(
         _api(conversations.host.storage, case_id, conversations.host.logger),
         "login-session-" + secrets.token_hex(16) + ".json",
         {"diagnostic": diagnostic, "signature": _sign(settings, diagnostic)},
+    )
+
+
+def _login_response_fingerprint(settings, capture, path):
+    from beeagent_module.integrations.beescan.web import _sign
+
+    body = capture.get("body")
+    if capture.get("complete") is not True or type(body) is not str:
+        return None
+    normalized = "\n".join(" ".join(line.split()) for line in body.splitlines())
+    return _sign(
+        settings,
+        {
+            "status_code": capture.get("status_code"),
+            "content_type": capture.get("content_type"),
+            "request_path": path,
+            "normalized_body": normalized.strip(),
+        },
     )
 
 
@@ -291,8 +309,6 @@ def validate_post_approvals(config):
             or not 1 <= len(grant["login_actions"]) <= 8
             or type(grant["identity_path_prefixes"]) is not list
             or not 1 <= len(grant["identity_path_prefixes"]) <= 8
-            # Includes the bound anonymous/authenticated identity GETs;
-            # the POST itself is independently required to occur once.
             or type(grant["post_request_budget"]) is not int
             or not 3 <= grant["post_request_budget"] <= 4
             or type(grant["verification_request_budget"]) is not int
@@ -546,7 +562,100 @@ def execute_login(conversations, state, payload, actor):
     }
     if set(payload) != expected or payload["confirmation"] != "LOGIN":
         raise PermissionError("login_confirmation_required")
-    return _execute_login(conversations, state, payload, actor, automatic=False)
+    try:
+        pointer = _execute_login(conversations, state, payload, actor, automatic=False)
+        if type(pointer) is dict:
+            state = conversations.read(state["case_id"], actor)
+            child_run_id = state["runs"][-1]["run_id"] if state["runs"] else None
+            status = (
+                "login_confirmed_continuing"
+                if child_run_id
+                else "login_confirmed_continuation_unavailable"
+            )
+            conversations.append(
+                state,
+                "message",
+                {
+                    "id": secrets.token_hex(16),
+                    "sender": "host",
+                    "text": "Login was confirmed; authenticated research continued."
+                    if child_run_id
+                    else "Login was confirmed, but authenticated research did not start.",
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "type": "login_outcome",
+                    "source": child_run_id or pointer["source_run_id"],
+                    "diagnostic": {
+                        "login_outcome": {
+                            "status": status,
+                            "source_run_id": pointer["source_run_id"],
+                            "run_id": child_run_id,
+                        },
+                        "access_guidance": {
+                            "source_run_id": pointer["source_run_id"],
+                            "status": status,
+                        },
+                        "login_session_artifact": pointer,
+                    },
+                },
+                conversations.nonce(actor, state["case_id"], state["revision"]),
+                actor,
+            )
+        return pointer
+    except Exception as failure:
+        pointer = getattr(failure, "session_diagnostic", None)
+        session_reason = getattr(failure, "session_reason", None)
+        if (
+            type(pointer) is dict
+            and set(pointer) == {"artifact", "source_run_id", "source_sha256"}
+            and session_reason
+            in {
+                "request_count_unverified",
+                "anonymous_access_unconfirmed",
+                "anonymous_identity_observed",
+                "anonymous_identity_ambiguous",
+                "anonymous_private_data_exposed",
+                "authenticated_session_unproven",
+                "anonymous_response_unconfirmed",
+                "authenticated_status_unconfirmed",
+                "authenticated_body_missing",
+                "authenticated_principal_unconfirmed",
+            }
+        ):
+            source_run_id = pointer["source_run_id"]
+            outcome = {
+                "status": "login_session_unconfirmed",
+                "source_run_id": source_run_id,
+                "run_id": None,
+                "reason": "login_session_unconfirmed",
+                "session_reason": session_reason,
+                "post_performed": True,
+            }
+            conversations.append(
+                state,
+                "message",
+                {
+                    "id": secrets.token_hex(16),
+                    "sender": "host",
+                    "text": "Login session unconfirmed. Do not enter credentials again; review the signed diagnostic.",
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "type": "login_outcome",
+                    "source": source_run_id,
+                    "diagnostic": {
+                        "login_outcome": outcome,
+                        "login_session_artifact": pointer,
+                        "access_guidance": {
+                            "source_run_id": source_run_id,
+                            "status": "login_session_unconfirmed",
+                            "reason": "login_session_unconfirmed",
+                            "session_reason": session_reason,
+                            "post_performed": True,
+                        },
+                    },
+                },
+                payload["nonce"],
+                actor,
+            )
+        raise
 
 
 def execute_automatic_login(conversations, state, actor, username, password):
@@ -562,29 +671,41 @@ def execute_automatic_login(conversations, state, actor, username, password):
     return _execute_login(conversations, state, payload, actor, automatic=True)
 
 
-def _single_session_profile(settings, actor, origin, principal_id):
+def _single_session_profile(
+    settings, actor, origin, principal_id, selected_profile_id=None
+):
     from beeagent_module.integrations.beescan.access_control import (
-        profiles,
-        select_profile,
+        eligible_single_session_profiles,
     )
 
-    matches = []
-    for profile_id, profile in profiles(settings).items():
-        if (
-            profile.get("kind") != "single_session"
-            or profile.get("principal_id") != principal_id
-            or "verification_authorization_reference" not in profile
-        ):
-            continue
-        try:
-            select_profile(settings, profile_id, actor, origin)
-        except PermissionError:
-            continue
-        matches.append(profile_id)
+    matches = eligible_single_session_profiles(settings, actor, origin, principal_id)
+    if selected_profile_id:
+        return selected_profile_id if selected_profile_id in matches else None
     return matches[0] if len(matches) == 1 else None
 
 
 def _execute_login(conversations, state, payload, actor, *, automatic):
+    case_id = state["case_id"]
+    form = conversations.login_forms.get(case_id)
+    active = conversations.active_logins
+    if case_id in active:
+        raise PermissionError("login_in_progress")
+    active.add(case_id)
+    try:
+        return _execute_login_attempt(
+            conversations, state, payload, actor, automatic=automatic
+        )
+    finally:
+        active.discard(case_id)
+        if (
+            form is not None
+            and form.get("consumed") is True
+            and conversations.login_forms.get(case_id) is form
+        ):
+            conversations.login_forms.pop(case_id, None)
+
+
+def _execute_login_attempt(conversations, state, payload, actor, *, automatic):
     case_id = state["case_id"]
     settings = conversations.host.reload_settings()
     require_web_execution_authority(settings, actor)
@@ -614,17 +735,19 @@ def _execute_login(conversations, state, payload, actor, *, automatic):
         validate_resource_locator,
     )
 
-    if type(path) is not str or path and (not path.startswith("/") or "?" in path):
+    if type(path) is not str or path and not path.startswith("/"):
         raise ValueError("invalid_login_identity_path")
     if path:
         validate_resource_locator(path)
         if not read_only_resource(path):
             raise ValueError("invalid_login_identity_path")
-    if any(item["run_id"] in conversations.running for item in state["runs"]):
-        raise PermissionError("conversation_investigation_active")
     form = conversations.login_forms.get(case_id)
     if not form or form["expires"] <= time.monotonic():
         raise PermissionError("login_form_expired")
+    if path and "?" in path and path not in form.get("observed_paths", []):
+        raise PermissionError("login_identity_path_unapproved")
+    if any(item["run_id"] in conversations.running for item in state["runs"]):
+        raise PermissionError("conversation_investigation_active")
     if (
         form["operator"] != actor["user_id"]
         or form["origin"] != context["target"]
@@ -782,14 +905,40 @@ def _execute_login(conversations, state, payload, actor, *, automatic):
                     login_grant=grant,
                     on_attempt=mark,
                     on_login_status=status.append,
+                    use_active_session=False,
                 )
                 post = _capture_json(post_raw)
+                login_form_refresh = post.get("login_form_refresh")
+                if grant.session_bound:
+                    expected_refresh_path = urlsplit(grant.source_path).path
+                    if (
+                        type(login_form_refresh) is not dict
+                        or set(login_form_refresh)
+                        != {
+                            "method",
+                            "request_path",
+                            "status_code",
+                            "cookie_sent",
+                            "authentication_sent",
+                        }
+                        or login_form_refresh.get("method") != "GET"
+                        or login_form_refresh.get("request_path")
+                        != expected_refresh_path
+                        or login_form_refresh.get("status_code") != 200
+                        or login_form_refresh.get("cookie_sent") is not False
+                        or login_form_refresh.get("authentication_sent") is not False
+                    ):
+                        raise PermissionError("login_post_not_confirmed")
+                elif login_form_refresh is not None:
+                    raise PermissionError("login_post_not_confirmed")
                 post_completed = True
             except OSError, ValueError, RuntimeError, KeyError, TypeError:
                 if grant.session_bound and attempt_facts == [True] and not status:
                     raise PermissionError("login_form_session_unavailable") from None
                 if len(status) == 1 and 400 <= status[0] < 500:
-                    raise PermissionError("login_post_not_confirmed") from None
+                    failure = PermissionError("login_post_rejected")
+                    object.__setattr__(failure, "post_status_code", status[0])
+                    raise failure from None
                 raise
         finally:
             exact = attempt_facts == [True] * login_attempts
@@ -820,6 +969,10 @@ def _execute_login(conversations, state, payload, actor, *, automatic):
             302,
             303,
         }:
+            if post.get("status_code") is not None and 400 <= post["status_code"] < 500:
+                failure = PermissionError("login_post_rejected")
+                object.__setattr__(failure, "post_status_code", post["status_code"])
+                raise failure
             raise PermissionError("login_post_not_confirmed")
         redirect = post.get("redirect_location")
         if redirect:
@@ -831,6 +984,7 @@ def _execute_login(conversations, state, payload, actor, *, automatic):
                 raise PermissionError("login_redirect_unapproved")
         observed = set(form.get("observed_paths", []))
         if redirect:
+            observed.add(redirect)
             observed.add(urlsplit(redirect).path)
 
         def approved_identity_path(value):
@@ -859,6 +1013,9 @@ def _execute_login(conversations, state, payload, actor, *, automatic):
                 reauthorize=reauthorize_current,
                 investigation={"relative_url": path, **limits},
                 on_attempt=mark,
+                allow_session_denied=True,
+                capture_cookie_presence=True,
+                use_active_session=False,
             )
         )
         authenticated = _capture_json(
@@ -870,9 +1027,16 @@ def _execute_login(conversations, state, payload, actor, *, automatic):
                 authentication=cookie,
                 authentication_kind="cookie",
                 allow_session_denied=True,
+                capture_cookie_presence=True,
+                use_active_session=False,
             )
         )
-        from beeagent_module.integrations.beescan.access_discovery import safe_link
+        from beeagent_module.integrations.beescan.access_discovery import (
+            observe,
+            observed_login_form_diagnostic,
+            observed_login_form_result,
+            safe_link,
+        )
 
         login_source_path = (
             source.get("facts", {}).get("request", {}).get("relative_url")
@@ -886,43 +1050,365 @@ def _execute_login(conversations, state, payload, actor, *, automatic):
             is not None
             and urlsplit(destination).path == login_source_path
         )
+        principal = {"account_id": user_id, "role": "operator"}
+        identity = None
+        links = []
+        if (
+            authenticated.get("status_code") == 200
+            and isinstance(authenticated.get("body"), str)
+            and authenticated["body"].strip()
+        ):
+            authenticated_observation = {}
+            identity, _, links = observe(
+                authenticated["body"],
+                authenticated.get("content_type"),
+                policy.transport.origin,
+                path,
+                principal,
+                diagnostic=authenticated_observation,
+            )
+        else:
+            authenticated_observation = {}
+        login_challenge = False
+        anonymous_login_form_detected = False
+        anonymous_login_form_structure_matches = False
+        anonymous_login_form_action_matches = False
+        anonymous_login_form_parse_result = "not_checked"
+        anonymous_login_form_diagnostic = None
+        anonymous_identity = None
+        anonymous_identity_ambiguous = False
+        anonymous_observation = {}
+        if (
+            anonymous.get("status_code") == 200
+            and anonymous.get("content_type") in {"text/html", "application/xhtml+xml"}
+            and isinstance(anonymous.get("body"), str)
+        ):
+            try:
+                anonymous_identity, _, _ = observe(
+                    anonymous["body"],
+                    anonymous.get("content_type"),
+                    policy.transport.origin,
+                    path,
+                    principal,
+                    diagnostic=anonymous_observation,
+                )
+            except TypeError, ValueError:
+                anonymous_identity_ambiguous = True
+            try:
+                forms, result = observed_login_form_result(anonymous["body"])
+                anonymous_login_form_parse_result = result
+                if result not in {"registered", "form_absent", "ambiguous"}:
+                    anonymous_login_form_diagnostic = observed_login_form_diagnostic(
+                        anonymous["body"],
+                        policy.transport.origin,
+                        path,
+                        form["action"],
+                        form["fields"],
+                    )
+                if result == "registered" and len(forms) == 1:
+                    anonymous_login_form_detected = True
+                    challenge = forms[0]
+                    action = urlsplit(
+                        urljoin(policy.transport.origin + path, challenge["action"])
+                    )
+                    anonymous_login_form_structure_matches = sorted(
+                        (kind, name)
+                        for kind, name, _ in challenge["fields"]
+                        if kind in {"text", "email", "password"}
+                    ) == sorted(
+                        (kind, name)
+                        for kind, name, _ in form["fields"]
+                        if kind in {"text", "email", "password"}
+                    )
+                    anonymous_login_form_action_matches = (
+                        action.scheme + "://" + action.netloc == form["origin"]
+                        and action.path == form["action"]
+                        and not action.query
+                        and not action.fragment
+                    )
+                    login_challenge = (
+                        anonymous_login_form_structure_matches
+                        and anonymous_login_form_action_matches
+                        and anonymous_identity is None
+                        and not anonymous_identity_ambiguous
+                    )
+            except TypeError, ValueError:
+                login_challenge = False
+                anonymous_login_form_parse_result = "parse_error"
+        sensitive = [password, cookie, cookie.partition("=")[2]] + [
+            value for kind, _, value in form["fields"] if kind == "hidden"
+        ]
+
+        def diagnostic_path(value):
+            if not value:
+                return None
+            result = urlsplit(value).path
+            return (
+                "[redacted]"
+                if any(item and item in unquote(result) for item in sensitive)
+                else result
+            )
+
+        anonymous_query_values = {
+            value
+            for _, value in parse_qsl(
+                urlsplit(path).query, keep_blank_values=True, strict_parsing=False
+            )
+        }
+        anonymous_identity_reflected_input = (
+            anonymous_observation.get("expected_principal_matches") is True
+            and user_id in anonymous_query_values
+            and anonymous_observation.get("private_data_exposure_confirmed") is not True
+        )
+        anonymous_private_data_exposed = (
+            anonymous_observation.get("private_data_exposure_confirmed") is True
+        )
+        anonymous_identity_visible = (
+            anonymous_observation.get("identity_visible_in_response") is True
+        )
+        anonymous_identity_effective = anonymous_identity_visible and not (
+            anonymous_identity_reflected_input and not anonymous_private_data_exposed
+        )
+        anonymous_cookie_sent = anonymous.get("cookie_sent")
+        authenticated_cookie_sent = authenticated.get("cookie_sent")
+        authenticated_request_path = authenticated.get("relative_url")
+        anonymous_request_path = anonymous.get("relative_url")
+        authenticated_identity_confirmed = (
+            identity is not None
+            and authenticated_observation.get("expected_principal_matches") is True
+            and (
+                identity[1] not in {"input[identity-field]", "dl[identity-field]"}
+                or authenticated_observation.get("logout_cue_present") is True
+            )
+        )
+        response_fingerprints = {
+            "anonymous": _login_response_fingerprint(settings, anonymous, path),
+            "authenticated": _login_response_fingerprint(settings, authenticated, path),
+        }
+        response_comparison = (
+            "INCOMPLETE"
+            if any(value is None for value in response_fingerprints.values())
+            or anonymous_request_path != path
+            or authenticated_request_path != path
+            else "MATCH"
+            if response_fingerprints["anonymous"]
+            == response_fingerprints["authenticated"]
+            else "DIFFERENT"
+        )
+        authenticated_session_proven = (
+            authenticated_identity_confirmed
+            and authenticated_cookie_sent is True
+            and anonymous_cookie_sent is False
+            and authenticated_request_path == path
+            and anonymous_request_path == path
+            and authenticated_observation.get("logout_cue_present") is True
+            and (
+                response_comparison == "DIFFERENT" or login_redirect or login_challenge
+            )
+        )
+        verification_profile = _single_session_profile(
+            settings,
+            actor,
+            policy.transport.origin,
+            user_id,
+            context.get("profile"),
+        )
+        anonymous_exposure_status = (
+            "CONFIRMED"
+            if anonymous_private_data_exposed
+            else "UNCONFIRMED"
+            if anonymous_observation.get("private_field_detected") is True
+            else "NOT_OBSERVED"
+        )
+
         session_check = {
             "case_id": case_id,
             "source_run_id": form["source"],
             "source_sha256": form["source_sha256"],
+            "login_source_path": diagnostic_path(login_source_path),
             "anonymous_status_code": anonymous.get("status_code"),
             "anonymous_redirect_matches_login": login_redirect,
+            "anonymous_login_form_detected": anonymous_login_form_detected,
+            "anonymous_login_form_structure_matches": (
+                anonymous_login_form_structure_matches
+            ),
+            "anonymous_login_form_action_matches": (
+                anonymous_login_form_action_matches
+            ),
+            "anonymous_login_form_parse_result": (anonymous_login_form_parse_result),
+            "anonymous_identity_confirmed": anonymous_identity_effective,
+            "anonymous_private_field_detected": (
+                anonymous_observation.get("private_field_detected") is True
+            ),
+            "anonymous_private_data_exposure_confirmed": (
+                anonymous_private_data_exposed
+            ),
+            "anonymous_exposure_status": anonymous_exposure_status,
+            "anonymous_identity_visible_in_response": anonymous_identity_visible,
+            "authenticated_session_proven": authenticated_session_proven,
+            "login_authentication_status": "CONFIRMED"
+            if authenticated_session_proven
+            else "UNCONFIRMED",
+            "verification_authority_status": "AVAILABLE"
+            if verification_profile is not None
+            else "UNAVAILABLE",
+            "anonymous_data_status": "EXPOSURE_CANDIDATE"
+            if anonymous_private_data_exposed
+            else "IDENTITY_REFLECTED"
+            if anonymous_identity_reflected_input
+            else "IDENTITY_VISIBLE"
+            if anonymous_identity_visible
+            else "NOT_OBSERVED",
+            "anonymous_request": {
+                "status_code": anonymous.get("status_code"),
+                "request_path": diagnostic_path(anonymous_request_path),
+                "cookie_sent": anonymous_cookie_sent,
+                "authentication_sent": anonymous.get("authentication_sent"),
+                "identity_marker_sources": anonymous_observation.get(
+                    "identity_marker_sources", []
+                ),
+                "expected_principal_matches": anonymous_observation.get(
+                    "expected_principal_matches", False
+                ),
+                "login_cue_present": anonymous_login_form_detected,
+                "logout_cue_present": anonymous_observation.get(
+                    "logout_cue_present", False
+                ),
+                "identity_visible_in_response": anonymous_identity_visible,
+                "identity_reflected_input": anonymous_identity_reflected_input,
+                "private_field_detected": anonymous_observation.get(
+                    "private_field_detected", False
+                ),
+                "private_data_exposure_confirmed": anonymous_private_data_exposed,
+                "private_data_observed": anonymous_private_data_exposed,
+                "discovered_private_fields": anonymous_observation.get(
+                    "discovered_private_fields", []
+                ),
+                "container_types": anonymous_observation.get("container_types", []),
+                "private_field_owner_matches": anonymous_observation.get(
+                    "private_field_owner_matches", False
+                ),
+                "response_fingerprint": response_fingerprints["anonymous"],
+            },
+            "authenticated_request": {
+                "status_code": authenticated.get("status_code"),
+                "request_path": diagnostic_path(authenticated_request_path),
+                "cookie_sent": authenticated_cookie_sent,
+                "authentication_sent": authenticated.get("authentication_sent"),
+                "identity_marker_sources": authenticated_observation.get(
+                    "identity_marker_sources", []
+                ),
+                "expected_principal_matches": authenticated_observation.get(
+                    "expected_principal_matches", False
+                ),
+                "login_cue_present": False,
+                "logout_cue_present": authenticated_observation.get(
+                    "logout_cue_present", False
+                ),
+                "identity_visible_in_response": authenticated_observation.get(
+                    "identity_visible_in_response", False
+                ),
+                "identity_reflected_input": False,
+                "private_field_detected": authenticated_observation.get(
+                    "private_field_detected", False
+                ),
+                "private_data_exposure_confirmed": authenticated_observation.get(
+                    "private_data_exposure_confirmed", False
+                ),
+                "private_data_observed": authenticated_observation.get(
+                    "private_data_exposure_confirmed", False
+                ),
+                "discovered_private_fields": authenticated_observation.get(
+                    "discovered_private_fields", []
+                ),
+                "container_types": authenticated_observation.get("container_types", []),
+                "private_field_owner_matches": authenticated_observation.get(
+                    "private_field_owner_matches", False
+                ),
+                "response_fingerprint": response_fingerprints["authenticated"],
+            },
+            "response_comparison": response_comparison,
+            "identity_path": diagnostic_path(path),
+            "login_redirect_path": diagnostic_path(redirect),
+            "anonymous_page_type": (
+                "login_challenge"
+                if login_challenge
+                else "login_redirect"
+                if login_redirect
+                else "unrecognized_200"
+                if anonymous.get("status_code") == 200
+                else "unconfirmed"
+            ),
+            "login_post_status_code": code,
+            "request_count": len(attempt_facts),
             "authenticated_status_code": authenticated.get("status_code"),
             "authenticated_body_present": (
                 isinstance(authenticated.get("body"), str)
                 and bool(authenticated["body"].strip())
             ),
-            "request_count_verified": (attempt_facts == [True] * (login_attempts + 2)),
+            "authenticated_identity_confirmed": authenticated_identity_confirmed,
+            "request_count_verified": (
+                attempt_facts == [True] * (login_attempts + 2)
+                and (not grant.session_bound or login_form_refresh is not None)
+            ),
+            "authenticated_session_status": "CONFIRMED"
+            if authenticated_session_proven
+            else "UNCONFIRMED",
         }
+        if login_form_refresh is not None:
+            session_check["login_form_refresh"] = login_form_refresh
+        restriction_confirmed = (
+            anonymous.get("status_code") in {401, 403}
+            or login_redirect
+            or login_challenge
+        )
+        session_check["anonymous_access_restriction"] = (
+            "IDENTITY_OBSERVED"
+            if anonymous_private_data_exposed
+            else "AMBIGUOUS"
+            if anonymous_identity_ambiguous
+            else "CONFIRMED"
+            if restriction_confirmed
+            else "UNVERIFIED"
+        )
+        if anonymous_login_form_diagnostic is not None:
+            session_check["anonymous_login_form_diagnostic"] = (
+                anonymous_login_form_diagnostic
+            )
         if not session_check["request_count_verified"]:
             session_check["reason"] = "request_count_unverified"
-        elif anonymous.get("status_code") not in {401, 403} and not login_redirect:
-            session_check["reason"] = "anonymous_access_unconfirmed"
         elif authenticated.get("status_code") != 200:
             session_check["reason"] = "authenticated_status_unconfirmed"
         elif not session_check["authenticated_body_present"]:
             session_check["reason"] = "authenticated_body_missing"
+        elif not authenticated_identity_confirmed:
+            session_check["reason"] = "authenticated_principal_unconfirmed"
+        elif not authenticated_session_proven:
+            session_check["reason"] = "authenticated_session_unproven"
+        elif not restriction_confirmed and anonymous.get("status_code") != 200:
+            session_check["reason"] = "anonymous_response_unconfirmed"
         if "reason" in session_check:
-            _persist_login_session_diagnostic(
+            artifact = _persist_login_session_diagnostic(
                 conversations, settings, case_id, form, session_check
             )
-            raise PermissionError("login_session_unconfirmed")
-        from beeagent_module.integrations.beescan.access_discovery import observe
-
-        identity, _, links = observe(
-            authenticated["body"],
-            authenticated.get("content_type"),
-            policy.transport.origin,
-            path,
-            {"account_id": user_id, "role": "operator"},
+            failure = PermissionError("login_session_unconfirmed")
+            object.__setattr__(failure, "session_reason", session_check["reason"])
+            object.__setattr__(
+                failure,
+                "session_diagnostic",
+                {
+                    "artifact": artifact.name,
+                    "source_run_id": form["source"],
+                    "source_sha256": form["source_sha256"],
+                },
+            )
+            raise failure
+        session_check.setdefault(
+            "reason",
+            "anonymous_access_restriction_confirmed"
+            if restriction_confirmed
+            else "anonymous_access_unconfirmed",
         )
-        if identity is None:
-            raise PermissionError("login_principal_unconfirmed")
         continued = []
         for link in links:
             if len(attempt_facts) >= min(
@@ -956,6 +1442,7 @@ def _execute_login(conversations, state, payload, actor, *, automatic):
                     authentication=cookie,
                     authentication_kind="cookie",
                     allow_session_denied=True,
+                    use_active_session=False,
                 )
             )
             if response.get("status_code") == 200:
@@ -969,6 +1456,15 @@ def _execute_login(conversations, state, payload, actor, *, automatic):
         raise PermissionError("login_request_count_unverified")
     if not egress.evidence["cleanup_verified"]:
         raise PermissionError("login_cleanup_unverified")
+    session_check["cleanup_verified"] = True
+    diagnostic_artifact = _persist_login_session_diagnostic(
+        conversations, settings, case_id, form, session_check
+    )
+    diagnostic_pointer = {
+        "artifact": diagnostic_artifact.name,
+        "source_run_id": form["source"],
+        "source_sha256": form["source_sha256"],
+    }
     conversations.login_forms.pop(case_id, None)
     new_context = {**context, "principal": user_id}
     if approval.get("trusted_case") is True:
@@ -981,7 +1477,11 @@ def _execute_login(conversations, state, payload, actor, *, automatic):
         }
     if automatic:
         profile_id = _single_session_profile(
-            settings, actor, context["target"], user_id
+            settings,
+            actor,
+            context["target"],
+            user_id,
+            context.get("profile"),
         )
         if profile_id is None and (
             "engagement_grant" in approval or approval.get("trusted_case") is True
@@ -1061,7 +1561,8 @@ def _execute_login(conversations, state, payload, actor, *, automatic):
             "nonce": conversations.nonce(actor, case_id, state["revision"]),
             "task": original_task,
             "mode": "standard",
-            "confirmation": "INVESTIGATE",
         },
         actor,
+        conversational=True,
     )
+    return diagnostic_pointer

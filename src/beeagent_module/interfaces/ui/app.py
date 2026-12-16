@@ -519,7 +519,8 @@ def _register_beescan_boundary(app, adapter):
             "run_id" not in query
             or len(query) != len(request.query_params.multi_items())
             or set(query) - {"run_id", "message_page", "run_page", "lang", "canvas"}
-            or query.get("canvas", "") not in {"", "controls", "graph", "network"}
+            or query.get("canvas", "")
+            not in {"", "controls", "graph", "network", "overview", "results"}
             or query.get("lang", "en") not in {"en", "ru"}
         ):
             return _error_json("invalid_params", status_code=400)
@@ -550,7 +551,11 @@ def _register_beescan_boundary(app, adapter):
             locale = resolve_locale(request, app.state.beeagent_beeui_ui_config.locale)
             settings = adapter.beescan.reload_settings()
             data["presentation"] = presentation(
-                data, settings["beescan"]["investigation"], locale, settings=settings
+                data,
+                settings["beescan"]["investigation"],
+                locale,
+                settings=settings,
+                actor_role=(web_actor.get() or {}).get("role", "viewer"),
             )
             if query.get("canvas"):
                 if not data.get("conversation"):
@@ -559,6 +564,7 @@ def _register_beescan_boundary(app, adapter):
                     _canvas_chat,
                     _case_findings,
                     _graph,
+                    _workspace_overview,
                     workspace_research,
                 )
 
@@ -579,7 +585,7 @@ def _register_beescan_boundary(app, adapter):
                         "rows": network["rows"],
                         "description": network["description"],
                     }
-                else:
+                elif query["canvas"] != "controls":
                     case = adapter.beescan.inspect_case(data["case_id"], actor)
                     if case["revision"] != data["revision"]:
                         raise ValueError("web_status_changed")
@@ -591,14 +597,37 @@ def _register_beescan_boundary(app, adapter):
                     )
 
                     chat = _canvas_chat(
-                        adapter.beescan, data["case_id"], actor, locale, {}
+                        adapter.beescan,
+                        data["case_id"],
+                        actor,
+                        locale,
+                        {},
+                        view_data=data,
                     )
                     composer = render_chat_workspace(chat, "col-12")["composer"]
                     if composer["args"].get("revision") != str(data["revision"]):
                         raise ValueError("web_status_changed")
                     data["presentation"]["canvas_composer"] = composer
+                    data["case_selector"] = {
+                        "new_action": (
+                            {
+                                "action_id": "beescan_conversation_create",
+                                "args": {"nonce": adapter.beescan.nonce(actor)},
+                            }
+                            if actor["role"] in {"operator", "admin"}
+                            else None
+                        )
+                    }
                     metadata = adapter.beescan.case_metadata(data["case_id"], actor)
-                    title = metadata.get("title") or "Noname"
+                    title = data.get("display_title") or "Noname"
+                    current_title = metadata.get("title") or "Noname"
+                    current_title = adapter.beescan.conversations.redact(
+                        current_title, actor
+                    )
+                    if current_title != title or metadata.get(
+                        "archived", False
+                    ) != data.get("archived", False):
+                        raise ValueError("web_status_changed")
                     row = {
                         "case_id": data["case_id"],
                         "display_title": title,
@@ -616,17 +645,18 @@ def _register_beescan_boundary(app, adapter):
                         data["case_id"],
                         locale == "ru",
                     )[0]
-                    if (
-                        adapter.beescan.case_metadata(data["case_id"], actor)
-                        != metadata
-                    ):
-                        raise ValueError("web_status_changed")
                     data["presentation"]["canvas_header"] = {
                         "case_id": data["case_id"],
                         "title": title,
                         "version": hashlib.sha256(
                             json.dumps(
-                                metadata, sort_keys=True, separators=(",", ":")
+                                {
+                                    "title": title,
+                                    "archived": data.get("archived", False),
+                                    "mutation": metadata.get("mutation"),
+                                },
+                                sort_keys=True,
+                                separators=(",", ":"),
                             ).encode()
                         ).hexdigest(),
                         "rename": action,
@@ -682,6 +712,55 @@ def _register_beescan_boundary(app, adapter):
                                 canvas_graph_cache.pop(next(iter(canvas_graph_cache)))
                             canvas_graph_cache[cache_key] = graph
                     data["presentation"]["canvas_graph"] = graph
+                elif query["canvas"] == "overview":
+                    if case is None:
+                        raise ValueError("invalid_canvas_case")
+                    data["presentation"]["canvas_overview"] = _workspace_overview(
+                        case, data["case_id"], locale
+                    )
+                elif query["canvas"] == "results":
+                    if case is None:
+                        raise ValueError("invalid_canvas_case")
+                    findings, finding_links, complete = _case_findings(
+                        case, data["case_id"], locale
+                    )
+                    data["presentation"]["canvas_results"] = [
+                        {
+                            "title": "Находки" if locale == "ru" else "Findings",
+                            "items": finding_links
+                            or [
+                                {
+                                    "label": (
+                                        "Нет находок"
+                                        if locale == "ru"
+                                        else "No findings"
+                                    )
+                                    if complete
+                                    else (
+                                        "Недоступно"
+                                        if locale == "ru"
+                                        else "Unavailable"
+                                    ),
+                                }
+                            ],
+                        },
+                        {
+                            "title": "Доказательства и отчёт"
+                            if locale == "ru"
+                            else "Evidence and report",
+                            "items": [
+                                {
+                                    "label": "Открыть сохранённый кейс"
+                                    if locale == "ru"
+                                    else "Open saved Case",
+                                    "href": "/beescan/cases/"
+                                    + data["case_id"]
+                                    + "?lang="
+                                    + locale,
+                                }
+                            ],
+                        },
+                    ]
             return _ok_json(data)
         except ValueError as error:
             if _beescan_in_progress_error(error):

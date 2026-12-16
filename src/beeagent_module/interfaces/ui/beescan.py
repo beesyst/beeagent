@@ -397,13 +397,13 @@ def _workspace_context(service, query, actor):
     }
 
 
-def presentation(selected, config, locale="en", *, settings=None):
+def presentation(selected, config, locale="en", *, settings=None, actor_role="viewer"):
     if selected.get("conversation"):
         from beeagent_module.interfaces.ui.conversation import (
             presentation as conversation_presentation,
         )
 
-        return conversation_presentation(selected, locale)
+        return conversation_presentation(selected, locale, actor_role)
     ru = locale == "ru"
     messages = []
     intake = selected["intake"]
@@ -989,7 +989,13 @@ def workspace(service, query, actor):
         return {"layout": layout}
     layout = []
     normalized = (
-        presentation(selected, config, locale, settings=service.reload_settings())
+        presentation(
+            selected,
+            config,
+            locale,
+            settings=service.reload_settings(),
+            actor_role=actor["role"],
+        )
         if selected
         else None
     )

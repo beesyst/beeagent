@@ -26,6 +26,52 @@ from beeagent_module.integrations.beescan.probe import handle_beescan_cli
 from tests.settings_support import read_test_settings
 
 
+@pytest.mark.parametrize(
+    ("task", "expected"),
+    [
+        ("Check https://lab.test/my-account?id=carlos", {"carlos"}),
+        ("Check https://evil.test/my-account?id=carlos", set()),
+        ("Check /my-account?id=carlos&view=full", set()),
+        ("Check /my-account?id=carlos&id=dana", set()),
+        ("Check /other?id=carlos", set()),
+        ("Check /my-account?user_id=carlos", set()),
+        ("Check /my-account?id=wiener", set()),
+        ("Check /my-account?id=carlos%2Fadmin", set()),
+    ],
+)
+def test_query_foreign_identifier_requires_one_canonical_task_parameter(task, expected):
+    assert (
+        host._explicit_task_identifiers(
+            task, "wiener", "/my-account", "id", "https://lab.test"
+        )
+        == expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("task", "expected"),
+    [
+        ("Получи API-ключ пользователя carlos", {"carlos"}),
+        ("Получи API-ключ пользователя carlos.", {"carlos"}),
+        ("Проверь учётную запись carlos", {"carlos"}),
+        (
+            "Assess /my-account?id=carlos under single-session authorization",
+            {"carlos"},
+        ),
+        ("Используй wiener:peter для входа", set()),
+        ("Сравни пользователя carlos и пользователя dana", {"carlos", "dana"}),
+        ("Проверь доступ к объекту", set()),
+    ],
+)
+def test_task_identifier_extraction_requires_explicit_user_context(task, expected):
+    assert (
+        host._explicit_task_identifiers(
+            task, "wiener", "/my-account", "id", "https://lab.test"
+        )
+        == expected
+    )
+
+
 @pytest.fixture
 def settings():
     return read_test_settings()
@@ -145,6 +191,45 @@ def test_missing_key(settings, monkeypatch):
         host.named_ai_profile(settings)
 
 
+@pytest.mark.parametrize(
+    "failure,expected",
+    [
+        ("missing_key", ("missing_ai_credential", "credential_missing")),
+        ("invalid_profile", ("invalid_profile", "profile_invalid")),
+        (
+            "dependency",
+            ("runtime_dependency_unavailable", "runtime_dependency_unavailable"),
+        ),
+    ],
+)
+def test_ai_early_failures_have_typed_safe_diagnostics(
+    settings, monkeypatch, failure, expected
+):
+    if failure == "missing_key":
+        monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    elif failure == "invalid_profile":
+        monkeypatch.setenv("OPENROUTER_API_KEY", "test-key")
+        settings["ai"]["profiles"]["openrouter"]["base_url"] = "http://provider.test"
+    else:
+
+        def missing_runtime(*_args, **_kwargs):
+            raise ImportError
+
+        monkeypatch.setattr(host, "named_ai_profile", missing_runtime)
+    diagnostic = {}
+    with pytest.raises((ValueError, ImportError)):
+        host._ai(
+            settings,
+            "conversation_intent",
+            {"message": "private task"},
+            {"type": "object"},
+            logging.getLogger("test"),
+            diagnostic_sink=diagnostic,
+        )
+    assert (diagnostic["category"], diagnostic["reason_code"]) == expected
+    assert "private task" not in repr(diagnostic)
+
+
 def test_general_validation_allows_missing_key_but_validates_profile(
     settings, monkeypatch
 ):
@@ -167,6 +252,34 @@ def test_configuration_and_policy(settings, approved):
         == approved
     )
     approved.authorize(approved.transport.origin, at=datetime.now(UTC))
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Проверь IDOR: «мой объект» — пользовательские данные.",
+        "Assess IDOR: user's own object and another user's object.",
+        'Проверь IDOR for user "wiener"\\admin; line 2\nemoji 🧪 / <>&',
+    ],
+)
+def test_intent_prompt_preserves_unicode_and_json_escaping(settings, message):
+    facts = {
+        "message": message,
+        "target_saved": True,
+        "scope_present": True,
+        "authority_present": True,
+        "runs": [],
+        "recent_operator_messages": [],
+    }
+
+    prompt = host._prompt(settings, "conversation_intent", facts)
+    encoded_facts = prompt.split("Operator message data: ", 1)[1]
+
+    assert json.loads(encoded_facts) == facts
+    assert "Проверь" in encoded_facts or "Assess" in encoded_facts
+    if "🧪" in message:
+        assert "🧪" in encoded_facts
+    assert "\\u041f" not in encoded_facts
 
 
 @pytest.mark.parametrize(
@@ -2158,6 +2271,7 @@ def test_trusted_local_bootstrap_selects_only_managed_egress(settings, monkeypat
             st_mode=0o100600,
             st_uid=os.getuid(),
             st_nlink=1,
+            st_size=0,
         ),
     )
     monkeypatch.setattr("fcntl.flock", lambda *_: None)

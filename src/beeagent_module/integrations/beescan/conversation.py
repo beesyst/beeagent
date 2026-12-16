@@ -1,9 +1,11 @@
 import fcntl
 import hmac
+import inspect
 import json
 import os
 import re
 import secrets
+import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
@@ -44,23 +46,60 @@ _CONTEXT = {
     "observation",
     "mode",
 }
+_VERIFICATION_PROFILE_MESSAGES = {
+    "no_approved_verification_profile": (
+        "IDOR-проверка не запущена: нет действующего single-session профиля для этого Target, оператора и principal. Добавьте утверждённый read-only профиль с отдельной verification authority и бюджетом ровно в 3 GET в конфигурацию BeeScan для разрешённой области.",
+        "IDOR verification was not started: no active single-session profile matches this Target, operator, and principal. Add an approved read-only profile with separate verification authority and a 3-GET budget to BeeScan configuration for the authorized scope.",
+    ),
+    "ambiguous_verification_profile": (
+        "IDOR-проверка не запущена: подходят несколько single-session профилей. Оставьте один подходящий профиль или явно выберите профиль в этом Case.",
+        "IDOR verification was not started: multiple single-session profiles match. Leave one matching profile or select a profile explicitly in this Case.",
+    ),
+}
 _INLINE_CREDENTIAL = re.compile(
     r"(?i)\b(?:credentials?|login)[ \t]*[:=][ \t]*"
     r"[A-Za-z0-9._-]{1,128}:[^\s]{1,256}"
 )
 _INLINE_PAIR = re.compile(
-    r"(?<![\w:/.-])(?=[A-Za-z0-9._-]*[A-Za-z])[A-Za-z0-9._-]{2,128}:"
+    r"(?<![\w:/.-])(?!(?i:username|user[ _-]?name|principal|account(?:[ _-]?id)?|user(?:[ _-]?id)?)[ \t]*:)"
+    r"(?=[A-Za-z0-9._-]*[A-Za-z])[A-Za-z0-9._-]{2,128}:"
     r"(?=[^\s:/@]*[A-Za-z])[^\s:/@]{2,256}(?![\w:/.-])"
 )
 _INLINE_SECRET = re.compile(
-    r"(?i)\b(?:password|пароль|cookie|session(?:[ _-]?(?:id|token|value))?)[ \t]*[:=][ \t]*"
-    r"(?!required\b|needed\b|available\b|provided\b|secure\b|form\b)[^\s]{1,4096}"
+    r"(?i)\b(?:(?:password|passwd|пароль)[ \t]+is[ \t]+"
+    r"(?!required\b|needed\b|available\b|provided\b|secure\b|form\b)[^\s]{1,4096}|"
+    r"(?:password|passwd|пароль|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|"
+    r"client[_ -]?secret|authorization|secret|token|cookie|"
+    r"session(?:[ _-]?(?:id|token|value))?)[ \t]*[:=][ \t]*"
+    r"(?!required\b|needed\b|available\b|provided\b|secure\b|form\b|"
+    r"obtained\b|received\b|retrieved\b|unavailable\b|"
+    r"not[ \t]+(?:obtained|received|retrieved|available)\b|"
+    r"получен\w*\b|доступен\w*\b|извлеч[её]н\w*\b|"
+    r"не[ \t]+(?:получен\w*|извлеч[её]н\w*|доступен\w*)\b)[^\s]{1,4096})"
 )
 _INLINE_BEARER = re.compile(r"(?i)\bbearer[ \t]+[A-Za-z0-9._~+/=-]{8,4096}")
 _URL_USERINFO = re.compile(r"(?i)\b(https?://)[^/\s@]+@")
+_EVIDENCE_REVIEW = re.compile(
+    r"\bcheck(?:\s+the)?\s+finding(?:s)?\b"
+    r"|сверь\w*.{0,80}находк\w*.{0,120}доказательств\w*"
+    r"|(?:проверь\w*|покаж\w*|просмотр\w*|review|show|check|inspect)"
+    r".{0,80}(?:последн\w*|существующ\w*|latest|existing|current)"
+    r".{0,80}(?:доказательств\w*|evidence|наблюден\w*|observations)"
+    r"|(?:последн\w*|существующ\w*|latest|existing|current)"
+    r".{0,80}(?:доказательств\w*|evidence|наблюден\w*|observations)"
+    r".{0,80}(?:проверь\w*|покаж\w*|просмотр\w*|review|show|check|inspect)",
+    re.IGNORECASE,
+)
+_SAVED_RESULTS_QUESTION = re.compile(
+    r"\b(?:what|which|how|why)\b.{0,120}"
+    r"\b(?:results?|findings?|evidence|observations?)\b"
+    r"|\b(?:что|какие|какой|как|почему)\b.{0,120}"
+    r"(?:результат\w*|находк\w*|доказательств\w*|наблюден\w*)",
+    re.IGNORECASE | re.DOTALL,
+)
 
 
-def _case_title(message, locale):
+def _case_title(message, locale, target=None):
     words = re.findall(r"[A-Za-zА-Яа-яЁё0-9]+", message.casefold())
     if len(words) < 2:
         return None
@@ -94,7 +133,27 @@ def _case_title(message, locale):
     for terms, russian, english in categories:
         if any(term in text_value for term in terms):
             return russian if ru else english
-    return None
+    candidate = target
+    if type(candidate) is not str:
+        match = re.search(r"https?://[^\s<>\"']+", message, re.IGNORECASE)
+        candidate = match.group(0).rstrip(".,;)") if match else None
+    hostname = None
+    if candidate:
+        try:
+            parsed = urlsplit(candidate)
+            if parsed.scheme.lower() in {"http", "https"} and parsed.hostname:
+                hostname = parsed.hostname.encode("idna").decode("ascii").lower()
+                if ":" in hostname:
+                    hostname = f"[{hostname}]"
+        except UnicodeError, ValueError:
+            hostname = None
+    if ru:
+        return (
+            f"Исследование веб-приложения · {hostname}"
+            if hostname
+            else "Исследование веб-приложения"
+        )
+    return f"Web Research · {hostname}" if hostname else "Web Research"
 
 
 def investigation_guidance(reason, ru):
@@ -115,6 +174,10 @@ def investigation_guidance(reason, ru):
             "Не удалось проверить адрес цели. Проверьте DNS и повторите запрос.",
             "The target address could not be verified. Check DNS and retry.",
         ),
+        "dns_resolution_timeout": (
+            "Проверка DNS превысила безопасный лимит времени; HTTP-запросы не отправлялись. Проверьте DNS цели и повторите исследование.",
+            "DNS validation exceeded its bounded time limit; no HTTP requests were sent. Check the Target DNS and retry the investigation.",
+        ),
         "test_principal_selection_required": (
             "Для IDOR/BOLA нужен утверждённый профиль Test access: + → Тестовый доступ.",
             "IDOR/BOLA requires an approved Test access profile: + → Test access.",
@@ -122,6 +185,10 @@ def investigation_guidance(reason, ru):
         "approved_test_access_unavailable": (
             "BLOCKED: утверждённый Test access для цели и оператора недоступен. Настройте профиль в политике хоста.",
             "BLOCKED: approved Test access for this Target and operator is unavailable. Configure a profile in host policy.",
+        ),
+        "test_profile_requires_standard_mode": (
+            "Для этого профиля выберите стандартный уровень исследования.",
+            "Select Standard effort to use this test profile.",
         ),
         "session_capability_unavailable": (
             "Текущая сессия не поддерживает запрошенную проверку. Запустите поддерживаемое Discovery без сессии или настройте утверждённый тестовый доступ.",
@@ -198,19 +265,411 @@ class Conversations:
         self.host = host
         self.secrets = {}
         self.login_forms = {}
+        self.active_logins = set()
         self.pending_logins = {}
         self.pending_sends = {}
         self.pending = {}
+        self.pending_idor_results = {}
+        self.idor_result_lock = threading.Lock()
         self.running = set()
         self.terminal_running = set()
         self.locked_cases = ContextVar("beescan_locked_cases", default=frozenset())
 
-    def observe_login_form(self, invocation, source, source_sha256, body, path):
+    def stage_idor_result(
+        self,
+        *,
+        case_id,
+        parent_run_id,
+        run_id,
+        finding_id,
+        actor,
+        principal_id,
+        profile_id,
+        profile_sha256,
+        origin,
+        value,
+        display_principal=None,
+    ):
+        from beescan.domain.debug_disclosure import SensitiveValue
+
+        if (
+            type(actor) is not dict
+            or actor.get("role") not in {"operator", "admin"}
+            or type(parent_run_id) is not str
+            or type(value) is not str
+            or type(run_id) is not str
+            or type(finding_id) is not str
+        ):
+            raise PermissionError("idor_result_binding_refused")
+        now = time.monotonic()
+        key = (case_id, run_id, finding_id)
+        with self.idor_result_lock:
+            self.pending_idor_results = {
+                key: item
+                for key, item in self.pending_idor_results.items()
+                if item.get("status") in {"used", "expired"} or item["expires"] > now
+            }
+            if len(self.pending_idor_results) >= 64:
+                self.pending_idor_results.pop(next(iter(self.pending_idor_results)))
+            self.pending_idor_results[key] = {
+                "operator": actor["user_id"],
+                "parent_run_id": parent_run_id,
+                "principal": principal_id,
+                "profile_id": profile_id,
+                "profile_sha256": profile_sha256,
+                "origin": origin,
+                "display_principal": display_principal,
+                "value": SensitiveValue(value),
+                "expires": now + 300,
+                "claimed": False,
+            }
+
+    def _validate_idor_pending(
+        self, case_id, run_id, finding_id, actor, state, pending
+    ):
+        from beeagent_module.integrations.beescan.access_control import select_profile
+        from beeagent_module.integrations.beescan.case_state import load_case
+
+        if (
+            type(actor) is not dict
+            or actor.get("role") not in {"operator", "admin"}
+            or pending.get("operator") != actor.get("user_id")
+        ):
+            raise PermissionError("idor_result_refused")
+        if (
+            pending.get("status") == "expired"
+            or pending.get("expires", 0) <= time.monotonic()
+        ):
+            raise PermissionError("idor_result_expired")
+        if pending.get("status") == "used" or pending.get("claimed"):
+            raise PermissionError("idor_result_unavailable")
+        self.owned(case_id, actor)
+        if state.get("case_id") != case_id or pending.get("parent_run_id") not in {
+            item.get("run_id") for item in state["runs"]
+        }:
+            raise PermissionError("idor_result_parent_mismatch")
+        if state["context"].get("profile") != pending.get("profile_id"):
+            raise PermissionError("idor_result_profile_mismatch")
+        if state["context"].get("principal") != pending.get("principal"):
+            raise PermissionError("idor_result_principal_mismatch")
+        if state["context"].get("target") != pending.get("origin"):
+            raise PermissionError("idor_result_origin_mismatch")
+        try:
+            child_state, child_snapshot = load_case(self.host.storage, run_id)
+        except FileNotFoundError:
+            raise PermissionError("idor_result_parent_mismatch") from None
+        except PermissionError, ValueError:
+            raise PermissionError("idor_result_evidence_mismatch") from None
+        if child_state.get("case_id") != run_id or child_state.get(
+            "parent_case_id"
+        ) != pending.get("parent_run_id"):
+            raise PermissionError("idor_result_parent_mismatch")
+        if (
+            child_state.get("status") != "CANDIDATE"
+            or child_state.get("pending") is not False
+            or child_state.get("terminal") is not True
+        ):
+            raise PermissionError("idor_result_candidate_mismatch")
+        try:
+            result = child_snapshot.json(run_id, "investigation_result.json")
+        except FileNotFoundError, PermissionError, ValueError:
+            raise PermissionError("idor_result_evidence_mismatch") from None
+        references = child_state.get("evidence_refs")
+        if (
+            type(result) is not dict
+            or result.get("status") != "CANDIDATE"
+            or not references
+            or result.get("evidence_refs") != references
+        ):
+            raise PermissionError("idor_result_evidence_mismatch")
+        findings = result.get("findings")
+        finding = next(
+            iter(
+                item
+                for item in findings
+                if type(item) is dict and item.get("finding_id") == finding_id
+            )
+            if type(findings) is list
+            else iter(()),
+            None,
+        )
+        if finding is None:
+            raise PermissionError("idor_result_finding_mismatch")
+        if finding.get("status") != "candidate":
+            raise PermissionError("idor_result_candidate_mismatch")
+        try:
+            profile, credentials = select_profile(
+                self.host.reload_settings(),
+                pending.get("profile_id"),
+                actor,
+                pending.get("origin"),
+            )
+        except (
+            OSError,
+            PermissionError,
+            RuntimeError,
+            ValueError,
+            KeyError,
+            TypeError,
+        ):
+            raise PermissionError("idor_result_profile_mismatch") from None
+        if (
+            credentials
+            or digest(profile) != pending.get("profile_sha256")
+            or profile.get("kind") != "single_session"
+        ):
+            raise PermissionError("idor_result_profile_mismatch")
+        if profile.get("principal_id") != pending.get("principal"):
+            raise PermissionError("idor_result_principal_mismatch")
+        return pending
+
+    def idor_result_status(self, case_id, run_id, finding_id, actor, state):
+        for message in reversed(state["messages"]):
+            diagnostic = message.get("diagnostic")
+            result = diagnostic.get("idor_result") if type(diagnostic) is dict else None
+            if (
+                type(result) is dict
+                and result.get("run_id") == run_id
+                and result.get("finding_id") == finding_id
+                and result.get("status") in {"used", "expired"}
+            ):
+                return result["status"]
+        key = (case_id, run_id, finding_id)
+        with self.idor_result_lock:
+            pending = self.pending_idor_results.get(key)
+            if pending is None:
+                return "not_obtained"
+            actor_id = actor.get("user_id") if type(actor) is dict else None
+            if pending.get("operator") != actor_id:
+                return "unavailable"
+            if pending.get("status") == "used" or pending.get("claimed"):
+                return "used"
+        if (
+            pending.get("status") == "expired"
+            or pending.get("expires", 0) <= time.monotonic()
+        ):
+            return "expired"
+        try:
+            self._validate_idor_pending(
+                case_id, run_id, finding_id, actor, state, pending
+            )
+        except PermissionError as error:
+            if str(error) == "idor_result_expired":
+                return "expired"
+            if str(error) == "idor_result_unavailable":
+                return "used"
+            return "unavailable"
+        except OSError, RuntimeError, ValueError, KeyError, TypeError:
+            return "unavailable"
+        with self.idor_result_lock:
+            if self.pending_idor_results.get(key) is not pending or pending.get(
+                "claimed"
+            ):
+                return "used"
+        return "available"
+
+    def record_idor_result_status(
+        self, case_id, run_id, finding_id, status, actor, *, state=None
+    ):
+        text = {
+            "used": (
+                "The one-time API key reveal was consumed. If you did not receive or copy it, explicitly approve a new verification."
+            ),
+            "expired": (
+                "The one-time API key reveal expired; the value was not saved. Explicitly approve a new verification before requesting another reveal."
+            ),
+        }.get(status)
+        if text is None:
+            raise ValueError("invalid_idor_result_status")
+        nonce = "idor-result-" + status + ":" + run_id + ":" + finding_id
+        if state is None:
+            with self.lock(case_id, actor, wait=True):
+                return self.record_idor_result_status(
+                    case_id,
+                    run_id,
+                    finding_id,
+                    status,
+                    actor,
+                    state=self.read(case_id, actor),
+                )
+        if digest(nonce) not in state["nonces"]:
+            self.append(
+                state,
+                "message",
+                {
+                    "id": secrets.token_hex(16),
+                    "sender": "host",
+                    "text": text,
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "type": "idor_result_status",
+                    "source": run_id,
+                    "diagnostic": {
+                        "idor_result": {
+                            "run_id": run_id,
+                            "finding_id": finding_id,
+                            "status": status,
+                        }
+                    },
+                },
+                nonce,
+                actor,
+            )
+
+    def reveal_idor_result(self, payload, actor):
+        if (
+            type(payload) is not dict
+            or set(payload) != {"case_id", "run_id", "finding_id"}
+            or type(actor) is not dict
+            or actor.get("role") not in {"operator", "admin"}
+        ):
+            raise PermissionError("idor_result_refused")
+        case_id, run_id, finding_id = (
+            payload["case_id"],
+            payload["run_id"],
+            payload["finding_id"],
+        )
+        try:
+            self.owned(case_id, actor)
+        except OSError, PermissionError, ValueError, KeyError, TypeError:
+            raise PermissionError("idor_result_refused") from None
+        with self.lock(case_id, actor, wait=True):
+            state = self.read(case_id, actor)
+            key = (case_id, run_id, finding_id)
+            expired_status = any(
+                type(message.get("diagnostic")) is dict
+                and type(message["diagnostic"].get("idor_result")) is dict
+                and message["diagnostic"]["idor_result"].get("run_id") == run_id
+                and message["diagnostic"]["idor_result"].get("finding_id") == finding_id
+                and message["diagnostic"]["idor_result"].get("status") == "expired"
+                for message in state["messages"]
+            )
+            with self.idor_result_lock:
+                pending = self.pending_idor_results.get(key)
+                if pending is None:
+                    raise PermissionError(
+                        "idor_result_expired"
+                        if expired_status
+                        else "idor_result_unavailable"
+                    )
+                if pending["operator"] != actor["user_id"]:
+                    raise PermissionError("idor_result_refused")
+                if pending.get("status") == "expired":
+                    raise PermissionError("idor_result_expired")
+                if pending.get("claimed"):
+                    raise PermissionError("idor_result_unavailable")
+                if pending["expires"] <= time.monotonic():
+                    pending["status"] = "expired"
+                    pending.pop("value", None)
+                    try:
+                        self.record_idor_result_status(
+                            case_id,
+                            run_id,
+                            finding_id,
+                            "expired",
+                            actor,
+                            state=state,
+                        )
+                    except (
+                        OSError,
+                        PermissionError,
+                        RuntimeError,
+                        ValueError,
+                        KeyError,
+                        TypeError,
+                    ):
+                        raise PermissionError(
+                            "idor_result_outcome_unavailable"
+                        ) from None
+                    raise PermissionError("idor_result_expired")
+
+            def refuse_pending(code="idor_result_refused"):
+                with self.idor_result_lock:
+                    if self.pending_idor_results.get(key) is pending:
+                        self.pending_idor_results.pop(key, None)
+                raise PermissionError(code)
+
+            try:
+                self._validate_idor_pending(
+                    case_id, run_id, finding_id, actor, state, pending
+                )
+            except PermissionError as error:
+                if str(error) in {"idor_result_expired", "idor_result_unavailable"}:
+                    raise
+                if str(error).startswith("idor_result_"):
+                    refuse_pending(str(error))
+                refuse_pending()
+            except OSError, RuntimeError, ValueError, KeyError, TypeError:
+                refuse_pending()
+
+            with self.idor_result_lock:
+                if self.pending_idor_results.get(key) is not pending:
+                    raise PermissionError("idor_result_unavailable")
+                if pending.get("status") == "expired":
+                    raise PermissionError("idor_result_expired")
+                if pending.get("claimed"):
+                    raise PermissionError("idor_result_unavailable")
+                if pending["expires"] <= time.monotonic():
+                    pending["status"] = "expired"
+                    pending.pop("value", None)
+                    try:
+                        self.record_idor_result_status(
+                            case_id,
+                            run_id,
+                            finding_id,
+                            "expired",
+                            actor,
+                            state=state,
+                        )
+                    except (
+                        OSError,
+                        PermissionError,
+                        RuntimeError,
+                        ValueError,
+                        KeyError,
+                        TypeError,
+                    ):
+                        raise PermissionError(
+                            "idor_result_outcome_unavailable"
+                        ) from None
+                    raise PermissionError("idor_result_expired")
+                value = pending["value"].reveal_to_host()
+                try:
+                    self.record_idor_result_status(
+                        case_id, run_id, finding_id, "used", actor, state=state
+                    )
+                except (
+                    OSError,
+                    PermissionError,
+                    RuntimeError,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                ):
+                    pending["claimed"] = True
+                    pending.pop("value", None)
+                    pending["status"] = "used"
+                    raise PermissionError("idor_result_outcome_unavailable") from None
+                pending["claimed"] = True
+                pending.pop("value", None)
+                pending["status"] = "used"
+            from beeui_module.artifacts.redaction import OneTimeDisplay
+
+            return {
+                "case_id": case_id,
+                "run_id": run_id,
+                "finding_id": finding_id,
+                "api_key": OneTimeDisplay(value),
+            }
+
+    def observe_login_form(
+        self, invocation, source, source_sha256, body, path, status_code
+    ):
         from beescan.domain.access_control import validate_resource_locator
 
         from beeagent_module.integrations.beescan.access_discovery import (
             GetLinks,
             observed_login_form_result,
+            safe_link,
         )
 
         settings = self.host.reload_settings()
@@ -238,6 +697,8 @@ class Conversations:
                     "discovery_run": invocation.run_id,
                     "source_run_id": source,
                     "source_sha256": source_sha256,
+                    "status_code": status_code,
+                    "path": path,
                     "operator": actor["user_id"],
                     "result": result,
                 },
@@ -279,19 +740,11 @@ class Conversations:
         parser.close()
         observed_paths = []
         for link in parser.links:
-            destination = urlsplit(urljoin(target + path, link))
-            if (
-                destination.scheme + "://" + destination.netloc != target
-                or destination.query
-                or destination.fragment
-            ):
+            destination = safe_link(target, path, link)
+            if destination is None:
                 continue
-            try:
-                validate_resource_locator(destination.path)
-            except ValueError:
-                continue
-            if destination.path not in observed_paths:
-                observed_paths.append(destination.path)
+            if destination not in observed_paths:
+                observed_paths.append(destination)
         now = time.monotonic()
         self.login_forms = {
             key: value
@@ -310,6 +763,8 @@ class Conversations:
             "source": source,
             "source_sha256": source_sha256,
             "body_sha256": form["source_sha256"],
+            "status_code": status_code,
+            "path": path,
             "action": action,
             "observed_paths": observed_paths,
             "fields": form["fields"],
@@ -408,7 +863,7 @@ class Conversations:
         finally:
             os.close(runs)
         auto_title = (
-            _case_title(message, locale)
+            _case_title(message, locale, duplicate_target)
             if initial_action == "beescan_send" and message
             else None
         )
@@ -726,7 +1181,7 @@ class Conversations:
         redactions = set()
         for binding in list(self.pending_logins.values()):
             if actor is not None and binding.get("operator") == actor["user_id"]:
-                redactions.update(binding.get("credentials", ()))
+                redactions.update(binding.get("credentials", ())[1:])
         for binding in list(self.secrets.values()):
             if actor is None or binding["operator"] != actor["user_id"]:
                 continue
@@ -770,6 +1225,92 @@ class Conversations:
                 nonce,
                 actor,
             )
+        guidance_record = next(
+            (
+                item.get("diagnostic", {}).get("access_guidance")
+                for item in reversed(state["messages"])
+                if type(item.get("diagnostic")) is dict
+                and type(item.get("diagnostic", {}).get("access_guidance")) is dict
+            ),
+            None,
+        )
+        if guidance_record and re.search(
+            r"уч[её]тк|аккаунт|credentials|account|"
+            r"login|password|парол",
+            message,
+            re.IGNORECASE,
+        ):
+            access_needed = (
+                guidance_record.get("status") == "access_required_login_form_observed"
+            )
+            session_unconfirmed = (
+                guidance_record.get("status") == "session_principal_unconfirmed"
+            )
+            own_source_missing = (
+                guidance_record.get("status") == "session_confirmed_own_source_absent"
+            )
+            answer = (
+                (
+                    "Да. Для проверки закрытых ресурсов учётная запись может "
+                    "помочь. Разрешение на тестирование задаётся Scope и Authority "
+                    "этого Case; учётные данные его не заменяют. Используйте "
+                    "действие «Тестовый доступ». Login POST выполняется только при "
+                    "отдельном действующем разрешении."
+                    if access_needed
+                    else "Вход был выполнен, но полученные данные не подтвердили "
+                    "личность principal. Не вводите учётные данные повторно: "
+                    "проверьте путь identity и доказательства ограничения "
+                    "анонимного доступа."
+                    if session_unconfirmed
+                    else "Сессия подтверждена, но собственный объект не обнаружен. "
+                    "Не вводите учётные данные повторно; продолжение требует "
+                    "доказательного собственного объекта."
+                    if own_source_missing
+                    else "Учётная запись может помочь с закрытыми ресурсами, "
+                    "но текущие подтверждённые данные не устанавливают, что она "
+                    "необходима. Разрешение на тестирование задаётся Scope и "
+                    "Authority этого Case; учётные данные его не заменяют."
+                )
+                if ru
+                else (
+                    "Yes. An account may help test protected resources. Testing "
+                    "authority comes from this Case's Scope and Authority; "
+                    "credentials do not replace it. Use Test Access. A Login POST "
+                    "runs only with separate current approval."
+                    if access_needed
+                    else "Login completed, but the response did not confirm the "
+                    "principal. Do not enter credentials again; review the identity "
+                    "path and evidence that anonymous access is restricted."
+                    if session_unconfirmed
+                    else "The session is confirmed, but no own object was found. "
+                    "Do not enter credentials again; continuation needs evidence "
+                    "of an own object."
+                    if own_source_missing
+                    else "An account may help with protected resources, but current "
+                    "verified evidence does not establish that it is required. "
+                    "Testing authority comes from this Case's Scope and Authority; "
+                    "credentials do not replace it."
+                )
+            )
+            self.append(
+                state,
+                "message",
+                {
+                    "id": secrets.token_hex(16),
+                    "sender": "host",
+                    "text": answer,
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "type": "answer",
+                    "source": guidance_record.get("source_run_id"),
+                    "diagnostic": {
+                        "stage": "access_guidance",
+                        **guidance_record,
+                    },
+                },
+                nonce,
+                actor,
+            )
+            return
         try:
             from beeagent_module.integrations.beescan.investigation import _ai, _prompt
 
@@ -888,11 +1429,10 @@ class Conversations:
                     else "temporary"
                 )
                 answer = (
-                    "Ответ AI временно недоступен. Вопрос сохранён; попробуйте ещё раз."
+                    "Ответ AI временно недоступен. Вопрос сохранён."
                     if ru
                     else (
-                        "AI response temporarily unavailable. Your "
-                        "question is saved; please retry."
+                        "AI response temporarily unavailable. Your question is saved."
                     )
                 )
             self.host.logger.warning("Conversation Ask failed: category=%s", category)
@@ -912,10 +1452,108 @@ class Conversations:
             actor,
         )
 
+    def review_evidence(self, state, message, nonce, actor, *, locale=None):
+        from beeagent_module.integrations.beescan.executions import records_for_run
+
+        ru = locale == "ru" or (
+            locale not in {"en", "ru"} and bool(re.search("[А-Яа-яЁё]", message))
+        )
+        run_id = state["runs"][-1]["run_id"] if state["runs"] else None
+        confirmed = []
+        resources = []
+        forms = []
+        status = None
+        reason = None
+        if run_id:
+            child = self.host.inspect(run_id, actor, latest=False)
+            status = child.get("status")
+            reason = child.get("reason")
+            if child.get("evidence_authenticated") is True:
+                for record in records_for_run(
+                    self.host, state["case_id"], state["runs"][-1], actor
+                ):
+                    for item in record.get("http_records", [])[:16]:
+                        method = item.get("method")
+                        path = item.get("path")
+                        code = item.get("status_code")
+                        if (
+                            method in {"GET", "HEAD"}
+                            and type(path) is str
+                            and path.startswith("/")
+                            and type(code) is int
+                            and 100 <= code <= 599
+                        ):
+                            confirmed.append(f"{method} {path} — {code}")
+                for item in child.get("observations", [])[:32]:
+                    endpoint = item.get("endpoint")
+                    if type(endpoint) is str and endpoint.startswith("/"):
+                        if item.get("relation") == "form":
+                            forms.append(endpoint)
+                        else:
+                            resources.append(endpoint)
+        confirmed = list(dict.fromkeys(confirmed))[:16]
+        resources = list(dict.fromkeys(resources))[:16]
+        forms = list(dict.fromkeys(forms))[:16]
+        reason = (
+            reason
+            if type(reason) is str and re.fullmatch(r"[a-z_]{1,80}", reason)
+            else None
+        )
+        if ru:
+            lines = ["Обзор последних сохранённых доказательств:"]
+            lines.append(f"Run: {status or 'нет сохранённых Run'}")
+            lines.append(
+                "Подтверждённые HTTP-запросы: "
+                + ("; ".join(confirmed) if confirmed else "не найдены")
+            )
+            lines.append(
+                "Подтверждённые ресурсы и формы: "
+                + (", ".join(resources) if resources else "не установлены")
+            )
+            lines.append("Формы: " + (", ".join(forms) if forms else "не обнаружены"))
+            lines.append("Причина остановки: " + (reason or "не указана"))
+            lines.append(
+                "Следующее действие: откройте Network для просмотра записей или "
+                "отправьте отдельное явное задание для нового исследования."
+            )
+        else:
+            lines = ["Review of the latest saved evidence:"]
+            lines.append(f"Run: {status or 'no saved Run'}")
+            lines.append(
+                "Confirmed HTTP requests: "
+                + ("; ".join(confirmed) if confirmed else "none available")
+            )
+            lines.append(
+                "Confirmed resources and forms: "
+                + (", ".join(resources) if resources else "not established")
+            )
+            lines.append("Forms: " + (", ".join(forms) if forms else "none observed"))
+            lines.append("Stop reason: " + (reason or "not recorded"))
+            lines.append(
+                "Next: open Network to inspect saved records, or send a separate "
+                "explicit task to start a new investigation."
+            )
+        self.append(
+            state,
+            "message",
+            {
+                "id": secrets.token_hex(16),
+                "sender": "host",
+                "text": "\n".join(lines),
+                "timestamp": datetime.now(UTC).isoformat(),
+                "type": "evidence_review",
+                "source": run_id,
+            },
+            nonce,
+            actor,
+        )
+
     def execute(self, action, payload, actor, *, locale=None):
         principal(self.host.reload_settings(), actor)
         if actor["role"] not in {"operator", "admin"}:
             raise PermissionError("conversation_operator_required")
+        if action == "beescan_idor_result_reveal":
+            return self.reveal_idor_result(payload, actor)
         if action == "beescan_conversation_create":
             return self.create(payload, actor, locale=locale)
         if type(payload) is dict and "case_id" not in payload:
@@ -929,6 +1567,7 @@ class Conversations:
         case_id = payload["case_id"]
         self.verify_nonce(payload, actor)
         auto_title = None
+        login_continuation = None
         with self.lock(case_id, actor):
             state = self.read(case_id, actor)
             if (
@@ -951,10 +1590,108 @@ class Conversations:
                 result_extra = terminal_action(self, state, payload, actor, action)
             elif action == "beescan_send":
                 if not state["messages"]:
-                    auto_title = _case_title(payload.get("message", ""), locale)
+                    auto_title = _case_title(
+                        payload.get("message", ""),
+                        locale,
+                        state["context"].get("target"),
+                    )
                 result_extra = self.send(state, payload, actor, locale=locale) or {}
             elif action == "beescan_access":
-                self.access(state, payload, actor)
+                continue_access = (
+                    payload.get("continue") is True or payload.get("continue") == "true"
+                )
+                source_run_id = payload.get("source_run_id")
+                access_payload = {
+                    key: value
+                    for key, value in payload.items()
+                    if key not in {"continue", "source_run_id"}
+                }
+                if continue_access:
+                    if type(source_run_id) is not str or not state["runs"]:
+                        raise PermissionError("access_continuation_source_changed")
+                    if payload.get("kind") != "credentials":
+                        raise PermissionError(
+                            "access_continuation_credentials_required"
+                        )
+                    latest = state["runs"][-1]
+                    if latest["run_id"] != source_run_id:
+                        raise PermissionError("access_continuation_source_changed")
+                    run_view = self.host.inspect(source_run_id, actor)
+                    if run_view.get("status") in {"RUNNING", "QUEUED"}:
+                        raise PermissionError("conversation_investigation_active")
+                    if not any(
+                        item.get("source") == source_run_id
+                        and type(item.get("diagnostic")) is dict
+                        and type(item["diagnostic"].get("access_guidance")) is dict
+                        and item["diagnostic"]["access_guidance"].get("status")
+                        == "access_required_login_form_observed"
+                        for item in state["messages"]
+                    ):
+                        raise PermissionError("access_continuation_source_changed")
+                    form = self.login_forms.get(case_id)
+                    if (
+                        not form
+                        or form.get("discovery_run") != source_run_id
+                        or form.get("operator") != actor["user_id"]
+                        or form.get("expires", 0) <= time.monotonic()
+                        or form.get("consumed")
+                        or (
+                            form.get("origin"),
+                            form.get("scope"),
+                            form.get("authority"),
+                        )
+                        != tuple(
+                            state["context"].get(key)
+                            for key in ("target", "scope", "authority")
+                        )
+                    ):
+                        raise PermissionError("login_form_unavailable")
+                self.access(state, access_payload, actor, locale=locale)
+                if continue_access:
+                    pending = self.pending_logins.get(case_id)
+                    if not pending or pending.get("operator") != actor["user_id"]:
+                        raise PermissionError("login_credentials_unavailable")
+                    pending["run_id"] = source_run_id
+                    pending["context_revision"] = state["context_revision"]
+                    self.append(
+                        state,
+                        "message",
+                        {
+                            "id": secrets.token_hex(16),
+                            "sender": "host",
+                            "text": (
+                                "Тестовый доступ сохранён. Выполняется проверка Login."
+                                if locale == "ru"
+                                else "Test access was saved. Login verification is running."
+                            ),
+                            "timestamp": datetime.now(UTC).isoformat(),
+                            "type": "login_outcome",
+                            "source": source_run_id,
+                            "diagnostic": {
+                                "login_outcome": {
+                                    "status": "login_verification_running",
+                                    "source_run_id": source_run_id,
+                                },
+                                "access_guidance": {
+                                    "source_run_id": source_run_id,
+                                    "status": "login_verification_running",
+                                },
+                            },
+                        },
+                        "login-verification-started:" + payload["nonce"],
+                        actor,
+                    )
+                    login_continuation = (
+                        case_id,
+                        source_run_id,
+                        state["context"],
+                        actor,
+                    )
+                    result_extra.update(
+                        access_saved=True,
+                        continued=False,
+                        login_verification_started=True,
+                    )
             elif action == "beescan_login":
                 self.login(state, payload, actor)
             elif action == "beescan_authorization":
@@ -1021,9 +1758,21 @@ class Conversations:
                     actor,
                 )
             elif action == "beescan_investigate":
-                self.investigate(state, payload, actor)
+                result_extra = (
+                    self.investigate(state, payload, actor, locale=locale) or {}
+                )
             else:
                 raise ValueError("unsupported_conversation_action")
+        if login_continuation is not None:
+            from types import SimpleNamespace
+
+            case_id, source_run_id, context, actor = login_continuation
+            self.continue_login(
+                SimpleNamespace(
+                    conversation_binding=(case_id, context, actor),
+                    run_id=source_run_id,
+                )
+            )
         if auto_title:
             self.host.auto_title(case_id, auto_title, actor)
         return {"case_id": case_id, "run_id": case_id, **result_extra}
@@ -1169,7 +1918,7 @@ class Conversations:
             self.secrets.pop(reference, None)
             raise
 
-    def access(self, state, payload, actor):
+    def access(self, state, payload, actor, *, locale=None):
         required = {
             "case_id",
             "revision",
@@ -1185,9 +1934,10 @@ class Conversations:
         if set(payload) != required and set(payload) != legacy:
             raise ValueError("invalid_test_access")
         payload = {"username": "", "password": "", **payload}
-        if payload["kind"] not in {"none", "bearer", "cookie", "credentials"}:
+        if payload["kind"] not in {"keep", "none", "bearer", "cookie", "credentials"}:
             raise ValueError("invalid_session_kind")
-        context = deepcopy(state["context"])
+        old_context = state["context"]
+        context = deepcopy(old_context)
         if not context.get("target"):
             raise PermissionError("target_context_required")
         for key in ("principal", "profile"):
@@ -1198,7 +1948,7 @@ class Conversations:
                 context.pop(key, None)
         if payload["kind"] == "credentials" and payload["username"]:
             context["principal"] = payload["username"]
-        if payload["kind"] != "credentials":
+        if payload["kind"] in {"none", "bearer", "cookie"}:
             context.pop("access_method", None)
             context.pop("access_expires_at", None)
         from beeagent_module.integrations.beescan.access_control import profiles
@@ -1237,12 +1987,27 @@ class Conversations:
             raise PermissionError("ambiguous_test_access")
         if payload["kind"] == "none" and payload["secret"]:
             raise ValueError("session_kind_required")
-        old_context = state["context"]
-        for key in ("bearer", "cookie"):
-            context.pop(key, None)
+        if payload["kind"] == "keep":
+            if payload["secret"] or payload["username"] or payload["password"]:
+                raise ValueError("invalid_test_access")
+            if not any(
+                self.session_available(old_context.get(kind))
+                for kind in ("bearer", "cookie")
+            ):
+                raise PermissionError("test_access_session_unavailable")
+            if any(
+                context.get(key) != old_context.get(key)
+                for key in ("principal", "profile")
+            ):
+                raise PermissionError("test_access_reauthentication_required")
+        else:
+            for key in ("bearer", "cookie"):
+                context.pop(key, None)
         state["context"] = context
         try:
-            if payload["kind"] == "credentials":
+            if payload["kind"] == "keep":
+                self.append(state, "context", context, payload["nonce"], actor)
+            elif payload["kind"] == "credentials":
                 username, password = payload["username"], payload["password"]
                 existing = self.pending_logins.get(state["case_id"])
                 reuse_password = not password
@@ -1293,6 +2058,7 @@ class Conversations:
                     "run_id": None,
                     "context_revision": state["context_revision"],
                     "token": secrets.token_hex(16),
+                    "locale": locale if locale in {"en", "ru"} else None,
                 }
             elif payload["kind"] != "none":
                 self.session(
@@ -1310,11 +2076,14 @@ class Conversations:
             raise
         if payload["kind"] != "credentials":
             self.pending_logins.pop(state["case_id"], None)
-        for key in ("bearer", "cookie"):
-            self.secrets.pop(old_context.get(key), None)
+        if payload["kind"] != "keep":
+            for key in ("bearer", "cookie"):
+                self.secrets.pop(old_context.get(key), None)
 
     def send(self, state, payload, actor, *, locale=None, accepted=False):
         expected = {"case_id", "revision", "nonce", "message", "mode"}
+        if accepted:
+            expected.add("source_message_id")
         if set(payload) != expected or payload["mode"] not in PROFILES:
             raise ValueError("invalid_conversation_send")
         message = text(payload["message"], 2048)
@@ -1371,14 +2140,18 @@ class Conversations:
                 payload["nonce"],
                 actor,
             )
-            deferred = {**payload, "message": message}
+            deferred = {
+                **payload,
+                "message": message,
+                "source_message_id": message_id,
+            }
             token = secrets.token_hex(16)
             self.pending_sends[state["case_id"]] = {
                 "operator": actor["user_id"],
                 "token": token,
             }
             try:
-                self.host.executor.submit(
+                future = self.host.executor.submit(
                     self._complete_send,
                     state["case_id"],
                     deferred,
@@ -1386,12 +2159,28 @@ class Conversations:
                     locale,
                     token,
                 )
+                pending = self.pending_sends.get(state["case_id"])
+                if pending and pending["token"] == token:
+                    pending["future"] = future
             except BaseException:
                 pending = self.pending_sends.get(state["case_id"])
                 if pending and pending["token"] == token:
                     self.pending_sends.pop(state["case_id"], None)
                 raise
             return {"accepted_message": message}
+        if state["runs"] and _SAVED_RESULTS_QUESTION.search(message):
+            self.ask(
+                state,
+                message,
+                payload["nonce"],
+                actor,
+                locale=locale,
+                append_operator=False,
+            )
+            return
+        if _EVIDENCE_REVIEW.search(message):
+            self.review_evidence(state, message, payload["nonce"], actor, locale=locale)
+            return
         runs = []
         for run in state["runs"][-3:]:
             if run["run_id"] in self.running:
@@ -1406,44 +2195,120 @@ class Conversations:
             self.redact(item["text"], actor)[:1000]
             for item in state["messages"]
             if item.get("sender") == "operator"
+            and item.get("id") != payload["source_message_id"]
         ][-4:]
         intent = None
+        intent_diagnostic = {
+            "category": "runtime_dependency_unavailable",
+            "reason_code": "runtime_dependency_unavailable",
+            "http_status": None,
+        }
         try:
-            from beeagent_module.integrations.beescan.investigation import _ai
-
-            result = _ai(
-                self.host.reload_settings(),
-                "conversation_intent",
-                {
-                    "message": message,
-                    "target_saved": bool(context.get("target")),
-                    "scope_present": bool(context.get("scope")),
-                    "authority_present": bool(context.get("authority")),
-                    "runs": runs,
-                    "recent_operator_messages": history,
-                },
-                {
-                    "type": "object",
-                    "additionalProperties": False,
-                    "required": ["intent"],
-                    "properties": {
-                        "intent": {
-                            "type": "string",
-                            "enum": ["Ask", "Investigate", "Ambiguous/Unsupported"],
-                        }
-                    },
-                },
-                self.host.logger,
+            from beeagent_module.integrations.beescan.investigation import (
+                _ai,
+                _prompt,
             )
-            if (
-                type(result) is dict
-                and set(result) == {"intent"}
-                and type(result["intent"]) is str
-                and result["intent"] in {"Ask", "Investigate", "Ambiguous/Unsupported"}
+
+            ai_parameters = inspect.signature(_ai).parameters
+            ai_supports_diagnostics = "diagnostic_sink" in ai_parameters or any(
+                parameter.kind == inspect.Parameter.VAR_KEYWORD
+                for parameter in ai_parameters.values()
+            )
+
+            settings = self.host.reload_settings()
+            facts = {
+                "message": message,
+                "target_saved": bool(context.get("target")),
+                "scope_present": bool(context.get("scope")),
+                "authority_present": bool(context.get("authority")),
+                "runs": runs,
+                "recent_operator_messages": history,
+            }
+            while True:
+                try:
+                    _prompt(settings, "conversation_intent", facts)
+                    break
+                except ValueError as error:
+                    if str(error) != "investigation_ai_input_limit":
+                        raise
+                    if history:
+                        history.pop(0)
+                        facts["recent_operator_messages"] = history
+                        continue
+                    intent_diagnostic.update(
+                        category="prompt_validation_failure",
+                        reason_code="current_message_exceeds_prompt_budget",
+                    )
+                    break
+            if intent_diagnostic.get("reason_code") != (
+                "current_message_exceeds_prompt_budget"
             ):
-                intent = result["intent"]
-        except ImportError, OSError, RuntimeError, TimeoutError, ValueError:
-            pass
+                result = _ai(
+                    settings,
+                    "conversation_intent",
+                    facts,
+                    {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "required": ["intent"],
+                        "properties": {
+                            "intent": {
+                                "type": "string",
+                                "enum": [
+                                    "Ask",
+                                    "Investigate",
+                                    "Ambiguous/Unsupported",
+                                ],
+                            }
+                        },
+                    },
+                    self.host.logger,
+                    **(
+                        {"diagnostic_sink": intent_diagnostic}
+                        if ai_supports_diagnostics
+                        else {}
+                    ),
+                )
+                if (
+                    type(result) is dict
+                    and set(result) == {"intent"}
+                    and type(result["intent"]) is str
+                    and result["intent"]
+                    in {"Ask", "Investigate", "Ambiguous/Unsupported"}
+                ):
+                    intent = result["intent"]
+                else:
+                    intent_diagnostic.update(
+                        category="invalid_json_schema", reason_code="schema_rejected"
+                    )
+        except ImportError:
+            intent_diagnostic.update(
+                category="runtime_dependency_unavailable",
+                reason_code="runtime_dependency_unavailable",
+            )
+        except TimeoutError:
+            intent_diagnostic.update(category="timeout", reason_code="provider_timeout")
+        except OSError:
+            intent_diagnostic.update(
+                category="http_transport_failure", reason_code="connection_error"
+            )
+        except RuntimeError, ValueError:
+            # Keep only bounded, typed diagnostics; exception text may contain
+            # provider or input data.
+            if intent_diagnostic.get("category") not in {
+                "missing_ai_credential",
+                "invalid_profile",
+                "runtime_dependency_unavailable",
+                "prompt_validation_failure",
+                "http_transport_failure",
+                "provider_refusal",
+                "invalid_json_schema",
+                "output_limit",
+                "timeout",
+            }:
+                intent_diagnostic.update(
+                    category="invalid_json_schema", reason_code="invalid_response"
+                )
         if intent == "Ask":
             self.ask(
                 state,
@@ -1456,10 +2321,17 @@ class Conversations:
             return
         if intent != "Investigate":
             if intent is None:
+                diagnostic = intent_diagnostic
+                category = diagnostic.get("category", "invalid_json_schema")
+                reason_code = diagnostic.get("reason_code", "invalid_response")
+                detail = f"{category} / {reason_code}"
+                status = diagnostic.get("http_status")
+                if type(status) is int:
+                    detail += f" (HTTP {status})"
                 guidance = (
-                    "Не удалось классифицировать сообщение. Задача сохранена; повторите запрос."
+                    f"Классификация недоступна ({detail}). Сообщение сохранено; исследование не запущено. Проверьте настройки и повторите отправку только после проверки истории."
                     if ru
-                    else "Intent classification is unavailable. Your task was saved; please retry."
+                    else f"Intent classification is unavailable ({detail}). Your message was saved; no investigation was started. Check settings and review history before sending again."
                 )
             else:
                 guidance = (
@@ -1476,7 +2348,24 @@ class Conversations:
                     "text": guidance,
                     "timestamp": datetime.now(UTC).isoformat(),
                     "type": "refused",
-                    "source": None,
+                    "source": payload.get("source_message_id")
+                    if intent is None
+                    else None,
+                    "diagnostic": {
+                        "intent_classification": {
+                            "category": intent_diagnostic.get(
+                                "category", "unavailable"
+                            ),
+                            "reason_code": intent_diagnostic.get(
+                                "reason_code", "invalid_response"
+                            ),
+                            "http_status": (
+                                intent_diagnostic.get("http_status")
+                                if type(intent_diagnostic.get("http_status")) is int
+                                else None
+                            ),
+                        }
+                    },
                 },
                 payload["nonce"],
                 actor,
@@ -1520,6 +2409,7 @@ class Conversations:
                 )
         if guidance is None:
             dispatch_attempted = True
+            investigation_stage = {"value": "investigation_validation"}
             try:
                 self.investigate(
                     state,
@@ -1530,7 +2420,16 @@ class Conversations:
                     | {"task": message},
                     actor,
                     conversational=True,
+                    locale=locale,
+                    stage_callback=lambda value: investigation_stage.update(
+                        value=value
+                    ),
                 )
+                pending = self.pending_sends.get(state["case_id"])
+                if pending and pending.get("operator") == actor["user_id"]:
+                    current = self.read(state["case_id"], actor)
+                    if current["runs"]:
+                        pending["run_id"] = current["runs"][-1]["run_id"]
                 return
             except (PermissionError, ValueError, RuntimeError) as failure:
                 try:
@@ -1562,10 +2461,12 @@ class Conversations:
                     "target_excluded",
                     "internal_destination_denied",
                     "dns_unverified",
+                    "dns_resolution_timeout",
                     "dns_changed",
                     "test_principal_selection_required",
                     "approved_test_access_unavailable",
                     "session_capability_unavailable",
+                    "test_profile_requires_standard_mode",
                     "web_dast_profile_unsupported",
                     "active_dast_not_approved",
                     "web_execution_unavailable",
@@ -1574,6 +2475,20 @@ class Conversations:
                     str(failure)
                     if str(failure) in allowed_reasons
                     else "unclassified_failure"
+                )
+                if investigation_stage["value"] not in {
+                    "investigation_validation",
+                    "authorization_validation",
+                    "child_payload_preparation",
+                    "host_start",
+                    "case_run_append",
+                }:
+                    investigation_stage["value"] = "investigation_validation"
+                self.host.logger.warning(
+                    "Conversation investigation refused: stage=%s exception_class=%s reason_code=%s",
+                    investigation_stage["value"],
+                    type(failure).__name__,
+                    reason_code,
                 )
                 if str(failure) in {
                     "internal_destination_denied",
@@ -1694,10 +2609,28 @@ class Conversations:
             if pending and pending["token"] == token:
                 self.pending_sends.pop(case_id, None)
 
-    def investigate(self, state, payload, actor, *, conversational=False):
-        expected = {"case_id", "revision", "nonce", "task", "mode"}
+    def investigate(
+        self,
+        state,
+        payload,
+        actor,
+        *,
+        conversational=False,
+        stage_callback=None,
+        locale=None,
+    ):
+        def stage(value):
+            if stage_callback is not None:
+                stage_callback(value)
+
+        stage("investigation_validation")
+        expected = {"case_id", "revision", "nonce", "mode"}
         if "source_run_id" in payload and not conversational:
-            expected.add("source_run_id")
+            expected.update({"source_run_id", "task"})
+        elif "source_message_id" in payload and not conversational:
+            expected.add("source_message_id")
+        else:
+            expected.add("task")
         if not conversational:
             expected.add("confirmation")
         if (
@@ -1714,14 +2647,53 @@ class Conversations:
                 for item in view["retry_actions"]
             ):
                 raise PermissionError("investigation_action_source_changed")
+        source_message = None
+        if "source_message_id" in payload:
+            source_message = next(
+                (
+                    item
+                    for item in state["messages"]
+                    if item.get("id") == payload["source_message_id"]
+                    and item.get("sender") == "operator"
+                    and item.get("type") == "investigation_request"
+                ),
+                None,
+            )
+            if type(payload["source_message_id"]) is not str or source_message is None:
+                raise PermissionError("investigation_action_source_changed")
+        stage("authorization_validation")
         settings = self.host.reload_settings()
         principal(settings, actor, execute=True)
         if type(payload["mode"]) is not str or payload["mode"] not in PROFILES:
             raise ValueError("unsupported_mode")
+        if payload["mode"] != state["context"].get("mode"):
+            binding = self.pending_logins.get(state["case_id"])
+            if binding and binding.get("run_id") is None:
+                if (
+                    binding.get("context_revision") != state["context_revision"]
+                    or binding["operator"] != actor["user_id"]
+                    or binding["context"]
+                    != tuple(
+                        state["context"].get(key)
+                        for key in ("target", "scope", "authority")
+                    )
+                ):
+                    self.pending_logins.pop(state["case_id"], None)
+                    raise PermissionError("login_context_changed")
+            self.append(
+                state,
+                "context",
+                {**state["context"], "mode": payload["mode"]},
+                payload["nonce"],
+                actor,
+            )
+            if binding and self.pending_logins.get(state["case_id"]) is binding:
+                binding["context_revision"] = state["context_revision"]
+        raw_task = source_message["text"] if source_message else payload["task"]
         task = text(
             self.redact(
                 text(
-                    payload["task"],
+                    raw_task,
                     settings["beescan"]["investigation"]["task_chars_max"],
                 ),
                 actor,
@@ -1778,6 +2750,7 @@ class Conversations:
                 raise PermissionError("session_capability_unavailable")
             self.credential(state["case_id"], context, actor, policy.transport)
 
+        stage("child_payload_preparation")
         child_payload = {
             "target": context["target"],
             "task": (
@@ -1788,7 +2761,7 @@ class Conversations:
         }
         if context.get("profile"):
             child_payload["test_profile_id"] = context["profile"]
-        if not conversational:
+        if not conversational and source_message is None:
             self.append(
                 state,
                 "message",
@@ -1827,8 +2800,10 @@ class Conversations:
             deepcopy(context),
             dict(actor),
             attachments,
+            locale if locale in {"en", "ru"} else None,
         )
         try:
+            stage("host_start")
             result = self.host.start("beescan_start", child_payload, actor)
             if result.get("status") not in {"QUEUED", "REFUSED"}:
                 self.pending.pop(planned_id, None)
@@ -1842,6 +2817,7 @@ class Conversations:
             if login_binding and login_binding.get("run_id") == planned_id:
                 login_binding["run_id"] = None
             raise
+        stage("case_run_append")
         self.append(
             state,
             "run",
@@ -1855,6 +2831,29 @@ class Conversations:
             payload["nonce"],
             actor,
         )
+        refusal = result.get("reason")
+        if result.get("status") == "REFUSED" and refusal in (
+            _VERIFICATION_PROFILE_MESSAGES
+        ):
+            ru = locale == "ru" or (
+                locale not in {"en", "ru"} and bool(re.search(r"[А-Яа-яЁё]", task))
+            )
+            self.append(
+                state,
+                "message",
+                {
+                    "id": secrets.token_hex(16),
+                    "sender": "host",
+                    "text": _VERIFICATION_PROFILE_MESSAGES[refusal][0 if ru else 1],
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "type": "refused",
+                    "source": planned_id,
+                    "diagnostic": {"reason_code": refusal},
+                },
+                self.nonce(actor, state["case_id"], state["revision"]),
+                actor,
+            )
+        return result
 
     def view(
         self,
@@ -1875,14 +2874,19 @@ class Conversations:
             raise ValueError("invalid_run_page")
         metadata = self.host.case_metadata(case_id, actor)
         status = "READY"
-        processing = self.pending_sends.get(case_id, {}).get("operator") == actor[
-            "user_id"
-        ] or (
-            (login := self.pending_logins.get(case_id))
-            and login.get("operator") == actor["user_id"]
-            and login.get("run_id") is not None
+        pending_send = self.pending_sends.get(case_id)
+        pending_future = (
+            pending_send.get("future") if pending_send is not None else None
         )
-        processing = bool(processing)
+        pending_done = getattr(pending_future, "done", None)
+        pending_send_active = pending_send is not None and not (
+            callable(pending_done) and pending_done()
+        )
+        processing = (
+            pending_send is not None
+            and pending_send_active
+            and pending_send.get("operator") == actor["user_id"]
+        )
         if processing:
             status = "RUNNING"
         run_views = {}
@@ -1897,7 +2901,39 @@ class Conversations:
             except FileNotFoundError:
                 status = "ERROR"
                 graph_sources_verified = False
-            if state["runs"][-1]["run_id"] in self.running:
+            last_run_id = state["runs"][-1]["run_id"]
+            if last_run_id in self.running:
+                processing = True
+                if status in {"QUEUED", "RUNNING"}:
+                    status = "RUNNING"
+            if (
+                status not in {"QUEUED", "RUNNING"}
+                and any(
+                    item.get("source") == last_run_id
+                    and item.get("type") in {"investigation", "refused"}
+                    for item in state["messages"]
+                )
+                and last_run_id not in self.running
+                and not (
+                    pending_send_active
+                    and pending_send is not None
+                    and pending_send.get("operator") == actor["user_id"]
+                    and pending_send.get("run_id") != last_run_id
+                )
+            ):
+                processing = False
+        login = self.pending_logins.get(case_id)
+        if not processing and login and login.get("operator") == actor["user_id"]:
+            processing = login.get("continuation_active") is True
+            if not processing and isinstance(login.get("run_id"), str):
+                try:
+                    login_run = self.host.inspect(login["run_id"], actor)
+                except OSError, ValueError, RuntimeError, KeyError, TypeError:
+                    login_run = None
+                processing = bool(
+                    login_run and login_run.get("status") in {"QUEUED", "RUNNING"}
+                )
+            if processing:
                 status = "RUNNING"
         summary = {"runs": [], "completed": 0, "active": 0, "findings": []}
         timeline = []
@@ -1913,15 +2949,11 @@ class Conversations:
             run_views[run["run_id"]] = child
             if not listing:
                 try:
-                    execution_views[run["run_id"]] = records_for_run(
-                        self.host, case_id, run, actor
-                    )
+                    run_executions = records_for_run(self.host, case_id, run, actor)
+                    execution_views[run["run_id"]] = run_executions
                 except OSError, ValueError:
                     graph_sources_verified = False
-            active = run["run_id"] in self.running or child["status"] in {
-                "RUNNING",
-                "QUEUED",
-            }
+            active = child["status"] in {"RUNNING", "QUEUED"}
             summary["active"] += int(active)
             summary["completed"] += int(not active)
             item = {
@@ -1990,6 +3022,7 @@ class Conversations:
                 "case_id": case_id,
                 "run_id": case_id,
                 "conversation": True,
+                "revision": state["revision"],
                 "context": state["context"],
                 "summary": summary,
                 "status": status,
@@ -2003,12 +3036,110 @@ class Conversations:
         from beeagent_module.integrations.beescan.progress import conversation_run
 
         records = state["sequence"]
-        if offset is None:
-            offset = max(0, (len(records) - 1) // 8 * 8)
-        if type(offset) is not int or not 0 <= offset <= len(records):
+        run_records = {
+            item["data"]["run_id"]: item for item in records if item["kind"] == "run"
+        }
+        continuation_records = {}
+        for item in records:
+            data = item["data"]
+            diagnostic = data.get("diagnostic")
+            outcome = (
+                diagnostic.get("login_outcome") if type(diagnostic) is dict else None
+            )
+            paired = data.get("type") == "continuation" or (
+                data.get("type") == "login_outcome"
+                and type(outcome) is dict
+                and outcome.get("status")
+                in {"login_verification_running", "login_confirmed_continuing"}
+            )
+            if (
+                item["kind"] == "message"
+                and paired
+                and type(data.get("source")) is str
+                and data["source"] in run_records
+            ):
+                continuation_records.setdefault(data["source"], []).append(item)
+        groups = []
+        paired_records = {
+            id(item) for items in continuation_records.values() for item in items
+        }
+        for item in records:
+            data = item["data"]
+            if item["kind"] == "run":
+                run_id = data["run_id"]
+                notifications = continuation_records.get(run_id, [])
+                groups.append(notifications + [item])
+            elif id(item) not in paired_records:
+                groups.append([item])
+        publication_recovery = None
+        if state["runs"]:
+            latest_run_id = state["runs"][-1]["run_id"]
+            latest_run_view = run_views.get(latest_run_id)
+            terminal_message_published = any(
+                item.get("source") == latest_run_id
+                and item.get("type") in {"investigation", "refused"}
+                for item in state["messages"]
+            )
+            if (
+                latest_run_view is not None
+                and latest_run_view.get("status") not in {"QUEUED", "RUNNING"}
+                and latest_run_view.get("evidence_authenticated") is True
+                and latest_run_id not in self.running
+                and latest_run_id not in self.pending
+                and digest("completion:" + latest_run_id) not in state["nonces"]
+                and not terminal_message_published
+            ):
+                publication_recovery = {
+                    "kind": "message",
+                    "timestamp": run_records[latest_run_id]["timestamp"],
+                    "data": {
+                        "id": "publication-retry-" + digest(latest_run_id)[:32],
+                        "sender": "host",
+                        "text": "",
+                        "timestamp": run_records[latest_run_id]["timestamp"],
+                        "type": "publication_error",
+                        "source": latest_run_id,
+                        "actions": (
+                            [
+                                {
+                                    "action_id": "beescan_publish_retry",
+                                    "label": "Retry result publication",
+                                    "disabled": False,
+                                    "args": {
+                                        "case_id": case_id,
+                                        "run_id": latest_run_id,
+                                    },
+                                    "fields": [],
+                                    "canvas_safe": True,
+                                }
+                            ]
+                            if actor["role"] in {"operator", "admin"}
+                            else []
+                        ),
+                    },
+                }
+                groups.append([publication_recovery])
+        pages = []
+        page = []
+        for group in groups:
+            if page and len(page) + len(group) > 8:
+                pages.append(page)
+                page = []
+            page.extend(group)
+        if page or not pages:
+            pages.append(page)
+        message_count = len(records) + (1 if publication_recovery else 0)
+        if offset is not None and (
+            type(offset) is not int or not 0 <= offset <= message_count
+        ):
             raise ValueError("invalid_message_page")
+        page_number = len(pages) - 1 if offset is None else offset // 8
+        if page_number >= len(pages):
+            raise ValueError("invalid_message_page")
+        offset = page_number * 8
+        page_records = pages[page_number]
         messages = []
-        for record in records[offset : offset + 8]:
+        for record in page_records:
             item = record["data"]
             child_id = (
                 item["run_id"]
@@ -2040,11 +3171,63 @@ class Conversations:
                     message["executions"] = execution_views[child_id]
                 except FileNotFoundError:
                     pass
+                except PermissionError as error:
+                    if str(error) != "execution_receipt_missing":
+                        raise
             else:
                 message = dict(item)
                 if isinstance(message.get("text"), str):
                     message["text"] = self.redact(message["text"], actor)
-            if child is not None:
+                pointer = (
+                    message.get("diagnostic", {}).get("login_session_artifact")
+                    if type(message.get("diagnostic")) is dict
+                    else None
+                )
+                if message.get("type") == "login_outcome" and pointer is not None:
+                    message["login_session_diagnostic"] = self.login_session_diagnostic(
+                        case_id, actor, state, pointer
+                    )
+                    message["diagnostic"] = {
+                        key: value
+                        for key, value in message["diagnostic"].items()
+                        if key != "login_session_artifact"
+                    }
+                actions = message.get("actions")
+                if type(actions) is list and len(actions) <= 3:
+                    message["actions"] = deepcopy(actions)
+                    for action in message["actions"]:
+                        if (
+                            type(action) is not dict
+                            or action.get("action_id") != "beescan_idor_result_reveal"
+                        ):
+                            continue
+                        args = action.get("args")
+                        if (
+                            type(args) is not dict
+                            or set(args)
+                            != {
+                                "case_id",
+                                "run_id",
+                                "finding_id",
+                            }
+                            or args.get("case_id") != case_id
+                        ):
+                            action["disabled"] = True
+                            action["label"] = "API key not obtained"
+                            continue
+                        result_status = self.idor_result_status(
+                            case_id,
+                            args["run_id"],
+                            args["finding_id"],
+                            actor,
+                            state,
+                        )
+                        action["disabled"] = result_status != "available"
+                        action["result_state"] = result_status
+            if child is not None and message.get("type") not in {
+                "continuation",
+                "login_outcome",
+            }:
                 message["investigation"] = conversation_run(
                     child, active=child_id in self.running
                 )
@@ -2069,6 +3252,57 @@ class Conversations:
         )
         if latest_run:
             latest_run["objective"] = self.redact(latest_run["objective"], actor)
+        access_guidance = next(
+            (
+                item.get("diagnostic", {}).get("access_guidance")
+                for item in reversed(state["messages"])
+                if type(item.get("diagnostic")) is dict
+                and type(item["diagnostic"].get("access_guidance")) is dict
+            ),
+            None,
+        )
+        if (
+            type(access_guidance) is dict
+            and access_guidance.get("status") == "credentials_already_supplied"
+        ):
+            confirmed_login = next(
+                (
+                    item.get("diagnostic", {}).get("access_guidance")
+                    for item in reversed(state["messages"])
+                    if item.get("type") == "login_outcome"
+                    and type(item.get("diagnostic")) is dict
+                    and type(item["diagnostic"].get("access_guidance")) is dict
+                    and item["diagnostic"]["access_guidance"].get("status")
+                    == "login_confirmed_continuing"
+                ),
+                None,
+            )
+            if type(confirmed_login) is dict and confirmed_login.get(
+                "source_run_id"
+            ) == access_guidance.get("source_run_id"):
+                access_guidance = confirmed_login
+        session_states: dict[str, bool | str] = {
+            kind: self.session_available(state["context"].get(kind))
+            for kind in ("bearer", "cookie")
+        }
+        unavailable_session = any(
+            state["context"].get(kind) and not session_states[kind]
+            for kind in ("bearer", "cookie")
+        )
+        if unavailable_session:
+            access_guidance = {
+                "source_run_id": (
+                    state["runs"][-1]["run_id"] if state["runs"] else None
+                ),
+                "status": "session_unavailable",
+            }
+            if state["context"].get("access_method") == "credentials":
+                session_states.update(
+                    {
+                        "credentials": "session_unavailable",
+                        "credentials_principal": state["context"].get("principal", ""),
+                    }
+                )
         timeline = latest_view.get("timeline", []) if latest_view else []
         retry_actions = []
         context = state["context"]
@@ -2141,10 +3375,7 @@ class Conversations:
             "revision": state["revision"],
             "context_revision": state["context_revision"],
             "context": state["context"],
-            "session_states": {
-                kind: self.session_available(state["context"].get(kind))
-                for kind in ("bearer", "cookie")
-            }
+            "session_states": session_states
             | (
                 {
                     "credentials": "credentials_provided",
@@ -2174,6 +3405,7 @@ class Conversations:
             "messages": messages,
             "timeline": timeline,
             "latest_investigation": latest_run,
+            "access_guidance": access_guidance,
             "next_actions": [],
             "next_action_reason": "case_archived"
             if metadata.get("archived", False)
@@ -2199,7 +3431,8 @@ class Conversations:
             "run_count": len(state["runs"]),
             "summary": summary,
             "attachments": state["attachments"],
-            "message_count": len(records),
+            "message_count": message_count,
+            "message_page_count": len(pages),
             "status": status,
             "processing": processing,
             "message_offset": offset,
@@ -2211,6 +3444,505 @@ class Conversations:
             "findings": [],
             "archived": metadata.get("archived", False),
         }
+
+    def login_session_diagnostic(self, case_id, actor, state, pointer):
+        from beeagent_module.integrations.beescan.access_discovery import (
+            LOGIN_FORM_PARSE_RESULTS,
+        )
+        from beeagent_module.integrations.beescan.login_bootstrap import (
+            _read_login_session_diagnostic,
+        )
+        from beeagent_module.integrations.beescan.review_source import (
+            AssessmentSnapshot,
+        )
+
+        def refusal(reason):
+            return {"case_id": case_id, "diagnostic_verified": False, "refusal": reason}
+
+        if (
+            not isinstance(actor, dict)
+            or not actor.get("user_id")
+            or actor.get("role") not in {"operator", "admin"}
+        ):
+            return refusal("authenticated_operator_required")
+        if (
+            type(pointer) is not dict
+            or set(pointer) != {"artifact", "source_run_id", "source_sha256"}
+            or type(pointer.get("artifact")) is not str
+            or re.fullmatch(r"login-session-[0-9a-f]{32}\.json", pointer["artifact"])
+            is None
+            or type(pointer.get("source_run_id")) is not str
+            or type(pointer.get("source_sha256")) is not str
+            or re.fullmatch(r"[0-9a-f]{64}", pointer["source_sha256"]) is None
+        ):
+            return refusal("invalid_reference")
+        source_run_id = pointer["source_run_id"]
+        case_run_ids = {item["run_id"] for item in state["runs"]}
+        try:
+            snapshot = AssessmentSnapshot(self.host.storage)
+            source = snapshot.json(source_run_id, "source.json")
+            if type(source) is not dict:
+                return refusal("invalid_source")
+            if source.get("parent_run_id") not in case_run_ids:
+                return refusal("foreign_case")
+            source_owner = _read_owned(
+                self.host.storage,
+                self.host.reload_settings(),
+                source_run_id,
+                actor,
+            )
+            if (
+                source_owner.get("case_id") != source.get("parent_run_id")
+                or source_owner.get("parent_case_id") != case_id
+            ):
+                return refusal("foreign_case")
+            if digest(source) != pointer["source_sha256"]:
+                return refusal("source_mismatch")
+            record = snapshot.json(case_id, pointer["artifact"])
+            diagnostic = _read_login_session_diagnostic(
+                record,
+                self.host.reload_settings(),
+                case_id,
+                source_run_id,
+                pointer["source_sha256"],
+            )
+        except PermissionError as error:
+            refusal_reason = {
+                "web_signing_key_unavailable": "signing_key_unavailable",
+                "web_ownership_invalid": "source_mismatch",
+                "web_ownership_refused": "source_mismatch",
+                "login_diagnostic_foreign_case": "foreign_case",
+                "login_diagnostic_source_mismatch": "source_mismatch",
+            }.get(str(error), "invalid_signature")
+            return refusal(refusal_reason)
+        except OSError, ValueError, KeyError, TypeError, RuntimeError:
+            return refusal("missing_or_invalid_diagnostic")
+
+        fields = {
+            "anonymous_status_code": (int, type(None)),
+            "anonymous_page_type": (str,),
+            "anonymous_redirect_matches_login": (bool,),
+            "anonymous_login_form_detected": (bool,),
+            "anonymous_login_form_structure_matches": (bool,),
+            "anonymous_login_form_action_matches": (bool,),
+            "anonymous_identity_confirmed": (bool,),
+            "login_post_status_code": (int, type(None)),
+            "authenticated_status_code": (int, type(None)),
+            "authenticated_body_present": (bool,),
+            "authenticated_identity_confirmed": (bool,),
+            "request_count_verified": (bool,),
+            "reason": (str,),
+            "login_source_path": (str, type(None)),
+            "identity_path": (str, type(None)),
+            "login_redirect_path": (str, type(None)),
+        }
+        optional_fields = {
+            "request_count",
+            "anonymous_private_field_detected",
+            "anonymous_private_data_exposure_confirmed",
+            "login_form_refresh",
+        }
+        status_fields = {
+            "authenticated_session_status": ("CONFIRMED", "UNCONFIRMED"),
+            "login_authentication_status": ("CONFIRMED", "UNCONFIRMED"),
+            "anonymous_exposure_status": (
+                "CONFIRMED",
+                "UNCONFIRMED",
+                "NOT_OBSERVED",
+            ),
+            "verification_authority_status": ("AVAILABLE", "UNAVAILABLE"),
+            "anonymous_access_restriction": (
+                "CONFIRMED",
+                "UNVERIFIED",
+                "IDENTITY_OBSERVED",
+                "AMBIGUOUS",
+            ),
+            "cleanup_verified": (True, False),
+        }
+        form_diagnostic = (
+            diagnostic.get("anonymous_login_form_diagnostic")
+            if type(diagnostic) is dict
+            else None
+        )
+        anonymous_form_parse_result = (
+            diagnostic.get("anonymous_login_form_parse_result", "not_recorded")
+            if type(diagnostic) is dict
+            else None
+        )
+        if (
+            type(diagnostic) is not dict
+            or diagnostic.get("case_id") != case_id
+            or diagnostic.get("source_run_id") != source_run_id
+            or diagnostic.get("source_sha256") != pointer["source_sha256"]
+            or not set(fields).issubset(diagnostic)
+            or any(type(diagnostic[key]) not in types for key, types in fields.items())
+            or "request_count" in diagnostic
+            and (
+                type(diagnostic["request_count"]) is not int
+                or not 0 <= diagnostic["request_count"] <= 256
+            )
+            or any(
+                key in diagnostic and type(diagnostic[key]) is not bool
+                for key in (
+                    "anonymous_private_field_detected",
+                    "anonymous_private_data_exposure_confirmed",
+                )
+            )
+            or "login_form_refresh" in diagnostic
+            and (
+                type(diagnostic["login_form_refresh"]) is not dict
+                or set(diagnostic["login_form_refresh"])
+                != {
+                    "method",
+                    "request_path",
+                    "status_code",
+                    "cookie_sent",
+                    "authentication_sent",
+                }
+                or diagnostic["login_form_refresh"].get("method") != "GET"
+                or type(diagnostic["login_form_refresh"].get("request_path")) is not str
+                or not diagnostic["login_form_refresh"]["request_path"].startswith("/")
+                or "?" in diagnostic["login_form_refresh"]["request_path"]
+                or len(diagnostic["login_form_refresh"]["request_path"]) > 512
+                or diagnostic["login_form_refresh"].get("status_code") != 200
+                or diagnostic["login_form_refresh"].get("cookie_sent") is not False
+                or diagnostic["login_form_refresh"].get("authentication_sent")
+                is not False
+            )
+            or type(anonymous_form_parse_result) is not str
+            or anonymous_form_parse_result not in LOGIN_FORM_PARSE_RESULTS
+            or diagnostic.get("anonymous_page_type")
+            not in {
+                "login_challenge",
+                "login_redirect",
+                "unrecognized_200",
+                "unconfirmed",
+            }
+            or diagnostic.get("reason")
+            not in {
+                "request_count_unverified",
+                "anonymous_access_unconfirmed",
+                "anonymous_identity_observed",
+                "anonymous_identity_ambiguous",
+                "anonymous_private_data_exposed",
+                "authenticated_session_unproven",
+                "anonymous_response_unconfirmed",
+                "anonymous_access_restriction_confirmed",
+                "authenticated_status_unconfirmed",
+                "authenticated_body_missing",
+                "authenticated_principal_unconfirmed",
+            }
+            or "anonymous_data_status" in diagnostic
+            and diagnostic["anonymous_data_status"]
+            not in {
+                "EXPOSURE_CANDIDATE",
+                "IDENTITY_REFLECTED",
+                "IDENTITY_VISIBLE",
+                "NOT_OBSERVED",
+            }
+            or "response_comparison" in diagnostic
+            and diagnostic["response_comparison"]
+            not in {"MATCH", "DIFFERENT", "INCOMPLETE"}
+            or any(
+                not self._valid_login_http_observation(diagnostic.get(key))
+                for key in ("anonymous_request", "authenticated_request")
+                if key in diagnostic
+            )
+            or ("anonymous_request" in diagnostic)
+            != ("authenticated_request" in diagnostic)
+            or ("response_comparison" in diagnostic)
+            != ("anonymous_request" in diagnostic)
+            or any(
+                key in diagnostic and type(diagnostic[key]) is not bool
+                for key in (
+                    "anonymous_identity_visible_in_response",
+                    "authenticated_session_proven",
+                )
+            )
+            or any(
+                key in diagnostic
+                for key in (
+                    "anonymous_identity_visible_in_response",
+                    "authenticated_session_proven",
+                    "anonymous_data_status",
+                )
+            )
+            and not all(
+                key in diagnostic
+                for key in (
+                    "anonymous_identity_visible_in_response",
+                    "authenticated_session_proven",
+                    "anonymous_data_status",
+                    "anonymous_request",
+                    "authenticated_request",
+                    "response_comparison",
+                )
+            )
+            or any(
+                key in diagnostic
+                and (
+                    type(diagnostic[key]) is not type(value)
+                    or diagnostic[key] not in values
+                )
+                for key, values in status_fields.items()
+                for value in values[:1]
+            )
+            or any(
+                value is not None
+                and (
+                    len(value) > 512
+                    or not value.startswith("/")
+                    or any(ord(char) < 32 for char in value)
+                )
+                for key in ("login_source_path", "identity_path", "login_redirect_path")
+                if (value := diagnostic[key]) is not None
+            )
+            or any(
+                type(diagnostic[key]) is int and not 100 <= diagnostic[key] <= 599
+                for key in (
+                    "anonymous_status_code",
+                    "login_post_status_code",
+                    "authenticated_status_code",
+                )
+            )
+            or form_diagnostic is not None
+            and not self._valid_login_form_diagnostic(form_diagnostic)
+        ):
+            return refusal("invalid_schema")
+        result = {
+            "case_id": case_id,
+            "diagnostic_verified": True,
+            "source_run_id": source_run_id,
+            **{key: diagnostic[key] for key in fields},
+            "anonymous_login_form_parse_result": anonymous_form_parse_result,
+        }
+        result.update(
+            {
+                key: diagnostic[key]
+                for key in {*status_fields, *optional_fields}
+                if key in diagnostic
+            }
+        )
+        for key in (
+            "anonymous_identity_visible_in_response",
+            "authenticated_session_proven",
+            "anonymous_data_status",
+            "anonymous_request",
+            "authenticated_request",
+            "response_comparison",
+        ):
+            if key in diagnostic:
+                result[key] = diagnostic[key]
+        if form_diagnostic is not None:
+            result["anonymous_login_form_diagnostic"] = form_diagnostic
+        return result
+
+    @staticmethod
+    def _valid_login_http_observation(value):
+        required_keys = {
+            "status_code",
+            "request_path",
+            "cookie_sent",
+            "identity_marker_sources",
+            "expected_principal_matches",
+            "login_cue_present",
+            "logout_cue_present",
+            "identity_visible_in_response",
+            "identity_reflected_input",
+            "private_data_observed",
+            "response_fingerprint",
+        }
+        optional_keys = {
+            "authentication_sent",
+            "discovered_private_fields",
+            "container_types",
+            "private_field_owner_matches",
+            "private_field_detected",
+            "private_data_exposure_confirmed",
+        }
+        if (
+            type(value) is not dict
+            or not required_keys <= set(value)
+            or set(value) - required_keys - optional_keys
+        ):
+            return False
+        sources = {
+            "data-beescan-principal-id",
+            "table[th=username]",
+            "p[username]",
+            "input[identity-field]",
+            "dl[identity-field]",
+        }
+        sources.update(
+            prefix + key
+            for prefix in (
+                "",
+                "identity.",
+                "user.",
+                "current_user.",
+                "data.identity.",
+                "data.user.",
+                "data.current_user.",
+            )
+            for key in ("id", "account_id", "userId", "sub")
+        )
+        status = value["status_code"]
+        request_path = value["request_path"]
+        fingerprint = value["response_fingerprint"]
+        container_types = value.get("container_types", [])
+        private_fields = value.get("discovered_private_fields", [])
+        return (
+            ((type(status) is int and 100 <= status <= 599) or status is None)
+            and (
+                request_path is None
+                or type(request_path) is str
+                and request_path.startswith("/")
+                and len(request_path) <= 512
+                and "?" not in request_path
+            )
+            and (type(value["cookie_sent"]) is bool or value["cookie_sent"] is None)
+            and type(value["identity_marker_sources"]) is list
+            and len(value["identity_marker_sources"]) <= 16
+            and all(item in sources for item in value["identity_marker_sources"])
+            and all(
+                type(value[key]) is bool
+                for key in (
+                    "expected_principal_matches",
+                    "login_cue_present",
+                    "logout_cue_present",
+                    "identity_visible_in_response",
+                    "identity_reflected_input",
+                    "private_data_observed",
+                )
+            )
+            and (
+                fingerprint is None
+                or type(fingerprint) is str
+                and re.fullmatch(r"[0-9a-f]{64}", fingerprint) is not None
+            )
+            and (
+                "authentication_sent" not in value
+                or type(value["authentication_sent"]) is bool
+            )
+            and (
+                "private_field_owner_matches" not in value
+                or type(value["private_field_owner_matches"]) is bool
+            )
+            and (
+                "private_field_detected" not in value
+                or type(value["private_field_detected"]) is bool
+            )
+            and (
+                "private_data_exposure_confirmed" not in value
+                or type(value["private_data_exposure_confirmed"]) is bool
+            )
+            and (
+                type(container_types) is list
+                and len(container_types) <= 8
+                and all(
+                    item in {"div", "main", "section", "article", "aside"}
+                    for item in container_types
+                )
+            )
+            and (
+                type(private_fields) is list
+                and len(private_fields) <= 8
+                and all(
+                    type(item) is str and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", item)
+                    for item in private_fields
+                )
+            )
+        )
+
+    @staticmethod
+    def _valid_login_form_diagnostic(value):
+        keys = {
+            "form_count",
+            "form_count_truncated",
+            "forms",
+        }
+        form_keys = {
+            "method",
+            "method_matches",
+            "action_same_origin",
+            "action_path_matches",
+            "action_query_present",
+            "action_fragment_present",
+            "field_structure_matches",
+            "input_types",
+            "unsupported_input_types",
+            "invalid_names",
+            "disabled_fields",
+            "malformed_attributes",
+            "password_field_count",
+            "username_field_count",
+        }
+        input_types = {
+            "text",
+            "email",
+            "password",
+            "hidden",
+            "submit",
+            "reset",
+            "button",
+            "image",
+            "checkbox",
+            "radio",
+            "file",
+            "other",
+        }
+        if (
+            type(value) is not dict
+            or set(value) != keys
+            or type(value["form_count"]) is not int
+            or not 0 <= value["form_count"] <= 256
+            or type(value["form_count_truncated"]) is not bool
+            or type(value["forms"]) is not list
+            or len(value["forms"]) > 8
+        ):
+            return False
+        for item in value["forms"]:
+            if (
+                type(item) is not dict
+                or set(item) != form_keys
+                or item["method"] not in {"get", "post", "other", "missing"}
+                or any(
+                    type(item[key]) is not bool
+                    for key in (
+                        "method_matches",
+                        "action_same_origin",
+                        "action_path_matches",
+                        "action_query_present",
+                        "action_fragment_present",
+                        "field_structure_matches",
+                        "malformed_attributes",
+                    )
+                )
+                or type(item["input_types"]) is not dict
+                or len(item["input_types"]) > len(input_types)
+                or any(
+                    kind not in input_types
+                    or type(count) is not int
+                    or not 0 <= count <= 2048
+                    for kind, count in item["input_types"].items()
+                )
+                or type(item["unsupported_input_types"]) is not list
+                or len(item["unsupported_input_types"]) > len(input_types)
+                or any(
+                    kind not in input_types for kind in item["unsupported_input_types"]
+                )
+                or any(
+                    type(item[key]) is not int or not 0 <= item[key] <= 2048
+                    for key in (
+                        "invalid_names",
+                        "disabled_fields",
+                        "password_field_count",
+                        "username_field_count",
+                    )
+                )
+            ):
+                return False
+        return True
 
     def execution(self, case_id, run_id, execution_id, actor):
         from beeagent_module.integrations.beescan.executions import records_for_run
@@ -2411,31 +4143,570 @@ class Conversations:
         if binding is None:
             return
         case_id, _context, actor = binding[:3]
+        locale = binding[4] if len(binding) > 4 and binding[4] in {"en", "ru"} else None
         with self.lock(case_id, actor, wait=True):
             state = self.read(case_id, actor)
             nonce = "completion:" + invocation.run_id
             if digest(nonce) in state["nonces"]:
                 return
             result = self.host.inspect(invocation.run_id, actor)
-            self.append(
-                state,
-                "message",
-                {
-                    "id": secrets.token_hex(16),
-                    "sender": "host",
-                    "text": "Investigation "
-                    + invocation.run_id
-                    + ": "
-                    + result["status"]
-                    + "; requests: "
-                    + str(result.get("request_count")),
-                    "timestamp": datetime.now(UTC).isoformat(),
-                    "type": "investigation",
-                    "source": invocation.run_id,
-                },
-                nonce,
-                actor,
+            run = next(
+                (item for item in state["runs"] if item["run_id"] == invocation.run_id),
+                None,
             )
+            confirmed_requests = []
+            http_evidence_count = 0
+            if run is not None and result.get("evidence_authenticated") is True:
+                try:
+                    from beeagent_module.integrations.beescan.executions import (
+                        records_for_run,
+                    )
+
+                    for record in records_for_run(self.host, case_id, run, actor):
+                        if record.get("kind") != "discovery":
+                            continue
+                        for request in record.get("http_records", [])[:16]:
+                            method = request.get("method")
+                            path = request.get("path")
+                            status_code = request.get("status_code")
+                            if (
+                                method in {"GET", "HEAD"}
+                                and type(path) is str
+                                and path.startswith("/")
+                                and type(status_code) is int
+                                and 100 <= status_code <= 599
+                            ):
+                                http_evidence_count += 1
+                                safe_path = urlsplit(path).path or "/"
+                                confirmed_requests.append(
+                                    f"{method} {safe_path} — {status_code}"
+                                )
+                except OSError, PermissionError, RuntimeError, ValueError:
+                    confirmed_requests = []
+            confirmed_requests = list(dict.fromkeys(confirmed_requests))[:12]
+            observed_resources = []
+            observed_forms = []
+            if result.get("evidence_authenticated") is True:
+                for item in result.get("observations", [])[:32]:
+                    endpoint = item.get("endpoint")
+                    if type(endpoint) is str and endpoint.startswith("/"):
+                        if item.get("relation") == "form":
+                            observed_forms.append(endpoint)
+                        else:
+                            observed_resources.append(endpoint)
+            observed_resources = list(dict.fromkeys(observed_resources))[:12]
+            observed_forms = list(dict.fromkeys(observed_forms))[:12]
+            reason = result.get("reason")
+            reason = (
+                reason
+                if type(reason) is str and re.fullmatch(r"[a-z_]{1,80}", reason)
+                else None
+            )
+            failure = next(
+                (
+                    item
+                    for item in reversed(result.get("timeline", []))
+                    if item.get("kind") == "failure"
+                ),
+                None,
+            )
+            intake = result.get("intake")
+            task = self.redact(
+                str(
+                    intake.get("task")
+                    if type(intake) is dict and intake.get("task")
+                    else "Web investigation"
+                ),
+                actor,
+            )[:500]
+            ru = (
+                locale == "ru"
+                if locale in {"en", "ru"}
+                else bool(re.search(r"[А-Яа-яЁё]", task))
+            )
+            stop_reason_messages = {
+                "insufficient_evidence": (
+                    "Не подтверждены владение приватным объектом и связь с другим разрешённым ресурсом. Нужен ответ, явно связывающий identity с объектом и его owner; идентификаторы не выводились.",
+                    "Ownership of a private object and its relation to another authorized resource were not established. A response must explicitly link the identity to the object and its owner; no identifiers were inferred.",
+                ),
+                "authenticated_principal_unconfirmed": (
+                    "Ответ Login не подтвердил выбранного пользователя.",
+                    "The Login response did not confirm the selected principal.",
+                ),
+                "no_eligible_source": (
+                    "Не найден разрешённый источник с пригодным наблюдаемым идентификатором. Нужен подтверждённый GET-ресурс и его фактический параметр.",
+                    "No authorized source with an observed usable identifier was found. A confirmed GET resource and its actual parameter are required.",
+                ),
+                "no_approved_verification_profile": (
+                    *_VERIFICATION_PROFILE_MESSAGES["no_approved_verification_profile"],
+                ),
+                "ambiguous_verification_profile": (
+                    *_VERIFICATION_PROFILE_MESSAGES["ambiguous_verification_profile"],
+                ),
+                "step_budget_exhausted": (
+                    "Исследование достигло лимита шагов до получения доказательства для проверки. Увеличьте разрешённый бюджет либо предоставьте более прямой источник.",
+                    "The investigation reached its step budget before obtaining verification evidence. Increase the authorized budget or provide a more direct source.",
+                ),
+            }
+            stop_reason = (
+                "проверка DNS превысила временной лимит; HTTP-запросы не отправлялись"
+                if ru and reason == "dns_resolution_timeout"
+                else "DNS validation exceeded its bounded time limit; no HTTP requests were sent"
+                if reason == "dns_resolution_timeout"
+                else stop_reason_messages[reason][0 if ru else 1]
+                if reason in stop_reason_messages
+                else reason or ("не указана" if ru else "not recorded")
+            )
+            form_value = self.login_forms.get(case_id)
+            form = form_value if type(form_value) is dict else None
+            form_registered = bool(
+                form is not None
+                and form.get("discovery_run") == invocation.run_id
+                and form.get("operator") == actor["user_id"]
+                and form.get("expires", 0) > time.monotonic()
+                and not form.get("consumed")
+                and (form.get("origin"), form.get("scope"), form.get("authority"))
+                == tuple(
+                    state["context"].get(key)
+                    for key in ("target", "scope", "authority")
+                )
+            )
+            login_redirect = any(
+                item.get("status_code") in {301, 302, 303, 307, 308}
+                and item.get("destination")
+                and re.search(
+                    r"/(?:login|signin|sign-in)(?:/|$)",
+                    item["destination"],
+                    re.IGNORECASE,
+                )
+                for item in result.get("redirect_resources", [])
+            )
+            settings = self.host.reload_settings()
+            login_challenge = False
+            if (
+                type(form) is dict
+                and form_registered
+                and form.get("status_code") == 200
+            ):
+                from beeagent_module.integrations.beescan.login_bootstrap import (
+                    select_post_approval,
+                )
+
+                try:
+                    approval = select_post_approval(
+                        settings["beescan"]["investigation"]["login_bootstrap"],
+                        case_id,
+                        actor,
+                        state["context"],
+                        form,
+                        automatic=True,
+                        settings=settings,
+                    )
+                    form_path = form.get("path")
+                    login_challenge = any(
+                        type(form_path) is str
+                        and (
+                            form_path == prefix
+                            or form_path.startswith(prefix.rstrip("/") + "/")
+                        )
+                        for prefix in approval.get("identity_paths", [])
+                    )
+                except PermissionError, ValueError, KeyError:
+                    pass
+            challenge_form = form if login_challenge and form is not None else None
+            if result.get("reason") == "login_post_approval_required":
+                access_status = "login_post_not_approved"
+            elif (
+                result.get("evidence_authenticated")
+                and form_registered
+                and (login_redirect or login_challenge)
+            ):
+                access_status = "access_required_login_form_observed"
+            elif result.get("reason") in {
+                "authenticated_body_missing",
+                "authenticated_principal_unconfirmed",
+                "authenticated_status_unconfirmed",
+                "login_principal_unconfirmed",
+                "login_session_unconfirmed",
+            }:
+                access_status = "session_principal_unconfirmed"
+            elif (
+                result.get("reason") == "no_eligible_source"
+                and state["context"].get("principal")
+                and any(state["context"].get(key) for key in ("cookie", "bearer"))
+            ):
+                access_status = "session_confirmed_own_source_absent"
+            elif state["context"].get("access_method") == "credentials":
+                access_status = "credentials_already_supplied"
+            elif (
+                result.get("evidence_authenticated")
+                and result.get("status") == "PARTIAL"
+            ):
+                access_status = "access_may_help_requirement_unconfirmed"
+            elif result.get("evidence_authenticated"):
+                access_status = "anonymous_investigation_can_continue"
+            else:
+                access_status = "insufficient_evidence_for_verification"
+            access_guidance = {
+                "source_run_id": invocation.run_id,
+                "status": access_status,
+                "reason": result.get("reason"),
+                "request_count": result.get("request_count"),
+                "status_codes": sorted(
+                    {
+                        item["status_code"]
+                        for item in result.get("redirect_resources", [])
+                        if type(item.get("status_code")) is int
+                    }
+                    | (
+                        {challenge_form["status_code"]}
+                        if challenge_form is not None
+                        and type(challenge_form.get("status_code")) is int
+                        else set()
+                    )
+                ),
+                "login_form_observed": form_registered,
+                "anonymous_page_type": (
+                    "login_challenge"
+                    if login_challenge
+                    else "login_redirect"
+                    if login_redirect
+                    else "unconfirmed"
+                ),
+                "identity_path": (
+                    challenge_form.get("path") if challenge_form is not None else None
+                ),
+            }
+            completion_message_id = secrets.token_hex(16)
+            reveal_actions = []
+            api_key_status = "not_obtained"
+            api_key_reason = "api_key_not_observed"
+            if result.get("status") == "CANDIDATE":
+                for finding in result.get("findings", []):
+                    if type(finding) is not dict:
+                        continue
+                    with self.idor_result_lock:
+                        matches = [
+                            (key, value)
+                            for key, value in self.pending_idor_results.items()
+                            if key[0] == case_id
+                            and key[2] == finding.get("finding_id")
+                            and value["parent_run_id"] == invocation.run_id
+                            and value["operator"] == actor["user_id"]
+                        ]
+                    if len(matches) != 1:
+                        continue
+                    key, pending_result = matches[0]
+                    result_state = self.idor_result_status(
+                        case_id, key[1], finding["finding_id"], actor, state
+                    )
+                    if result_state == "used":
+                        api_key_status, api_key_reason = "used", "one_time_result_used"
+                    elif result_state == "expired":
+                        api_key_status, api_key_reason = (
+                            "expired",
+                            "one_time_result_expired",
+                        )
+                    elif result_state != "available":
+                        api_key_status, api_key_reason = (
+                            "unavailable",
+                            "one_time_result_unavailable",
+                        )
+                    else:
+                        api_key_status, api_key_reason = "available", None
+                        display_principal = pending_result.get("display_principal")
+                        result_label = None
+                        if (
+                            type(display_principal) is str
+                            and 1 <= len(display_principal) <= 128
+                        ):
+                            result_label = (
+                                "API key пользователя " + display_principal
+                                if ru
+                                else "API key for user " + display_principal
+                            )
+                        if result_label:
+                            result_label += ":"
+                        reveal_actions.append(
+                            {
+                                "action_id": "beescan_idor_result_reveal",
+                                "label": (
+                                    "Получить API key один раз"
+                                    if ru
+                                    else "Reveal API key once"
+                                ),
+                                "disabled": False,
+                                "args": {
+                                    "case_id": case_id,
+                                    "run_id": key[1],
+                                    "finding_id": finding["finding_id"],
+                                },
+                                "fields": [],
+                                "result_field": "api_key",
+                                "result_message_id": completion_message_id,
+                                "result_principal": display_principal,
+                                **(
+                                    {"result_label": result_label}
+                                    if result_label
+                                    else {}
+                                ),
+                                "canvas_safe": True,
+                            }
+                        )
+            login_diagnostic = None
+            for item in reversed(state["messages"]):
+                diagnostic = item.get("diagnostic")
+                pointer = (
+                    diagnostic.get("login_session_artifact")
+                    if type(diagnostic) is dict
+                    else None
+                )
+                if pointer is None:
+                    continue
+                candidate = self.login_session_diagnostic(
+                    case_id, actor, state, pointer
+                )
+                if candidate.get("diagnostic_verified") is True:
+                    login_diagnostic = candidate
+                    break
+            login_confirmed = bool(
+                login_diagnostic
+                and login_diagnostic.get("login_authentication_status") == "CONFIRMED"
+                and login_diagnostic.get("authenticated_session_status") == "CONFIRMED"
+                and login_diagnostic.get("authenticated_identity_confirmed") is True
+                and login_diagnostic.get("authenticated_body_present") is True
+            )
+            evidence_refs = (
+                result.get("evidence_refs", [])
+                if result.get("evidence_authenticated") is True
+                else []
+            )
+            evidence_refs = [
+                ref
+                for ref in evidence_refs[:16]
+                if type(ref) is str
+                and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", ref)
+            ]
+            candidate_findings = [
+                finding
+                for finding in result.get("findings", [])[:16]
+                if type(finding) is dict and finding.get("status") == "candidate"
+            ]
+            finding_summary = (
+                "обнаружены признаки нарушения контроля доступа"
+                if ru and candidate_findings
+                else "a potential access-control issue was found"
+                if candidate_findings
+                else "не подтверждена"
+                if ru
+                else "not established"
+            )
+            verification_status = result.get("status")
+            if verification_status not in {
+                "CANDIDATE",
+                "NO_MATCH",
+                "PARTIAL",
+                "INCONCLUSIVE",
+                "REFUSED",
+                "TIMEOUT",
+                "ERROR",
+                "UNSUPPORTED",
+            }:
+                verification_status = "UNAVAILABLE"
+            if access_status == "session_principal_unconfirmed":
+                verification_label = (
+                    "Выбранный пользователь не подтверждён в сессии"
+                    if ru
+                    else "The selected user was not confirmed by the session"
+                )
+            elif access_status == "session_confirmed_own_source_absent":
+                verification_label = (
+                    "Сессия подтверждена, но собственный объект не найден"
+                    if ru
+                    else "The session is confirmed, but the own object was not found"
+                )
+            else:
+                verification_label = verification_status
+            request_total = result.get("request_count")
+            request_total_exact = result.get("request_count_exact") is True
+            api_key_summary = (
+                "доступен для защищённой одноразовой выдачи"
+                if ru and api_key_status == "available"
+                else "available through protected one-time reveal"
+                if api_key_status == "available"
+                else "истёк; значение не сохранено, нужна новая явно подтверждённая проверка"
+                if ru and api_key_status == "expired"
+                else "expired; the value was not saved and a new explicitly approved check is required"
+                if api_key_status == "expired"
+                else "уже использован; значение не хранится"
+                if ru and api_key_status == "used"
+                else "already used; the value is not stored"
+                if api_key_status == "used"
+                else "недоступен; текущие проверки полномочий или доказательств не пройдены"
+                if ru and api_key_status == "unavailable"
+                else "unavailable; current authorization or evidence checks did not pass"
+                if api_key_status == "unavailable"
+                else "ключ не получен; причина: api_key_not_observed"
+                if ru and candidate_findings
+                else "key not obtained; reason: api_key_not_observed"
+                if candidate_findings
+                else "не получен"
+                if ru
+                else "not obtained"
+            )
+            authenticated_label = (
+                "подтверждена"
+                if ru and login_confirmed
+                else "не подтверждена по сохранённой Login-диагностике"
+                if ru
+                else "confirmed"
+                if login_confirmed
+                else "not confirmed by saved Login diagnostics"
+            )
+            requests_label = (
+                "; ".join(confirmed_requests)
+                if confirmed_requests
+                else "нет подтверждённых HTTP-операций"
+                if ru
+                else "no confirmed HTTP operations"
+            )
+            evidence_label = (
+                f"сохранено HTTP-запросов: {http_evidence_count}"
+                if ru
+                else f"HTTP requests saved: {http_evidence_count}"
+            )
+            if request_total is None:
+                total_label = (
+                    "число запросов Run не подтверждено"
+                    if ru
+                    else "Run request total is unverified"
+                )
+            else:
+                total_label = (
+                    f"{request_total} ({'подтверждено' if request_total_exact else 'неполный счётчик'})"
+                    if ru
+                    else f"{request_total} ({'verified' if request_total_exact else 'incomplete count'})"
+                )
+            established = ", ".join(observed_resources) or (
+                "ресурс не установлен" if ru else "no resource established"
+            )
+            remaining = (
+                "независимая проверка ещё требуется; результат предварительный"
+                if ru and candidate_findings
+                else "independent review is still required; the result is preliminary"
+                if candidate_findings
+                else stop_reason
+            )
+            summary_lines = (
+                [
+                    "Итог исследования",
+                    "Аутентификация: " + authenticated_label,
+                    "Проверено: " + requests_label,
+                    "Статус проверки: " + verification_label,
+                    "Данные запросов: " + evidence_label,
+                    "Всего запросов Run: " + total_label,
+                    "Находка: " + finding_summary,
+                    "Статус одноразовой выдачи: " + api_key_summary,
+                    "Что установлено: " + established,
+                    "Что осталось: " + remaining,
+                ]
+                if ru
+                else [
+                    "Investigation result",
+                    "Authentication: " + authenticated_label,
+                    "Checked: " + requests_label,
+                    "Verification status: " + verification_label,
+                    "Request records: " + evidence_label,
+                    "Total Run requests: " + total_label,
+                    "Finding: " + finding_summary,
+                    "One-time API key reveal status: " + api_key_summary,
+                    "Established: " + established,
+                    "Remaining: " + remaining,
+                ]
+            )
+            if candidate_findings:
+                summary_lines.append(
+                    "Статус PortSwigger: CANDIDATE — это не VERIFIED и не означает, что лаборатория решена."
+                    if ru
+                    else "PortSwigger status: CANDIDATE — this is not VERIFIED and does not mean the lab is solved."
+                )
+                if api_key_status == "available":
+                    summary_lines.append(
+                        "Наблюдённый API key доступен только через защищённую одноразовую выдачу."
+                        if ru
+                        else "The observed API key is available only through the protected one-time reveal."
+                    )
+                elif api_key_status == "not_obtained":
+                    summary_lines.append(
+                        "API key целевого пользователя не получен; лаборатория не считается решённой."
+                        if ru
+                        else "The target user's API key was not obtained; the lab is not considered solved."
+                    )
+            if login_diagnostic is not None:
+                login_attempts = []
+                for label, field in (
+                    ("Login POST", "login_post_status_code"),
+                    ("authenticated GET", "authenticated_status_code"),
+                ):
+                    code = login_diagnostic.get(field)
+                    if type(code) is int:
+                        login_attempts.append(f"{label} HTTP {code}")
+                if login_attempts:
+                    summary_lines.append(
+                        ("Login attempts: " if not ru else "Login-попытки: ")
+                        + "; ".join(login_attempts)
+                    )
+            completion_message = {
+                "id": completion_message_id,
+                "sender": "host",
+                "text": "\n".join(summary_lines),
+                "timestamp": datetime.now(UTC).isoformat(),
+                "type": "investigation",
+                "source": invocation.run_id,
+                "diagnostic": {
+                    "access_guidance": access_guidance,
+                    "outcome_details": {
+                        "status": result.get("status"),
+                        "reason_code": reason,
+                        "evidence_authenticated": result.get("evidence_authenticated")
+                        is True,
+                        "evidence_refs": evidence_refs,
+                        "http_evidence_count": http_evidence_count,
+                        "request_count": request_total,
+                        "request_count_exact": request_total_exact,
+                        "api_key_result": {
+                            "status": api_key_status,
+                            "reason_code": api_key_reason,
+                        },
+                        "login_authentication_status": (
+                            login_diagnostic.get("login_authentication_status")
+                            if login_diagnostic
+                            else "UNCONFIRMED"
+                        ),
+                        "login_post_status_code": (
+                            login_diagnostic.get("login_post_status_code")
+                            if login_diagnostic
+                            else None
+                        ),
+                        "authenticated_status_code": (
+                            login_diagnostic.get("authenticated_status_code")
+                            if login_diagnostic
+                            else None
+                        ),
+                    },
+                },
+                **({"actions": reveal_actions} if reveal_actions else {}),
+            }
+            for attempt in range(3):
+                if digest(nonce) in state["nonces"]:
+                    break
+                try:
+                    self.append(state, "message", completion_message, nonce, actor)
+                    break
+                except PermissionError as error:
+                    if str(error) != "conversation_revision_conflict" or attempt == 2:
+                        raise
+                    state = self.read(case_id, actor)
 
     def continue_login(self, invocation):
         binding = getattr(invocation, "conversation_binding", None)
@@ -2477,22 +4748,61 @@ class Conversations:
                     "NO_MATCH",
                 }:
                     raise PermissionError("login_discovery_incomplete")
-                execute_automatic_login(self, state, actor, *pending["credentials"])
+                pending["continuation_active"] = True
+                self.running.discard(invocation.run_id)
+                prior_runs = {item["run_id"] for item in state["runs"]}
+                login_diagnostic = execute_automatic_login(
+                    self, state, actor, *pending["credentials"]
+                )
                 self.pending_logins.pop(case_id, None)
-            except (OSError, ValueError, RuntimeError, KeyError, TypeError) as failure:
-                if (
-                    pending["expires"] > time.monotonic()
-                    and pending["operator"] == actor["user_id"]
-                    and pending["context"]
-                    == tuple(
-                        context.get(key) for key in ("target", "scope", "authority")
-                    )
-                    and (not form or not form.get("consumed"))
-                ):
-                    pending["run_id"] = None
-                    pending["context_revision"] = state["context_revision"]
-                else:
-                    self.pending_logins.pop(case_id, None)
+                state = self.read(case_id, actor)
+                child_runs = [
+                    item for item in state["runs"] if item["run_id"] not in prior_runs
+                ]
+                child_run_id = child_runs[-1]["run_id"] if child_runs else None
+                status = (
+                    "login_confirmed_continuing"
+                    if child_run_id
+                    else "login_confirmed_continuation_unavailable"
+                )
+                self.append(
+                    state,
+                    "message",
+                    {
+                        "id": secrets.token_hex(16),
+                        "sender": "host",
+                        "text": "",
+                        "timestamp": datetime.now(UTC).isoformat(),
+                        "type": "login_outcome",
+                        "source": child_run_id or invocation.run_id,
+                        "diagnostic": {
+                            "login_outcome": {
+                                "status": status,
+                                "source_run_id": invocation.run_id,
+                                "run_id": child_run_id,
+                            },
+                            "access_guidance": {
+                                "source_run_id": child_run_id or invocation.run_id,
+                                "status": status,
+                            },
+                            **(
+                                {"login_session_artifact": login_diagnostic}
+                                if type(login_diagnostic) is dict
+                                else {}
+                            ),
+                        },
+                    },
+                    "login-outcome:" + invocation.run_id,
+                    actor,
+                )
+            except (
+                OSError,
+                ValueError,
+                RuntimeError,
+                KeyError,
+                TypeError,
+                AttributeError,
+            ) as failure:
                 reasons = {
                     "login_credentials_expired",
                     "login_context_changed",
@@ -2500,6 +4810,7 @@ class Conversations:
                     "login_discovery_incomplete",
                     "login_post_approval_required",
                     "login_post_not_confirmed",
+                    "login_post_rejected",
                     "login_form_session_unavailable",
                     "login_principal_unconfirmed",
                     "login_session_unconfirmed",
@@ -2513,14 +4824,167 @@ class Conversations:
                     if str(failure) in reasons
                     else "login_execution_unavailable"
                 )
+                retain_pending = (
+                    reason == "login_post_approval_required"
+                    and pending["expires"] > time.monotonic()
+                    and pending["operator"] == actor["user_id"]
+                    and pending["context"]
+                    == tuple(
+                        context.get(key) for key in ("target", "scope", "authority")
+                    )
+                    and form
+                    and not form.get("consumed")
+                    and form.get("expires", 0) > time.monotonic()
+                )
+                if retain_pending:
+                    pending["run_id"] = None
+                    pending["context_revision"] = state["context_revision"]
+                else:
+                    self.pending_logins.pop(case_id, None)
+                session_reason = getattr(failure, "session_reason", None)
+                session_diagnostic = getattr(failure, "session_diagnostic", None)
+                if type(session_diagnostic) is not dict or set(session_diagnostic) != {
+                    "artifact",
+                    "source_run_id",
+                    "source_sha256",
+                }:
+                    session_diagnostic = None
+                if session_reason not in {
+                    "request_count_unverified",
+                    "anonymous_access_unconfirmed",
+                    "anonymous_private_data_exposed",
+                    "anonymous_identity_observed",
+                    "anonymous_identity_ambiguous",
+                    "anonymous_response_unconfirmed",
+                    "authenticated_session_unproven",
+                    "authenticated_status_unconfirmed",
+                    "authenticated_body_missing",
+                    "authenticated_principal_unconfirmed",
+                }:
+                    session_reason = None
                 guidance = {
-                    "login_post_not_confirmed": "Check Test access credentials and retry.",
-                    "login_form_session_unavailable": "Repeat login after a session-bound form is available.",
-                    "login_post_approval_required": "Check login approval or use Test access.",
-                    "login_form_unavailable": "Repeat discovery with a supported login form.",
-                    "login_principal_unconfirmed": "Use Test access with a confirmed principal.",
-                    "login_session_unconfirmed": "Use Test access with a confirmed session.",
-                }.get(reason, "Check approval or use Test access.")
+                    "login_credentials_expired": (
+                        "The supplied credentials expired before Login could use "
+                        "them. "
+                        "Enter them again only if you want to retry."
+                    ),
+                    "login_form_session_unavailable": (
+                        "Login did not run because its form session expired. Repeat "
+                        "Discovery "
+                        "to obtain a fresh form; credentials were not submitted."
+                    ),
+                    "login_post_approval_required": (
+                        "Login did not run because current POST approval was "
+                        "unavailable. "
+                        "Credentials were not submitted; review the separate approval."
+                    ),
+                    "login_post_rejected": (
+                        "The Login POST was rejected by the target. Check the "
+                        "response and form before retrying; this alone does not prove "
+                        "the password is wrong."
+                    ),
+                    "login_post_not_confirmed": (
+                        "The Login POST outcome could not be confirmed. Review its "
+                        "response "
+                        "before deciding whether another attempt is appropriate."
+                    ),
+                    "login_form_unavailable": (
+                        "Login did not run because its form is unavailable. Repeat "
+                        "Discovery "
+                        "with a current supported form; credentials were not "
+                        "submitted."
+                    ),
+                    "login_redirect_unapproved": (
+                        "The Login POST completed, but its redirect was not approved. "
+                        "Review the allowed identity path; credentials are not being "
+                        "requested again."
+                    ),
+                    "login_principal_unconfirmed": (
+                        "The authenticated response did not confirm the selected "
+                        "principal. "
+                        "Do not enter credentials again; review the identity evidence."
+                    ),
+                    "login_session_unconfirmed": (
+                        "The Login POST completed once, but the authenticated "
+                        "session was not confirmed. Do not enter credentials again; "
+                        "review the identity "
+                        "path and anonymous-access evidence."
+                    ),
+                }.get(
+                    reason,
+                    "Login could not continue. Review the reported reason and "
+                    "approval.",
+                )
+                session_guidance = {
+                    "request_count_unverified": (
+                        "The request count could not be verified."
+                    ),
+                    "anonymous_access_unconfirmed": (
+                        "Anonymous access to the identity page was not proven "
+                        "restricted."
+                    ),
+                    "anonymous_private_data_exposed": (
+                        "The identity page exposed private data without Cookie. "
+                        "Login remains unconfirmed; this observation does not "
+                        "authorize a foreign-account request."
+                    ),
+                    "anonymous_identity_observed": (
+                        "The anonymous response exposed an identity marker; "
+                        "continuation was refused."
+                    ),
+                    "anonymous_identity_ambiguous": (
+                        "The anonymous response contained ambiguous identity evidence; "
+                        "continuation was refused."
+                    ),
+                    "anonymous_response_unconfirmed": (
+                        "The anonymous response status did not support a safe "
+                        "restriction assessment."
+                    ),
+                    "authenticated_session_unproven": (
+                        "The same-path no-Cookie and Cookie comparison did not "
+                        "confirm an authenticated session. The signed observations "
+                        "were retained; no foreign-account request was sent."
+                    ),
+                    "authenticated_status_unconfirmed": (
+                        "The authenticated identity request did not return an "
+                        "accepted status."
+                    ),
+                    "authenticated_body_missing": (
+                        "The authenticated identity response had no usable body."
+                    ),
+                    "authenticated_principal_unconfirmed": (
+                        "The authenticated response did not structurally identify "
+                        "the principal."
+                    ),
+                }.get(session_reason if type(session_reason) is str else "")
+                if session_guidance:
+                    guidance += " " + session_guidance
+                post_status = getattr(failure, "post_status_code", None)
+                if type(post_status) is int and 100 <= post_status <= 599:
+                    guidance += f" HTTP status: {post_status}."
+                post_not_performed = reason in {
+                    "login_credentials_expired",
+                    "login_context_changed",
+                    "login_form_unavailable",
+                    "login_discovery_incomplete",
+                    "login_post_approval_required",
+                    "login_form_session_unavailable",
+                    "login_form_expired",
+                    "login_identity_source_required",
+                    "login_identity_path_unapproved",
+                }
+                outcome_status = (
+                    "login_post_not_performed"
+                    if post_not_performed
+                    else "login_post_rejected"
+                    if reason == "login_post_rejected"
+                    else "login_session_unconfirmed"
+                    if reason
+                    in {"login_session_unconfirmed", "login_principal_unconfirmed"}
+                    else "login_post_completed_unconfirmed"
+                    if reason == "login_redirect_unapproved"
+                    else "login_outcome_unconfirmed"
+                )
                 self.append(
                     state,
                     "message",
@@ -2532,12 +4996,60 @@ class Conversations:
                         + ". "
                         + guidance,
                         "timestamp": datetime.now(UTC).isoformat(),
-                        "type": "refused",
+                        "type": "login_outcome",
                         "source": invocation.run_id,
+                        "diagnostic": {
+                            "login_outcome": {
+                                "status": outcome_status,
+                                "source_run_id": invocation.run_id,
+                                "run_id": None,
+                                "reason": reason,
+                                "session_reason": session_reason,
+                                "post_performed": (
+                                    False
+                                    if post_not_performed
+                                    else True
+                                    if outcome_status
+                                    in {
+                                        "login_post_rejected",
+                                        "login_session_unconfirmed",
+                                        "login_post_completed_unconfirmed",
+                                    }
+                                    else None
+                                ),
+                                "post_status_code": post_status,
+                            },
+                            **(
+                                {"login_session_artifact": session_diagnostic}
+                                if session_diagnostic
+                                else {}
+                            ),
+                            "access_guidance": {
+                                "source_run_id": invocation.run_id,
+                                "status": outcome_status,
+                                "reason": reason,
+                                "session_reason": session_reason,
+                                "post_performed": (
+                                    False
+                                    if post_not_performed
+                                    else True
+                                    if outcome_status
+                                    in {
+                                        "login_post_rejected",
+                                        "login_session_unconfirmed",
+                                        "login_post_completed_unconfirmed",
+                                    }
+                                    else None
+                                ),
+                                "post_status_code": post_status,
+                            },
+                        },
                     },
                     "login-refused:" + invocation.run_id,
                     actor,
                 )
+            finally:
+                pending["continuation_active"] = False
 
     def session_available(self, reference):
         binding = self.secrets.get(reference)

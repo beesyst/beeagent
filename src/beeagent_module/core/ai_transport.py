@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import logging
+import socket
+import time
 from collections.abc import Callable
 from typing import Any
 from urllib import error, request
@@ -69,41 +71,72 @@ def call_structured_ai(
                     for key in ("name", "strict", "schema")
                 },
             }
-    try:
-        req = request.Request(
-            api_url,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {api_key}",
-            },
-            method="POST",
-        )
-        opener = urlopen or request.urlopen
-        with opener(req, timeout=timeout_seconds) as response:
-            raw = response.read()
-            if diagnostics is not None:
-                diagnostics["http_status"] = (
-                    response.status if hasattr(response, "status") else 200
-                )
-            data = json.loads(raw.decode("utf-8"))
-    except Exception as exc:
-        category = (
-            "refused"
-            if isinstance(exc, error.HTTPError)
-            and exc.code in {400, 401, 402, 403, 404, 422}
-            else "invalid_response"
-            if isinstance(exc, (ValueError, UnicodeError))
-            else "temporary"
-        )
-        if diagnostics is not None:
-            diagnostics["category"] = category
+    req = request.Request(
+        api_url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    opener = urlopen or request.urlopen
+    data = None
+    for attempt in range(2):
+        try:
+            with opener(req, timeout=timeout_seconds) as response:
+                raw = response.read()
+                if diagnostics is not None:
+                    diagnostics["http_status"] = (
+                        response.status if hasattr(response, "status") else 200
+                    )
+                data = json.loads(raw.decode("utf-8"))
+            break
+        except Exception as exc:
+            status = exc.code if isinstance(exc, error.HTTPError) else None
             if isinstance(exc, error.HTTPError):
-                diagnostics["http_status"] = exc.code
-        logger.warning("AI provider request failed: category=%s", category)
+                exc.close()
+            reason = exc.reason if isinstance(exc, error.URLError) else exc
+            timed_out = isinstance(reason, (TimeoutError, socket.timeout))
+            retryable_http = status == 429 or status is not None and status >= 500
+            retryable_transport = isinstance(reason, OSError) or timed_out
+            if (retryable_http or retryable_transport) and attempt == 0:
+                time.sleep(0.05)
+                continue
+            if isinstance(exc, (ValueError, UnicodeError)):
+                category, reason_code = "invalid_json_schema", "invalid_json"
+            elif timed_out:
+                category, reason_code = "timeout", "provider_timeout"
+            elif status in {400, 401, 402, 403, 404, 422}:
+                category, reason_code = "provider_refusal", "http_refused"
+            elif status == 429:
+                category, reason_code = "http_transport_failure", "rate_limited"
+            elif status is not None and status >= 500:
+                category, reason_code = "http_transport_failure", "provider_unavailable"
+            elif status is not None:
+                category, reason_code = "http_transport_failure", "http_error"
+            else:
+                category, reason_code = "http_transport_failure", "connection_error"
+            if diagnostics is not None:
+                diagnostics.update(category=category, reason_code=reason_code)
+                if status is not None:
+                    diagnostics["http_status"] = status
+            logger.warning(
+                "AI provider request failed: category=%s reason_code=%s http_status=%s",
+                category,
+                reason_code,
+                status,
+            )
+            return None
+    if data is None:
+        if diagnostics is not None:
+            diagnostics.update(
+                category="http_transport_failure", reason_code="connection_error"
+            )
         return None
     content = _response_content(provider, data)
-    category = "invalid_response"
+    category = "invalid_json_schema"
+    reason_code = "invalid_response_shape"
     if provider == "openai_compatible" and isinstance(data, dict):
         choices = data.get("choices")
         first = (
@@ -113,10 +146,12 @@ def call_structured_ai(
         )
         message = first.get("message")
         if isinstance(message, dict) and message.get("refusal"):
-            category = "refused"
+            category = "provider_refusal"
+            reason_code = "provider_refused"
             content = None
         elif first.get("finish_reason") == "length":
             category = "output_limit"
+            reason_code = "output_limit"
             content = None
         if diagnostics is not None and first.get("finish_reason") in {
             "stop",
@@ -130,12 +165,13 @@ def call_structured_ai(
     ):
         if content and output_chars_max is not None and len(content) > output_chars_max:
             category = "output_limit"
+            reason_code = "output_limit"
         if diagnostics is not None:
-            diagnostics["category"] = category
+            diagnostics.update(category=category, reason_code=reason_code)
         logger.warning("AI provider response refused: category=%s", category)
         return None
     if diagnostics is not None:
-        diagnostics["category"] = "ok"
+        diagnostics.update(category="ok", reason_code="success")
     return content
 
 

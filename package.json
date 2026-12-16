@@ -1,0 +1,10 @@
+{
+  "name": "beeagent-browser-acceptance",
+  "private": true,
+  "scripts": {
+    "bs22:browser": "python3 scripts/bs22_browser_gate.py"
+  },
+  "devDependencies": {
+    "playwright-core": "1.65.2"
+  }
+}

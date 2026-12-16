@@ -2229,7 +2229,7 @@ The result works after restart and introduces no second runtime, Case Store or f
 
 ### Iteration BS-22 — Autonomous Web Investigation and Research Workspace MVP
 
-**Status:** PLANNED
+**Status:** IN PROGRESS
 
 #### Goal
 
@@ -2436,6 +2436,30 @@ No second execution runtime, graph database or frontend framework is introduced.
 Controlled synthetic fixtures alone cannot satisfy the real-world acceptance criteria.
 
 If the six-challenge acceptance is incomplete, BS-22 remains IN PROGRESS and no Bug Bounty readiness claim is made.
+
+#### P0 Case synchronization recovery — 2026-12-15
+
+**Status:** PARTIAL — NO-GO until the Browser regression gate passes.
+
+**Confirmed:** The controls projection builds its composer from the same authenticated `Conversations.view()` snapshot that supplies the response revision. A controlled concurrent revision update returns a self-consistent projection, and its stale mutation nonce is still refused. BeeUI performs bounded read-only synchronization, preserves the active Case surface, and reconciles an uncertain chat POST from saved history without repeating the POST.
+
+**Local PASS:** `test_canvas_status_controls_and_graph_follow_confirmed_actions`; `test_inspect_retries_only_transient_snapshot_changes`; five targeted BeeUI source-contract tests for bounded retry, terminal reads, reconciliation and history behavior.
+
+**NOT VERIFIED:** Browser Login → IDOR completion, saved-Case retry after backend recovery, Case A/B/A and delayed Browser responses, unknown-outcome POST Browser behavior, and the full Login isolation, history, Finding/Inspector, one-time reveal, Ask-only and Delete Browser suite.
+
+The vulnerable local IDOR E2E stopped before browser launch because the restored BeeAgent environment reports `local_editable_dependency_unavailable` for BeeScan. No Chromium Browser PASS was produced; BS-22 remains IN PROGRESS and NO-GO.
+
+#### P0 final workflow recovery — 2026-12-15
+
+**Status:** PARTIAL — NO-GO until the local Browser regression gate passes.
+
+**Root causes corrected:** Test Access restarted `investigate()` with the original task, producing a separate anonymous Discovery run before Login. The protected-result read model considered only in-memory ownership, claim and TTL state, while reveal additionally checked Case/Run/Finding/Evidence/profile bindings; the action could therefore appear available while the POST refused it.
+
+**Corrections:** Test Access now continues from the original terminal Discovery Run and its unconsumed observed Login form, then uses the existing signed-source Login bootstrap and authenticated continuation. The status projection and reveal endpoint now share the same fail-closed binding validator for actor/ownership, parent and child Runs, terminal `CANDIDATE`, Finding, evidence references, profile/hash, principal, origin, pending state, TTL and consumption. Safe refusal categories are returned without logging values or credentials. The observed foreign owner is carried only as a display label for the protected one-time result. The final summary explicitly states that `CANDIDATE` is not `VERIFIED` and does not mean the PortSwigger lab is solved; missing key evidence is reported as not obtained.
+
+**Local PASS:** `python3 -m compileall -q src/beeagent_module/integrations/beescan/conversation.py src/beeagent_module/integrations/beescan/access_control.py src/beeagent_module/interfaces/ui/adapter.py tests/test_beescan_conversation.py`; `git diff --check`.
+
+**NOT VERIFIED:** BeeAgent focused pytest could not collect: its worktree has no `pytest`; the BeeScan environment lacks `yaml`, and the BeeUI environment lacks `solders`. No local vulnerable-fixture workflow or real DOM result/copy/F5 regression was completed. The managed Playwright browser could not connect to the local UI at `http://127.0.0.1:8000/beescan` (`ERR_CONNECTION_REFUSED`). No Browser PASS was produced and no PortSwigger target requests were made. BS-22 remains IN PROGRESS and NO-GO.
 
 ### Iteration BS-23 — BeeScan Security Knowledge Base MVP
 

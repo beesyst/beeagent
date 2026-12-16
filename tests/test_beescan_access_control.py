@@ -65,6 +65,10 @@ def test_login_form_observation_is_bounded_and_source_bound():
             '<form method="post" action="/session"><input name="account"><input name="other"><input type="password" name="pass"></form>',
             "credential_cardinality_invalid",
         ),
+        (
+            '<form method="post" action="/search"><input name="query"><button>Search</button></form>',
+            "unsupported_structure",
+        ),
     ],
 )
 def test_login_form_observation_reports_bounded_structure_reason(body, reason):
@@ -90,6 +94,20 @@ def test_login_form_observation_ignores_standard_submit_control():
     )
     assert result == "registered"
     assert len(forms) == 1
+
+
+def test_login_form_observation_selects_one_credential_form_among_post_forms():
+    from beeagent_module.integrations.beescan.access_discovery import (
+        observed_login_form_result,
+    )
+
+    forms, result = observed_login_form_result(
+        '<form method="post" action="/search"><input name="query"></form>'
+        '<form method="post" action="/session">'
+        '<input name="username"><input type="password" name="password"></form>'
+    )
+    assert result == "registered"
+    assert [form["action"] for form in forms] == ["/session"]
 
 
 def test_login_form_observation_normalizes_username_input_type():
@@ -247,6 +265,8 @@ def test_protected_comparison_and_reports(
     assert view["status"] == expected, view
     assert view["evidence_authenticated"]
     assert view["request_count"] == len(target.requests)
+    if expected == "REFUSED":
+        assert all(path != "/records/b" for path, _ in target.requests)
     if mode not in {"expired", "substituted", "missing_private"}:
         assert len(target.requests) == 8
     if expected == "CANDIDATE":
@@ -541,6 +561,69 @@ def test_single_session_profile_is_separate_from_two_principal_contract():
     assert selected == profile and credentials == []
 
 
+def test_eligible_single_session_profiles_require_unique_current_verification_authority():
+    now = datetime.now(UTC)
+    profile = {
+        "kind": "single_session",
+        "profile_id": "verified-session",
+        "origin": "https://example.test",
+        "operator_ids": ["alice"],
+        "valid_from": (now - timedelta(minutes=1)).isoformat(),
+        "expires_at": (now + timedelta(minutes=5)).isoformat(),
+        "authorization_reference": "discovery-approval",
+        "verification_authorization_reference": "verification-approval",
+        "principal_id": "alice-account",
+        "request_budget": 1,
+        "verification_request_budget": 3,
+        "seconds": 60,
+        "read_only": True,
+        "local_lab": False,
+    }
+    actor = {"user_id": "alice"}
+
+    def select(records, *, origin=profile["origin"], principal_id="alice-account"):
+        return host.eligible_single_session_profiles(
+            {"beescan": {"access_control": {"profiles": records}}},
+            actor,
+            origin,
+            principal_id,
+        )
+
+    assert select([profile]) == [profile["profile_id"]]
+    assert select([]) == []
+    assert select([profile], origin="https://other.test") == []
+    assert select([profile], principal_id="other-account") == []
+    assert select([{**profile, "operator_ids": ["bob"]}]) == []
+    no_verification_grant = {
+        key: value
+        for key, value in profile.items()
+        if key
+        not in {
+            "verification_authorization_reference",
+            "verification_request_budget",
+        }
+    }
+    assert select([no_verification_grant]) == []
+    with pytest.raises(
+        ValueError, match="invalid_single_session_verification_authority"
+    ):
+        select([{**profile, "verification_request_budget": 2}])
+    assert (
+        select(
+            [
+                {
+                    **profile,
+                    "valid_from": (now - timedelta(minutes=10)).isoformat(),
+                    "expires_at": (now - timedelta(minutes=1)).isoformat(),
+                }
+            ]
+        )
+        == []
+    )
+    ambiguous = [profile, {**profile, "profile_id": "second-session"}]
+    assert len(select(ambiguous)) == 2
+
+
 @pytest.mark.parametrize("value", [None, False, 0, [], {}])
 def test_malformed_profile_selection_has_no_fallback(tmp_path, monkeypatch, value):
     _, _, app, target = prepare(tmp_path, monkeypatch)
@@ -788,7 +871,7 @@ def test_autonomous_html_json_links_and_source_limits():
         "/",
         principal,
     )
-    assert identity == ("/", "input[name=account_id]", "", "account-a")
+    assert identity == ("/", "input[identity-field]", "", "account-a")
     assert links == ["/account?id=account-a"]
     assert objects == [
         {
@@ -803,6 +886,30 @@ def test_autonomous_html_json_links_and_source_limits():
             "type": "account",
         }
     ]
+
+    for body in (
+        "<p>Your username is: <strong>account-a</strong></p>",
+        '<input name="username" value="account-a">',
+        "<dl><dt>Username</dt><dd>account-a</dd></dl>",
+        "<p>Your username is: <strong>other-user</strong></p>",
+    ):
+        identity, objects, _ = observe(
+            body,
+            "text/html",
+            "https://app.test",
+            "/my-account",
+            principal,
+        )
+        if body == "<p>Your username is: <strong>account-a</strong></p>":
+            assert identity == (
+                "/my-account",
+                "p[username]",
+                "identity_marker",
+                "account-a",
+            )
+        else:
+            assert identity is None
+        assert not objects
     identity, objects, _ = observe(
         "<dl><dt>Account ID</dt><dd>account-a</dd>"
         "<dt>Username</dt><dd>account-a</dd>"
@@ -814,7 +921,25 @@ def test_autonomous_html_json_links_and_source_limits():
         "/",
         principal,
     )
-    assert identity is None and not objects
+    assert identity == (
+        "/",
+        "dl[identity-field]",
+        "",
+        "account-a",
+    )
+    assert objects == [
+        {
+            "url": "/account?id=account-a",
+            "object_key": "id",
+            "object_selector": "dl[dt=account id]",
+            "id": "account-a",
+            "owner": "account-a",
+            "owner_selector": "dl[dt=account id]",
+            "fields": ("username", "display_name"),
+            "visibility": "private",
+            "type": "account",
+        }
+    ]
     identity, objects, _ = observe(
         '<input name="account_id" value="account-a">'
         '<input name="visibility" value="public">'
@@ -825,7 +950,7 @@ def test_autonomous_html_json_links_and_source_limits():
         "/",
         principal,
     )
-    assert identity == ("/", "input[name=account_id]", "", "account-a")
+    assert identity == ("/", "input[identity-field]", "", "account-a")
     assert not objects
     identity, objects, links = observe(
         "<dl><dt>Account ID</dt><dd>account-a</dd>"
@@ -837,7 +962,12 @@ def test_autonomous_html_json_links_and_source_limits():
         "/",
         principal,
     )
-    assert identity == ("/", "dl[dt=account id]", "", "account-a")
+    assert identity == (
+        "/",
+        "dl[identity-field]",
+        "",
+        "account-a",
+    )
     assert links == ["/account?id=account-a"]
     assert objects == [
         {
@@ -893,6 +1023,592 @@ def test_autonomous_html_json_links_and_source_limits():
             "/",
             principal,
         )
+
+
+def test_ordinary_html_table_identity_is_not_session_proof():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    principal = {"account_id": "account-a", "role": "user"}
+    identity, objects, _ = observe(
+        '<a href="/logout">Sign out</a><table><tr><th>Username</th>'
+        "<td>account-a</td></tr></table>",
+        "text/html",
+        "https://app.test",
+        "/my-account",
+        principal,
+    )
+    assert identity == (
+        "/my-account",
+        "table[th=username]",
+        "identity_marker",
+        "account-a",
+    )
+    assert not objects
+    for body in (
+        "<table><tr><th>Username</th><td>other-user</td></tr></table>",
+        "<table><tr><th>Username</th><td>account-a</td></tr>"
+        "<tr><th>Username</th><td>other-user</td></tr></table>",
+    ):
+        identity, _, _ = observe(
+            body,
+            "text/html",
+            "https://app.test",
+            "/my-account",
+            principal,
+        )
+        assert identity is None
+    identity, _, _ = observe(
+        "<p>Your username is account-a</p>",
+        "text/html",
+        "https://app.test",
+        "/my-account",
+        principal,
+    )
+    assert identity is None
+
+
+def test_ordinary_html_paragraph_identity_is_separate_from_session_proof():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    principal = {"account_id": "wiener", "role": "user"}
+    cue = '<a href="/logout">Log out</a>'
+
+    def identity(body):
+        result, _, _ = observe(
+            body,
+            "text/html",
+            "https://app.test",
+            "/my-account?tab=profile",
+            principal,
+        )
+        return result
+
+    assert identity(cue + "<p>Your username is: <strong>wiener</strong></p>") == (
+        "/my-account?tab=profile",
+        "p[username]",
+        "identity_marker",
+        "wiener",
+    )
+    assert identity("<p>Your username is: <strong>wiener</strong></p>") == (
+        "/my-account?tab=profile",
+        "p[username]",
+        "identity_marker",
+        "wiener",
+    )
+    assert identity(
+        '<a href="https://outside.test/logout">Log out</a>'
+        "<p>Your username is: <strong>wiener</strong></p>"
+    ) == ("/my-account?tab=profile", "p[username]", "identity_marker", "wiener")
+    assert identity(cue + "<p>Your username is: other-user</p>") is None
+    assert (
+        identity(
+            cue
+            + "<p>Your username is: wiener</p>"
+            + "<p>Your username is: other-user</p>"
+        )
+        is None
+    )
+    assert (
+        identity(
+            cue
+            + "<table><tr><th>Username</th><td>other-user</td></tr></table>"
+            + "<p>Your username is: wiener</p>"
+        )
+        is None
+    )
+
+
+def test_html_observation_separates_visible_identity_logout_and_private_data():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    principal = {"account_id": "wiener", "role": "user"}
+    public = {}
+    identity, _, _ = observe(
+        '<a href="/logout">Log out</a><p>Your username is: <strong>wiener</strong></p>',
+        "text/html",
+        "https://app.test",
+        "/my-account?user=wiener",
+        principal,
+        diagnostic=public,
+    )
+    assert identity is not None
+    assert {
+        key: public[key]
+        for key in (
+            "identity_marker_sources",
+            "expected_principal_matches",
+            "logout_cue_present",
+            "identity_visible_in_response",
+            "private_data_observed",
+        )
+    } == {
+        "identity_marker_sources": ["p[username]"],
+        "expected_principal_matches": True,
+        "logout_cue_present": True,
+        "identity_visible_in_response": True,
+        "private_data_observed": False,
+    }
+    exposed = {}
+    observe(
+        '<a href="/logout">Log out</a>'
+        "<p>Your username is: <strong>wiener</strong></p>"
+        "<p>Your API key is: <strong>fixture-secret</strong></p>",
+        "text/html",
+        "https://app.test",
+        "/my-account",
+        principal,
+        diagnostic=exposed,
+    )
+    assert exposed["identity_visible_in_response"] is True
+    assert exposed["private_field_detected"] is True
+    assert exposed["private_data_exposure_confirmed"] is False
+    assert exposed["private_data_observed"] is False
+
+
+def test_unowned_container_field_is_detected_but_not_confirmed_as_exposure():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    principal = {"account_id": "wiener", "role": "user"}
+    diagnostic = {}
+    body = (
+        '<nav><a href="/logout">Log out</a></nav>'
+        "<main><p>Your username is: wiener</p>"
+        '<div data-beescan-owner-id="carlos">'
+        "Your API Key is: TEST_ONLY_FOREIGN_VALUE"
+        "</div></main>"
+    )
+    identity, objects, _ = observe(
+        body,
+        "text/html",
+        "https://app.test",
+        "/my-account?id=wiener",
+        principal,
+        diagnostic=diagnostic,
+    )
+
+    assert identity is not None
+    assert objects == []
+    assert diagnostic["private_field_detected"] is True
+    assert diagnostic["private_data_exposure_confirmed"] is False
+    assert diagnostic["private_data_observed"] is False
+
+
+def test_owned_container_field_confirms_anonymous_private_exposure():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    diagnostic = {}
+    observe(
+        '<nav><a href="/logout">Log out</a></nav>'
+        "<main><p>Your username is: wiener</p>"
+        "<div>Your API Key is: TEST_ONLY_OWN_VALUE</div></main>",
+        "text/html",
+        "https://app.test",
+        "/my-account?id=wiener",
+        {"account_id": "wiener", "role": "user"},
+        diagnostic=diagnostic,
+    )
+
+    assert diagnostic["private_field_detected"] is True
+    assert diagnostic["private_data_exposure_confirmed"] is True
+    assert diagnostic["private_data_observed"] is True
+
+
+def test_account_query_must_match_principal_to_confirm_private_exposure():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    diagnostic = {}
+    identity, objects, _ = observe(
+        '<nav><a href="/logout">Log out</a></nav>'
+        "<main><p>Your username is: wiener</p>"
+        "<div>Your API Key is: TEST_ONLY_VALUE</div></main>",
+        "text/html",
+        "https://app.test",
+        "/my-account?id=carlos",
+        {"account_id": "wiener", "role": "user"},
+        diagnostic=diagnostic,
+    )
+
+    assert identity is not None
+    assert objects == []
+    assert diagnostic["private_field_detected"] is True
+    assert diagnostic["private_field_owner_matches"] is False
+    assert diagnostic["private_data_exposure_confirmed"] is False
+
+
+def test_query_account_observation_requires_bound_identity_and_private_field():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    body = (
+        '<a href="/logout">Log out</a>'
+        "<p>Your username is: <strong>wiener</strong></p>"
+        "<p>Your API Key is: <strong>api-key-canary</strong></p>"
+    )
+    identity, objects, _ = observe(
+        body,
+        "text/html",
+        "https://app.test",
+        "/my-account?id=wiener",
+        {"account_id": "wiener", "role": "user"},
+    )
+    assert identity == (
+        "/my-account?id=wiener",
+        "p[username]",
+        "identity_marker",
+        "wiener",
+    )
+    assert objects == [
+        {
+            "url": "/my-account?id=wiener",
+            "object_key": "id",
+            "object_selector": "query[id]",
+            "id": "wiener",
+            "owner": "wiener",
+            "owner_selector": "p[username]",
+            "fields": ("api_key",),
+            "visibility": "private",
+            "type": "account",
+        }
+    ]
+    assert "api-key-canary" not in repr(objects)
+
+
+def test_ordinary_html_table_discovers_owned_private_account_without_beescan_attributes():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    body = (
+        '<nav><a href="/logout">Log out</a></nav>'
+        "<table><tbody>"
+        "<tr><th>Username</th><td>wiener</td></tr>"
+        "<tr><th>API Key</th><td>synthetic-private-value</td></tr>"
+        "</tbody></table>"
+    )
+    diagnostic = {}
+    identity, objects, _ = observe(
+        body,
+        "text/html",
+        "https://app.test",
+        "/my-account?id=wiener",
+        {"account_id": "wiener", "role": "user"},
+        diagnostic=diagnostic,
+    )
+
+    assert identity == (
+        "/my-account?id=wiener",
+        "table[th=username]",
+        "identity_marker",
+        "wiener",
+    )
+    assert len(objects) == 1
+    assert objects[0]["id"] == "wiener"
+    assert objects[0]["owner"] == "wiener"
+    assert objects[0]["fields"] == ("api_key",)
+    assert diagnostic["owned_private_object_count"] == 1
+    assert "synthetic-private-value" not in repr(objects)
+
+
+def test_heading_account_page_discovers_owned_private_account_without_beescan_attributes():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    principal = "operator-17"
+    private_value = "synthetic-private-api-key"
+    body = (
+        '<nav><a href="/logout">Log out</a></nav>'
+        "<main><h1>My account</h1>"
+        f"<p>Your username is: <strong>{principal}</strong></p>"
+        f"<h3>Your API Key is: <code>{private_value}</code></h3>"
+        f'<a href="/my-account?id={principal}">My account</a></main>'
+    )
+    identity, objects, links = observe(
+        body,
+        "text/html",
+        "https://app.test",
+        "/my-account?id=operator-17",
+        {"account_id": principal, "role": "user"},
+    )
+
+    assert identity == (
+        "/my-account?id=operator-17",
+        "p[username]",
+        "identity_marker",
+        principal,
+    )
+    assert len(objects) == 1
+    assert objects[0]["owner"] == principal
+    assert objects[0]["fields"] == ("api_key",)
+    assert "/my-account?id=operator-17" in links
+    assert private_value not in repr(objects)
+
+
+def test_ordinary_html_div_private_account_field_is_discovered_when_owned():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    body = (
+        '<main class="account"><nav><a href="/logout">Log out</a></nav>'
+        "<p>Your username is: <strong>wiener</strong></p>"
+        "<div>Your API Key is: TEST_ONLY_VALUE</div></main>"
+    )
+    diagnostic = {}
+    identity, objects, _ = observe(
+        body,
+        "text/html",
+        "https://app.test",
+        "/my-account?id=wiener",
+        {"account_id": "wiener", "role": "user"},
+        diagnostic=diagnostic,
+    )
+
+    assert identity == (
+        "/my-account?id=wiener",
+        "p[username]",
+        "identity_marker",
+        "wiener",
+    )
+    assert objects == [
+        {
+            "url": "/my-account?id=wiener",
+            "object_key": "id",
+            "object_selector": "query[id]",
+            "id": "wiener",
+            "owner": "wiener",
+            "owner_selector": "p[username]",
+            "fields": ("api_key",),
+            "visibility": "private",
+            "type": "account",
+        }
+    ]
+    assert diagnostic["container_types"] == ["div", "main"]
+    assert diagnostic["username_marker_present"] is True
+    assert diagnostic["private_field_present"] is True
+    assert diagnostic["discovered_private_fields"] == ["api_key"]
+    assert diagnostic["private_field_owner_matches"] is True
+    assert diagnostic["rejection_reason"] is None
+    assert "TEST_ONLY_VALUE" not in repr((objects, diagnostic))
+
+
+def test_idor_api_key_reveal_extracts_value_from_owned_div():
+    from beeagent_module.integrations.beescan.access_control import (
+        _observed_api_key,
+    )
+
+    value = _observed_api_key(
+        "<main><p>Your username is: wiener</p>"
+        "<div>Your API Key is: TEST_ONLY_VALUE</div></main>",
+        "text/html",
+    )
+
+    assert value == "TEST_ONLY_VALUE"
+
+
+def test_idor_api_key_reveal_extracts_allowed_nested_lab_html():
+    from beeagent_module.integrations.beescan.access_control import (
+        _observed_api_key,
+    )
+
+    value = _observed_api_key(
+        '<main><section class="container"><div>Your API key is: '
+        "<strong>TEST_ONLY_NESTED_VALUE</strong></div></section></main>",
+        "text/html",
+    )
+
+    assert value == "TEST_ONLY_NESTED_VALUE"
+
+
+def test_idor_api_key_reveal_rejects_ambiguous_div_values():
+    from beeagent_module.integrations.beescan.access_control import (
+        _observed_api_key,
+    )
+
+    value = _observed_api_key(
+        "<main><div>Your API Key is: TEST_ONLY_FIRST</div>"
+        "<section>Your API Key is: TEST_ONLY_SECOND</section></main>",
+        "text/html",
+    )
+
+    assert value is None
+
+
+def test_nested_private_field_with_foreign_owner_marker_is_not_owned_by_parent():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    body = (
+        '<a href="/logout">Log out</a><main class="account">'
+        "<p>Your username is: <strong>wiener</strong></p>"
+        '<section data-beescan-owner-id="carlos">'
+        "<div>Your API Key is: TEST_ONLY_FOREIGN_VALUE</div>"
+        "</section></main>"
+    )
+    diagnostic = {}
+    identity, objects, _ = observe(
+        body,
+        "text/html",
+        "https://app.test",
+        "/my-account?id=wiener",
+        {"account_id": "wiener", "role": "user"},
+        diagnostic=diagnostic,
+    )
+
+    assert identity is not None
+    assert objects == []
+    assert diagnostic["rejection_reason"] == "private_object_not_observed"
+    assert diagnostic["private_field_present"] is True
+    assert diagnostic["discovered_private_fields"] == ["api_key"]
+    assert diagnostic["private_field_owner_matches"] is False
+    assert "TEST_ONLY_FOREIGN_VALUE" not in repr(diagnostic)
+
+
+def test_non_html_observation_can_publish_bounded_parser_diagnostics():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    diagnostic = {}
+    identity, objects, _ = observe(
+        '{"account":{"id":"wiener"}}',
+        "application/json",
+        "https://app.test",
+        "/api/account",
+        {"account_id": "wiener", "role": "user"},
+        diagnostic=diagnostic,
+    )
+
+    assert identity is None
+    assert objects == []
+    assert diagnostic["container_types"] == []
+    assert diagnostic["private_field_present"] is False
+    assert diagnostic["discovered_private_fields"] == []
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        (
+            "/my-account?id=wiener",
+            '<a href="/logout">Log out</a><main><p>Your username is: wiener</p></main>',
+        ),
+        (
+            "/my-account?id=wiener",
+            '<a href="/logout">Log out</a><main><div>Your API Key is: private</div></main>',
+        ),
+        (
+            "/my-account?id=carlos",
+            '<a href="/logout">Log out</a><main><p>Your username is: wiener</p>'
+            "<div>Your API Key is: private</div></main>",
+        ),
+        (
+            "/my-account?id=wiener",
+            '<a href="/logout">Log out</a><main><p>Your username is: wiener</p>'
+            "<section><p>Your username is: carlos</p>"
+            "<div>Your API Key is: private</div></section></main>",
+        ),
+        (
+            "/my-account",
+            '<a href="/logout">Log out</a><main><p>Your username is: wiener</p>'
+            "<div>Your API Key is: private</div></main>",
+        ),
+        (
+            "/my-account?id=wiener&id=carlos",
+            '<a href="/logout">Log out</a><main><p>Your username is: wiener</p>'
+            "<div>Your API Key is: private</div></main>",
+        ),
+        (
+            "/my-account?id=wiener",
+            "<main><p>Your username is: wiener</p>"
+            "<div>Your API Key is: private</div></main>",
+        ),
+    ],
+)
+def test_ordinary_html_div_private_fields_require_unambiguous_owned_session(path, body):
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    _, objects, _ = observe(
+        body,
+        "text/html",
+        "https://app.test",
+        path,
+        {"account_id": "wiener", "role": "user"},
+    )
+    assert objects == []
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "reason"),
+    [
+        (
+            "/my-account?id=wiener",
+            '<a href="/logout">Log out</a><table><tr><th>Username</th>'
+            "<td>wiener</td></tr></table>",
+            "private_object_not_observed",
+        ),
+        (
+            "/my-account?id=wiener",
+            '<a href="/logout">Log out</a><table><tr><th>Username</th>'
+            "<td>carlos</td></tr></table><table><tr><th>API Key</th>"
+            "<td>synthetic-private-value</td></tr></table>",
+            "identity_not_observed",
+        ),
+        (
+            "/my-account?id=wiener",
+            "<table><tr><th>Username</th><td>wiener</td></tr>"
+            "<tr><th>API Key</th><td>synthetic-private-value</td></tr></table>",
+            "private_object_not_observed",
+        ),
+    ],
+)
+def test_ordinary_html_table_requires_private_owner_and_logout_evidence(
+    path, body, reason
+):
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    diagnostic = {}
+    identity, objects, _ = observe(
+        body,
+        "text/html",
+        "https://app.test",
+        path,
+        {"account_id": "wiener", "role": "user"},
+        diagnostic=diagnostic,
+    )
+    assert not objects
+    assert diagnostic["rejection_reason"] == reason
+
+
+@pytest.mark.parametrize(
+    ("path", "body"),
+    [
+        (
+            "/my-account?id=wiener&id=carlos",
+            '<a href="/logout">Log out</a><p>Your username is: wiener</p>'
+            "<p>Your API Key is: private</p>",
+        ),
+        (
+            "/my-account?id=wiener&view=profile",
+            '<a href="/logout">Log out</a><p>Your username is: wiener</p>'
+            "<p>Your API Key is: private</p>",
+        ),
+        (
+            "/my-account?id=carlos",
+            '<a href="/logout">Log out</a><p>Your username is: wiener</p>'
+            "<p>Your API Key is: private</p>",
+        ),
+        (
+            "/my-account?id=wiener",
+            "<p>Your username is: wiener</p><p>Your API Key is: private</p>",
+        ),
+        (
+            "/my-account?id=wiener",
+            '<a href="/logout">Log out</a><p>Your username is: wiener</p>',
+        ),
+    ],
+)
+def test_query_account_observation_rejects_ambiguous_or_unbound_query(path, body):
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    _, objects, _ = observe(
+        body,
+        "text/html",
+        "https://app.test",
+        path,
+        {"account_id": "wiener", "role": "user"},
+    )
+    assert objects == []
 
 
 @pytest.mark.parametrize(

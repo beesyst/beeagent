@@ -51,6 +51,12 @@ def publish_lifecycle(api, settings, run_id, status, *, reason=None, execution=N
             value = {"run_id": run_id, "status": status, "timestamp": now}
             if reason in _REASONS:
                 value["reason"] = reason
+            if status in _FAILURES | {"COMPLETED"}:
+                for stage in stages:
+                    if stage.get("status") == "RUNNING":
+                        stage.update(status=status, timestamp=now)
+                        if reason in _REASONS:
+                            stage["reason"] = reason
         else:
             if previous is None:
                 return
@@ -183,6 +189,8 @@ def _dast(snapshot, run_id, action=None):
         ended_at=execution.ended_at.isoformat(),
         duration_ms=round(elapsed * 1000) if 0 <= elapsed <= 10**9 else None,
         requests=execution.request_count,
+        request_count_verified=execution.state.value
+        in {"complete", "budget", "cancelled"},
         request_budget=intent.request_budget,
         checks=len(execution.covered_checks),
         checks_total=len(intent.check_ids),
@@ -300,6 +308,7 @@ def _discovery(snapshot, state, run_id, marker, *, integrated, verified_child):
         capture_steps=len(steps),
         http_records=http_records[:64],
         requests=count,
+        request_count_verified=state["metrics"]["request_count_exact"] is True,
         request_budget=_count(
             marker.get("execution_context", {}).get("effective_request_budget")
         ),
@@ -333,6 +342,21 @@ def _access(snapshot, child, run_id, status, *, record=None):
     reason = child.get("reason")
     lifecycle = snapshot.files.get((run_id, "egress_lifecycle.json"))
     cleanup = json.loads(lifecycle).get("cleanup_verified") if lifecycle else None
+    http_records = []
+    if child.get("schema_version") == 10:
+        saved = snapshot.json(run_id, "single_session_access.json")
+        evidence_refs = set((record or child).get("evidence_refs", []))
+        for item in saved.get("http_records", [])[:3]:
+            if (
+                type(item) is dict
+                and item.get("method") == "GET"
+                and type(item.get("path")) is str
+                and item["path"].startswith("/")
+                and type(item.get("status_code")) is int
+                and 100 <= item["status_code"] <= 599
+                and item.get("evidence_ref") in evidence_refs
+            ):
+                http_records.append(item)
     return _record(
         run_id,
         "verification",
@@ -345,9 +369,12 @@ def _access(snapshot, child, run_id, status, *, record=None):
             else None
         ),
         profile=child.get("profile_id"),
+        provider="idor_verifier" if child.get("schema_version") == 10 else None,
         requests=_count(metrics.get("request_count"))
         if metrics.get("request_count_exact") is True
         else None,
+        request_count_verified=metrics.get("request_count_exact") is True,
+        http_records=http_records,
         cleanup=cleanup if type(cleanup) is bool else None,
         reason=reason if reason in _REASONS else None,
         evidence_refs=(record or child).get("evidence_refs", [])[:8],
@@ -508,13 +535,18 @@ def records_for_run(host, conversation_id, run, actor):
             if "action" in child:
                 records.append(_dast(snapshot, child_id, child))
             else:
-                child_state = snapshot.json(child_id, "case.json")["state"]
-                result = snapshot.json(child_id, "investigation_result.json")
+                child_state, child_snapshot = load_case(host.storage, child_id)
+                result = child_snapshot.json(child_id, "investigation_result.json")
                 records.append(
                     _access(
-                        snapshot, child_state, child_id, result["status"], record=child
+                        child_snapshot,
+                        child_state,
+                        child_id,
+                        result["status"],
+                        record=child,
                     )
                 )
+                child_snapshot.verify()
         records.insert(
             0,
             _discovery(
@@ -536,6 +568,16 @@ def records_for_run(host, conversation_id, run, actor):
             if stage["run_id"] == run_id and stage["kind"] == "discovery":
                 records[0]["started_at"] = stage["started_at"]
                 break
+    added = set(snapshot.files) - signed
+    if any(
+        f"{source_run_id}/{name}" not in receipt["files"]
+        or hashlib.sha256(raw).hexdigest()
+        != receipt["files"].get(f"{source_run_id}/{name}")
+        for source_run_id, name in added
+        for raw in (snapshot.files[(source_run_id, name)],)
+    ):
+        raise PermissionError("execution_source_not_authenticated")
+    signed.update(added)
     if set(snapshot.files) != signed or any(
         not _identifier(item["run_id"]) for item in records
     ):

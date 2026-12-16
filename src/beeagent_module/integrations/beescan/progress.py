@@ -33,6 +33,7 @@ _REASONS = RESPONSE_FAILURES | {
     "internal_destination_denied",
     "dns_changed",
     "dns_unverified",
+    "dns_resolution_timeout",
     "request_budget_exhausted",
     "step_budget_exhausted",
     "time_budget_exhausted",
@@ -62,6 +63,9 @@ _REASONS = RESPONSE_FAILURES | {
     "verification_controls_ambiguous",
     "no_eligible_source",
     "no_approved_verification_profile",
+    "ambiguous_verification_profile",
+    "eligible_single_session_resource_missing",
+    "insufficient_evidence",
     "missing_independent_restriction_expectation",
     "authorization_expectation_required",
     "authenticated_identity_missing",
@@ -310,14 +314,8 @@ def investigation_timeline(
 
 
 def authenticated_observations(state, snapshot):
-    if state is None or state.get("schema_version") != 7:
+    if state is None:
         return []
-    from beescan.domain.access_control import SLOTS, evaluate_access
-
-    from beeagent_module.integrations.beescan.access_control import restore
-    from beeagent_module.integrations.beescan.dast_runner import verification_coverage
-
-    observations = []
 
     def source(raw):
         path = raw.get("endpoint_path", raw.get("relative_url", "")).split("?", 1)[0]
@@ -341,6 +339,81 @@ def authenticated_observations(state, snapshot):
                 if _identifier(value)
             ],
         }
+
+    if state.get("schema_version") == 4:
+        discovery = state.get("discovery")
+        entries = discovery.get("entries", []) if type(discovery) is dict else []
+        if type(entries) is not list or len(entries) > 64:
+            return []
+        observations = []
+        relations = {
+            "authentication",
+            "backup",
+            "comment",
+            "form",
+            "link",
+            "metadata",
+            "resource",
+            "robots",
+            "sitemap",
+            "standard",
+        }
+        for entry in entries:
+            surface = entry.get("surface") if type(entry) is dict else None
+            if type(surface) is not dict:
+                continue
+            run_id = entry.get("segment_run_id")
+            status_code = surface.get("status_code")
+            if (
+                not _identifier(run_id)
+                or type(status_code) is not int
+                or not 100 <= status_code <= 599
+            ):
+                continue
+            observations.append(
+                {
+                    **source(surface),
+                    "run_id": run_id,
+                    "profile": "authenticated_discovery_response",
+                    "status": "observed",
+                    "status_code": status_code,
+                    "relation": "response",
+                    "evidence_ref": "source.json",
+                }
+            )
+            resources = surface.get("resources", [])
+            if type(resources) is not list:
+                continue
+            for resource in resources[:64]:
+                if (
+                    type(resource) is not dict
+                    or resource.get("relation") not in relations
+                ):
+                    continue
+                observations.append(
+                    {
+                        **source(resource),
+                        "run_id": run_id,
+                        "profile": "authenticated_discovery_reference",
+                        "status": "referenced",
+                        "relation": resource["relation"],
+                        "evidence_ref": "source.json",
+                    }
+                )
+        bounded = []
+        for item in observations:
+            if len(json.dumps([*bounded, item]).encode()) > 12288:
+                break
+            bounded.append(item)
+        return bounded
+    if state.get("schema_version") != 7:
+        return []
+    from beescan.domain.access_control import SLOTS, evaluate_access
+
+    from beeagent_module.integrations.beescan.access_control import restore
+    from beeagent_module.integrations.beescan.dast_runner import verification_coverage
+
+    observations = []
 
     for record in state["assessments"][:8]:
         if record["pending"] or record.get("deferred"):
@@ -553,7 +626,11 @@ def conversation_run(view, *, active=False):
         value == "verified" for value in view.get("finding_reviews", {}).values()
     )
     terminal = next((item for item in reversed(events) if item["kind"] == "status"), {})
-    status = "RUNNING" if active else view["status"]
+    status = (
+        "RUNNING"
+        if active and view["status"] in {"RUNNING", "QUEUED"}
+        else view["status"]
+    )
     return {
         "run_id": view.get("run_id"),
         "status": status,

@@ -240,6 +240,8 @@ def run_detection_provider(
     authentication_kind="bearer",
     login_grant=None,
     on_login_status=None,
+    use_active_session=True,
+    capture_cookie_presence=False,
 ):
     if authentication_kind not in {"bearer", "cookie"}:
         raise ValueError("invalid_authentication_context")
@@ -261,7 +263,9 @@ def run_detection_provider(
     from beeagent_module.integrations.beescan.conversation import active_session
 
     session = active_session.get()
-    if session is not None and investigation is not None:
+    if type(use_active_session) is not bool:
+        raise ValueError("invalid_authentication_context")
+    if use_active_session and session is not None and investigation is not None:
         if login_grant is not None:
             raise PermissionError("login_session_ambiguous")
         if authentication is not None:
@@ -280,7 +284,8 @@ def run_detection_provider(
     ):
         raise ValueError("invalid_authentication_context")
     if (
-        type(git_exposure) is not bool
+        type(capture_cookie_presence) is not bool
+        or type(git_exposure) is not bool
         or type(allow_session_denied) is not bool
         or (git_exposure and http_signals)
     ):
@@ -493,7 +498,7 @@ def run_detection_provider(
             reauthorize()
             if login_grant is not None:
                 login_grant.consume(policy)
-            if session is not None and investigation is not None:
+            if use_active_session and session is not None and investigation is not None:
                 session(policy)
             from beeagent_module.integrations.beescan.egress import checkpoint
 
@@ -510,6 +515,8 @@ def run_detection_provider(
                 config["git_exposure"] = True
             if investigation is not None:
                 config.update(investigation=True, **investigation)
+                if capture_cookie_presence:
+                    config["capture_cookie_presence"] = True
                 if "?" in investigation["relative_url"]:
                     path_fd = os.memfd_create(
                         "beescan-path", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING

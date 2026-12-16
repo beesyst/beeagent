@@ -13,6 +13,7 @@ from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 from test_beescan_egress_lab import approved as approved
@@ -44,6 +45,16 @@ _REAL_AI_PROXY_ENVIRONMENT = (
 )
 
 
+def _playwright_core_module():
+    configured = os.environ.get("BEEAGENT_PLAYWRIGHT_MODULE")
+    module = (
+        Path(configured)
+        if configured
+        else Path(__file__).resolve().parents[1] / "node_modules" / "playwright-core"
+    )
+    return str(module) if module.is_dir() else None
+
+
 def _conversation_ai(real_ai, real_call, settings, name, args, kwargs, ask_calls):
     if name == "conversation_ask":
         ask_calls.append(deepcopy(args[0]))
@@ -54,7 +65,9 @@ def _conversation_ai(real_ai, real_call, settings, name, args, kwargs, ask_calls
     if name == "conversation_intent":
         return {
             "intent": "Ask"
-            if args[0]["message"].startswith("What is CSRF?")
+            if args[0]["message"].startswith(
+                ("What is CSRF?", "What can BeeScan do?", "Что умеет BeeScan?")
+            )
             else "Investigate"
         }
     raise RuntimeError("synthetic_ai_operation_unsupported")
@@ -126,12 +139,28 @@ def test_conversation_ai_dispatch_requires_explicit_opt_in():
                 "automatic_new",
                 "automatic_denied",
                 "automatic_navigation",
+                "automatic_hybrid",
                 "automatic_navigation_denied",
                 "automatic_engagement",
                 "automatic_wrong",
                 "session_bound",
                 "success",
                 "login_redirect",
+                "http200_login",
+                "http200_public",
+                "http200_wrong_action",
+                "http200_missing_principal",
+                "http200_unsupported_form",
+                "http200_public_unsupported_form",
+                "http200_reflected_username",
+                "http200_anonymous_ambiguous_identity",
+                "http401_anonymous",
+                "http403_anonymous",
+                "request_count_unverified",
+                "cleanup_unverified",
+                "active_context_anonymous_cookie",
+                "active_context_anonymous_identity",
+                "paragraph_identity",
                 "query_redirect",
                 "wrong_redirect",
                 "wrong_password",
@@ -167,6 +196,8 @@ def test_authentication_bootstrap_real_http_e2e(
     from http.server import BaseHTTPRequestHandler
     from urllib.parse import parse_qs
 
+    if scenario == "automatic_hybrid" and not hasattr(os, "memfd_create"):
+        pytest.skip("The protected Login POST requires os.memfd_create")
     if scenario == "query_redirect":
         from beeagent_module.integrations.beescan import detection_runner
 
@@ -196,14 +227,59 @@ def test_authentication_bootstrap_real_http_e2e(
         timeout_seconds=60,
         login_bootstrap={"enabled": True},
     )
+    if scenario == "automatic_hybrid":
+        profile_now = datetime.now(UTC)
+        settings["beescan"]["access_control"] = {
+            "profiles": [
+                {
+                    "kind": "single_session",
+                    "profile_id": "fixture-single-session",
+                    "origin": probe.origin,
+                    "operator_ids": ["alice"],
+                    "valid_from": (profile_now - timedelta(minutes=1)).isoformat(),
+                    "expires_at": (profile_now + timedelta(minutes=10)).isoformat(),
+                    "authorization_reference": "fixture-login-authorization",
+                    "verification_authorization_reference": "fixture-verification-authorization",
+                    "principal_id": "lab-user",
+                    "request_budget": 1,
+                    "verification_request_budget": 3,
+                    "seconds": 60,
+                    "read_only": True,
+                    "local_lab": True,
+                }
+            ]
+        }
     config["adaptive"].update(enabled=True, max_steps=16, max_requests=16, max_depth=4)
+    from beeagent_module.integrations.beescan import investigation
+
+    monkeypatch.setattr(
+        investigation,
+        "_ai",
+        lambda settings, name, facts, *args, **kwargs: (
+            {"intent": "Investigate"} if name == "conversation_intent" else {}
+        ),
+    )
     original_parse = BaseHTTPRequestHandler.parse_request
+    original_send_response = BaseHTTPRequestHandler.send_response
     authenticated_gets = []
+    cookie_presence = []
+    response_statuses = []
+
+    def record_status(handler, status, message=None):
+        response_statuses.append(
+            (handler.command, handler.path, status, bool(handler.headers.get("Cookie")))
+        )
+        return original_send_response(handler, status, message)
+
+    monkeypatch.setattr(BaseHTTPRequestHandler, "send_response", record_status)
 
     def serve(handler):
         if not original_parse(handler):
             return False
         requests.append((handler.command, handler.path))
+        cookie_presence.append(
+            (handler.command, handler.path, bool(handler.headers.get("Cookie")))
+        )
         if handler.command == "POST" and handler.path == "/session":
             length = int(handler.headers.get("Content-Length", "0"))
             fields = parse_qs(handler.rfile.read(length).decode())
@@ -226,6 +302,10 @@ def test_authentication_bootstrap_real_http_e2e(
                     if scenario == "https_absolute_redirect"
                     else "/account?id=synthetic-secret"
                     if scenario == "query_redirect"
+                    else "/account?user=lab-user"
+                    if scenario == "http200_reflected_username"
+                    else "/my-account?tab=profile&view=account"
+                    if scenario == "paragraph_identity"
                     else "/account"
                 )
                 handler.send_header("Location", destination)
@@ -236,19 +316,33 @@ def test_authentication_bootstrap_real_http_e2e(
             if handler.headers.get("Cookie") == "sid=lab-session":
                 authenticated_gets.append(handler.path)
             if handler.path == "/":
-                body = (
-                    b'<a href="/product?id=fixture">Product</a><a href="/my-account">Account</a>'
-                    if scenario.startswith("automatic_navigation")
-                    else b'<a href="/login">Login</a>'
-                )
-            elif handler.path == "/my-account" and scenario.startswith(
-                "automatic_navigation"
+                if scenario == "automatic_hybrid":
+                    body = (
+                        b'<a href="/my-account">Account</a><a href="/public">Public</a>'
+                    )
+                elif scenario.startswith("automatic_navigation"):
+                    body = (
+                        b'<a href="/product?id=fixture">Product</a>'
+                        b'<a href="/my-account">Account</a>'
+                    )
+                else:
+                    body = b'<a href="/login">Login</a>'
+            elif handler.path == "/my-account" and (
+                scenario.startswith("automatic_navigation")
+                or scenario == "automatic_hybrid"
             ):
-                handler.send_response(302)
-                handler.send_header("Location", "/login")
-                handler.send_header("Content-Length", "0")
-                handler.end_headers()
-                return False
+                if handler.headers.get("Cookie") == "sid=lab-session":
+                    body = (
+                        b"<main><p>Your username is: <strong>lab-user</strong></p>"
+                        b"<div>Your API key is: <strong>fixture-key</strong></div>"
+                        b'<a href="/account?id=lab-user">Account resource</a></main>'
+                    )
+                else:
+                    handler.send_response(302)
+                    handler.send_header("Location", "/login")
+                    handler.send_header("Content-Length", "0")
+                    handler.end_headers()
+                    return False
             elif handler.path == "/login":
                 action_url = (
                     b"https://foreign.example/session"
@@ -281,8 +375,12 @@ def test_authentication_bootstrap_real_http_e2e(
                         return False
             elif (
                 handler.path == "/account"
+                or scenario == "http200_reflected_username"
+                and handler.path == "/account?user=lab-user"
                 or scenario == "query_redirect"
                 and handler.path == "/account?id=synthetic-secret"
+                or scenario == "paragraph_identity"
+                and handler.path == "/my-account?tab=profile&view=account"
             ):
                 if handler.headers.get("Cookie") != "sid=lab-session":
                     if scenario in {"login_redirect", "wrong_redirect"}:
@@ -294,9 +392,129 @@ def test_authentication_bootstrap_real_http_e2e(
                         handler.send_header("Content-Length", "0")
                         handler.end_headers()
                         return False
-                    body = b"Unauthorized"
+                    if scenario == "active_context_anonymous_identity":
+                        body = (
+                            b"<main><p>Your username is: <strong>lab-user</strong></p>"
+                            b"<div>Your API key is: <strong>fixture-key</strong></div>"
+                            b'<a href="/logout">Log out</a></main>'
+                        )
+                    elif scenario in {"http401_anonymous", "http403_anonymous"}:
+                        body = (
+                            b"Unauthorized"
+                            if scenario == "http401_anonymous"
+                            else b"Forbidden"
+                        )
+                    elif scenario in {
+                        "http200_login",
+                        "http200_missing_principal",
+                    }:
+                        body = (
+                            b'<form method="post" action="/session">'
+                            b'<input name="username" type="text">'
+                            b'<input name="password" type="password">'
+                            + (
+                                b'<input name="anonymous_csrf" type="hidden" '
+                                b'value="anonymous-csrf">'
+                                if scenario == "http200_login"
+                                else b'<input name="csrf" type="hidden" '
+                                b'value="lab-csrf">'
+                            )
+                            + b'<input type="submit" value="Sign in"></form>'
+                        )
+                    elif scenario == "http200_wrong_action":
+                        body = (
+                            b'<form method="post" action="/other">'
+                            b'<input name="username">'
+                            b'<input name="password" type="password"></form>'
+                        )
+                    elif scenario == "http200_public":
+                        body = b"Public account overview"
+                    elif scenario == "http200_unsupported_form":
+                        body = (
+                            b'<form method="post" action="/search">'
+                            b'<input name="query"></form>'
+                        )
+                    elif scenario == "http200_public_unsupported_form":
+                        body = (
+                            b'<form method="post" action="/search">'
+                            b'<input name="query"></form>'
+                            b'<input name="account_id" value="lab-user">'
+                        )
+                    elif scenario == "http200_anonymous_ambiguous_identity":
+                        body = (
+                            b'<form method="post" action="/session">'
+                            b'<input name="username" type="text">'
+                            b'<input name="password" type="password">'
+                            b'<input name="csrf" type="hidden" value="lab-csrf">'
+                            b'<input type="submit" value="Sign in"></form>'
+                            b'<div data-beescan-principal-id="lab-user" '
+                            b'data-beescan-role="operator"></div>'
+                            b'<input name="account_id" value="lab-user">'
+                        )
+                    elif (
+                        scenario == "http200_reflected_username"
+                        or scenario == "paragraph_identity"
+                    ):
+                        body = (
+                            b'<a href="/logout">Log out</a>'
+                            b"<p>Your username is: <strong>lab-user</strong></p>"
+                        )
+                    else:
+                        body = b"Unauthorized"
+                elif scenario == "active_context_anonymous_identity":
+                    body = (
+                        b'<a href="/logout">Log out</a>'
+                        b"<p>Your username is: <strong>lab-user</strong></p>"
+                        b"<p>Your API key is: <strong>fixture-key</strong></p>"
+                    )
                 elif scenario == "https_unverified":
                     body = b"Authenticated"
+                elif scenario == "http200_public":
+                    body = b"Public account overview"
+                elif scenario == "http200_public_unsupported_form":
+                    body = (
+                        b'<div data-beescan-principal-id="lab-user" '
+                        b'data-beescan-role="operator"></div>'
+                    )
+                elif (
+                    scenario == "http200_reflected_username"
+                    or scenario == "paragraph_identity"
+                ):
+                    body = (
+                        b'<a href="/logout">Log out</a>'
+                        b"<p>Your username is: <strong>lab-user</strong></p>"
+                    )
+                elif scenario.startswith("http200_"):
+                    if scenario == "http200_anonymous_ambiguous_identity":
+                        body = (
+                            b'<a href="/logout">Log out</a>'
+                            b'<div data-beescan-principal-id="lab-user" '
+                            b'data-beescan-role="operator"></div>'
+                        )
+                    elif scenario in {
+                        "http200_public_unsupported_form",
+                        "active_context_anonymous_identity",
+                    }:
+                        body = (
+                            b'<div data-beescan-principal-id="lab-user" '
+                            b'data-beescan-role="operator"></div>'
+                        )
+                    elif scenario == "http200_missing_principal":
+                        body = b'<input name="account_id" value="other-user">'
+                    else:
+                        body = (
+                            b'<a href="/logout">Log out</a>'
+                            if scenario
+                            in {
+                                "http200_login",
+                                "http200_wrong_action",
+                                "http200_unsupported_form",
+                            }
+                            else b""
+                        ) + (
+                            b'<div data-beescan-principal-id="lab-user" '
+                            b'data-beescan-role="operator"></div>'
+                        )
                 else:
                     identity = {
                         "id": "other-user"
@@ -317,7 +535,9 @@ def test_authentication_bootstrap_real_http_e2e(
                 )
             else:
                 body = b'<a href="/login">Login</a>'
-            status = 401 if body == b"Unauthorized" else 200
+            status = (
+                403 if body == b"Forbidden" else 401 if body == b"Unauthorized" else 200
+            )
             handler.send_response(status)
             handler.send_header(
                 "Content-Type",
@@ -325,6 +545,8 @@ def test_authentication_bootstrap_real_http_e2e(
                 if handler.path.startswith("/account")
                 and status == 200
                 and scenario != "https_unverified"
+                and scenario != "active_context_anonymous_identity"
+                and not scenario.startswith("http200_")
                 else "text/html",
             )
             handler.send_header("Content-Length", str(len(body)))
@@ -339,6 +561,39 @@ def test_authentication_bootstrap_real_http_e2e(
     storage.mkdir(mode=0o700)
     app = build_beeui_app(settings, logging.getLogger("bootstrap-lab"), storage)
     service = app.state.beeagent_adapter.beescan
+    login_failures = []
+    from beeagent_module.integrations.beescan import login_bootstrap
+
+    execute_automatic_login = login_bootstrap.execute_automatic_login
+
+    def capture_login_failure(*args, **kwargs):
+        try:
+            return execute_automatic_login(*args, **kwargs)
+        except Exception as failure:
+            reason = str(failure)
+            import traceback
+
+            failure_frame = traceback.extract_tb(failure.__traceback__)[-1]
+            login_failures.append(
+                {
+                    "type": type(failure).__name__,
+                    "location": (
+                        Path(failure_frame.filename).name,
+                        failure_frame.name,
+                        failure_frame.lineno,
+                    ),
+                    "reason": (
+                        reason
+                        if re.fullmatch(r"[a-z_]{1,80}", reason)
+                        else "unclassified"
+                    ),
+                }
+            )
+            raise
+
+    monkeypatch.setattr(
+        login_bootstrap, "execute_automatic_login", capture_login_failure
+    )
     service.reload_settings = lambda: deepcopy(settings)
     client, headers = authenticated(app)
     actor = {"user_id": "alice", "role": "operator"}
@@ -481,38 +736,149 @@ def test_authentication_bootstrap_real_http_e2e(
                 actor,
             )["case_id"]
             assert case_id
-        access = execute(
-            client,
-            headers,
-            {
-                **arguments(service, actor, case_id),
-                "principal": "lab-user",
-                "profile": "",
-                "kind": "credentials",
-                "secret": "",
-                "username": "lab-user",
-                "password": supplied_password,
-            },
-            "beescan_access",
-        )
-        assert access.json()["ok"], access.text
-        assert supplied_password not in access.text
-        response = execute(
-            client,
-            headers,
-            {
-                **arguments(service, actor, case_id),
-                "message": "Assess the lab.",
-                "mode": "standard",
-            },
-            "beescan_send",
-        )
-        assert response.json()["ok"], response.text
-        assert "lab-password" not in response.text
-        service.executor.submit(lambda: None).result(timeout=120)
-        service.executor.submit(lambda: None).result(timeout=120)
-        service.executor.submit(lambda: None).result(timeout=120)
-        service.executor.submit(lambda: None).result(timeout=120)
+        prior_form_binding = None
+        if scenario == "automatic_hybrid":
+            response = execute(
+                client,
+                headers,
+                {
+                    **arguments(service, actor, case_id),
+                    "task": "Assess the lab.",
+                    "mode": "standard",
+                    "confirmation": "INVESTIGATE",
+                },
+                "beescan_investigate",
+            )
+            assert response.json()["ok"], response.text
+            service.executor.submit(lambda: None).result(timeout=120)
+            state = service.conversations.read(case_id, actor)
+            discovery_run = state["runs"][-1]["run_id"]
+            guidance = service.conversations.view(case_id, actor)["access_guidance"]
+            assert guidance["source_run_id"] == discovery_run
+            assert guidance["status"] == "access_required_login_form_observed"
+            original_form = service.conversations.login_forms[case_id]
+            prior_form_binding = (
+                original_form["source"],
+                original_form["source_sha256"],
+            )
+            from beeagent_module.interfaces.ui.conversation import workspace
+
+            menu = workspace(service, {"run_id": case_id}, actor)["layout"][0][
+                "composer"
+            ]["menu"]["items"]
+            access_action = next(
+                item["action"] for item in menu if item["id"] == "access"
+            )
+            assert access_action["label"] == "Save and continue"
+            assert [field["name"] for field in access_action["fields"]] == [
+                "principal",
+                "username",
+                "password",
+            ]
+            assert access_action["fields"][0]["required"] is False
+            assert all(field["required"] for field in access_action["fields"][1:])
+            assert not any(item["id"] == "login" for item in menu)
+            access = execute(
+                client,
+                headers,
+                {
+                    **access_action["args"],
+                    "principal": "lab-user",
+                    "username": "lab-user",
+                    "password": supplied_password,
+                },
+                "beescan_access",
+            )
+            assert access.json()["ok"], access.text
+            assert access.json()["data"]["continued"] is False
+            assert access.json()["data"]["login_verification_started"] is True
+            assert supplied_password not in access.text
+        else:
+            access = execute(
+                client,
+                headers,
+                {
+                    **arguments(service, actor, case_id),
+                    "principal": "lab-user",
+                    "profile": "",
+                    "kind": "credentials",
+                    "secret": "",
+                    "username": "lab-user",
+                    "password": supplied_password,
+                },
+                "beescan_access",
+            )
+            assert access.json()["ok"], access.text
+            assert supplied_password not in access.text
+            response = execute(
+                client,
+                headers,
+                {
+                    **arguments(service, actor, case_id),
+                    "message": "Assess the lab.",
+                    "mode": "standard",
+                },
+                "beescan_send",
+            )
+            assert response.json()["ok"], response.text
+            assert "lab-password" not in response.text
+        if scenario == "automatic_hybrid":
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                state = service.conversations.read(case_id, actor)
+                if len(state["runs"]) >= 3 and state["context"].get("cookie"):
+                    break
+                if any(
+                    item.get("type") == "login_outcome"
+                    and item.get("diagnostic", {})
+                    .get("login_outcome", {})
+                    .get("status")
+                    not in {None, "login_verification_running"}
+                    for item in state["messages"]
+                ):
+                    break
+                time.sleep(0.05)
+            state = service.conversations.read(case_id, actor)
+            if len(state["runs"]) < 3 or not state["context"].get("cookie"):
+                safe_outcomes = [
+                    {
+                        "type": item.get("type"),
+                        "status": (
+                            item.get("diagnostic", {})
+                            .get("login_outcome", {})
+                            .get("status")
+                        ),
+                        "reason": (
+                            item.get("diagnostic", {})
+                            .get("login_outcome", {})
+                            .get("reason")
+                        ),
+                    }
+                    for item in state["messages"]
+                    if item.get("type") == "login_outcome"
+                ]
+                pytest.fail(
+                    "confirmed Login continuation did not finish: "
+                    + repr(
+                        {
+                            "run_count": len(state["runs"]),
+                            "context_keys": sorted(state["context"]),
+                            "requests": [
+                                (method, path, cookie)
+                                for (method, path), (_, _, _, cookie) in zip(
+                                    requests, response_statuses
+                                )
+                            ],
+                            "outcomes": safe_outcomes,
+                            "login_failures": login_failures,
+                        }
+                    )
+                )
+        else:
+            service.executor.submit(lambda: None).result(timeout=120)
+            service.executor.submit(lambda: None).result(timeout=120)
+            service.executor.submit(lambda: None).result(timeout=120)
+            service.executor.submit(lambda: None).result(timeout=120)
         state = service.conversations.read(case_id, actor)
         from beeagent_module.interfaces.ui.conversation import workspace
 
@@ -524,11 +890,64 @@ def test_authentication_bootstrap_real_http_e2e(
             "automatic",
             "automatic_new",
             "automatic_navigation",
+            "automatic_hybrid",
             "automatic_engagement",
             "automatic_https",
         }:
             assert len(state["runs"]) == 1
             assert not state["context"].get("cookie")
+            if scenario == "active_context_anonymous_identity":
+                outcome = next(
+                    item["diagnostic"]["login_outcome"]
+                    for item in state["messages"]
+                    if item.get("type") == "login_outcome"
+                    and "login_outcome" in item.get("diagnostic", {})
+                )
+                assert outcome["status"] == "login_session_unconfirmed"
+                assert outcome["session_reason"] == "anonymous_private_data_exposed"
+                assert not state["context"].get("profile")
+                assert ("GET", "/account", False) in cookie_presence
+                assert ("GET", "/account", True) in cookie_presence
+                assert ("POST", "/session", 302, False) in response_statuses
+                session_pointer = next(
+                    item["diagnostic"]["login_session_artifact"]
+                    for item in state["messages"]
+                    if item.get("type") == "login_outcome"
+                    and "login_session_artifact" in item.get("diagnostic", {})
+                )
+                session_record = json.loads(
+                    (
+                        storage
+                        / "runs"
+                        / case_id
+                        / "module-beescan"
+                        / session_pointer["artifact"]
+                    ).read_text()
+                )["diagnostic"]
+                assert session_record["request_count"] == 3
+                assert session_record["request_count_verified"] is True
+                assert session_record["anonymous_request"]["status_code"] == 200
+                assert ("GET", "/account", 200, False) in response_statuses
+                assert ("GET", "/account", 200, True) in response_statuses
+                assert session_record["anonymous_request"]["cookie_sent"] is False
+                assert (
+                    session_record["anonymous_request"]["authentication_sent"] is False
+                )
+                assert session_record["anonymous_request"][
+                    "discovered_private_fields"
+                ] == ["api_key"]
+                assert session_record["authenticated_request"]["cookie_sent"] is True
+                assert (
+                    session_record["authenticated_request"]["authentication_sent"]
+                    is True
+                )
+                assert "fixture-key" not in json.dumps(session_record)
+                assert "fixture-key" not in caplog.text
+                assert all(
+                    b"fixture-key" not in path.read_bytes()
+                    for path in storage.rglob("*")
+                    if path.is_file()
+                )
             assert requests.count(("POST", "/session")) == (
                 0
                 if scenario in {"automatic_denied", "automatic_navigation_denied"}
@@ -552,13 +971,14 @@ def test_authentication_bootstrap_real_http_e2e(
                     for item in service.conversations.read(case_id, actor)["messages"]
                     if item.get("sender") == "host"
                 ]
-                assert any("login_post_not_confirmed" in item for item in messages)
+                assert any("login_post_rejected" in item for item in messages)
+                assert any("HTTP status: 403" in item for item in messages)
                 assert all(
                     "login_execution_unavailable" not in item for item in messages
                 )
             service.executor.shutdown(wait=True)
             return
-        assert len(state["runs"]) == 2
+        assert len(state["runs"]) == (3 if scenario == "automatic_hybrid" else 2)
         assert state["context"].get("principal") == "lab-user"
         assert state["context"].get("cookie")
         if scenario == "automatic_engagement":
@@ -578,8 +998,41 @@ def test_authentication_bootstrap_real_http_e2e(
                 < before_post.index(("GET", "/login"))
             )
         assert ("GET", "/continued") not in requests
-        assert "/" in authenticated_gets and "/login" in authenticated_gets
-        assert service.inspect(state["runs"][-1]["run_id"], actor)["evidence_refs"]
+        if scenario == "automatic_hybrid":
+            assert "/account" in authenticated_gets
+        else:
+            assert "/" in authenticated_gets and "/login" in authenticated_gets
+        authenticated_run = service.inspect(state["runs"][-1]["run_id"], actor)
+        assert authenticated_run["run_id"] == state["runs"][-1]["run_id"]
+        assert authenticated_run["status"] not in {"QUEUED", "RUNNING", "ERROR"}
+        if scenario == "automatic_hybrid":
+            assert authenticated_run["status"] in {
+                "PARTIAL",
+                "INCONCLUSIVE",
+                "COMPLETED",
+                "CANDIDATE",
+                "NO_MATCH",
+            }
+            assert "/account" in authenticated_gets
+            assert ("GET", "/account", False) in cookie_presence
+            assert ("GET", "/account", True) in cookie_presence
+            assert state["context"].get("profile") == "fixture-single-session"
+            assert not any(
+                value in caplog.text for value in ("fixture-key", "lab-password")
+            )
+            assert all(
+                b"fixture-key" not in path.read_bytes()
+                and b"lab-password" not in path.read_bytes()
+                for path in storage.rglob("*")
+                if path.is_file()
+            )
+            assert "fixture-key" not in json.dumps(
+                workspace(service, {"run_id": case_id}, actor)
+            )
+            service.executor.shutdown(wait=True)
+            return
+        else:
+            assert authenticated_run["evidence_refs"]
         login_evidence = [
             json.loads(path.read_text()) for path in storage.rglob("login-post-*.json")
         ]
@@ -596,15 +1049,98 @@ def test_authentication_bootstrap_real_http_e2e(
             if path.is_file()
         )
         assert "lab-password" not in caplog.text
+        prior_run_ids = [run["run_id"] for run in state["runs"]]
+        prior_form = service.conversations.login_forms.get(case_id)
+        if prior_form is not None:
+            prior_form_binding = (prior_form["source"], prior_form["source_sha256"])
+        elif scenario != "automatic_hybrid":
+            pytest.fail("successful Login did not retain its prior form provenance")
+        assert prior_form_binding is not None
         restarted = build_beeui_app(
             settings, logging.getLogger("automatic-restart"), storage
         )
-        restarted.state.beeagent_adapter.beescan.reload_settings = lambda: deepcopy(
-            settings
+        restarted_service = restarted.state.beeagent_adapter.beescan
+        restarted_service.reload_settings = lambda: deepcopy(settings)
+        restored_view = restarted_service.conversations.view(case_id, actor)
+        assert not restarted_service.conversations.login_forms
+        assert not restarted_service.conversations.pending_logins
+        assert not any(restored_view["session_states"].values())
+        assert [run["run_id"] for run in restored_view["runs"]] == prior_run_ids
+        restarted_client, restarted_headers = authenticated(restarted)
+        cleared = execute(
+            restarted_client,
+            restarted_headers,
+            {
+                **arguments(restarted_service, actor, case_id),
+                "principal": "lab-user",
+                "profile": "",
+                "kind": "none",
+                "secret": "",
+                "username": "",
+                "password": "",
+            },
+            "beescan_access",
         )
-        restarted.state.beeagent_adapter.beescan.conversations.view(case_id, actor)
+        assert cleared.json()["ok"], cleared.text
+        assert not restarted_service.conversations.read(case_id, actor)["context"].get(
+            "cookie"
+        )
+        rediscovery_payload = {
+            **arguments(restarted_service, actor, case_id),
+            "task": "Rediscover the approved target after process restart",
+            "mode": "standard",
+            "confirmation": "INVESTIGATE",
+        }
+        rediscovered = execute(
+            restarted_client,
+            restarted_headers,
+            rediscovery_payload,
+            "beescan_investigate",
+        )
+        assert rediscovered.json()["ok"], rediscovered.text
+        restarted_service.executor.submit(lambda: None).result(timeout=90)
+        fresh_state = restarted_service.conversations.read(case_id, actor)
+        fresh_form = restarted_service.conversations.login_forms[case_id]
+        assert fresh_state["case_id"] == case_id
+        assert [
+            run["run_id"] for run in fresh_state["runs"][: len(prior_run_ids)]
+        ] == prior_run_ids
+        assert fresh_form["source"] != prior_form_binding[0]
+        assert fresh_form["source_sha256"] != prior_form_binding[1]
+        assert fresh_form["expires"] > time.monotonic()
+        menu = workspace(restarted_service, {"run_id": case_id}, actor)["layout"][0][
+            "composer"
+        ]["menu"]["items"]
+        access = next(item["action"] for item in menu if item["id"] == "access")
+        guidance = restarted_service.conversations.view(case_id, actor).get(
+            "access_guidance"
+        )
+        should_continue = (
+            guidance and guidance.get("status") == "access_required_login_form_observed"
+        )
+        assert access["label"] == (
+            "Save and continue" if should_continue else "Save access"
+        )
+        if should_continue:
+            assert access["args"]["source_run_id"] == fresh_state["runs"][-1]["run_id"]
+        else:
+            assert "source_run_id" not in access["args"]
+        assert next(item for item in access["fields"] if item["name"] == "kind")[
+            "value"
+        ] == ("credentials" if should_continue else "none")
+        if should_continue:
+            assert all(
+                item["required"]
+                for item in access["fields"]
+                if item["name"] in {"username", "password"}
+            )
+        assert all(
+            not item.get("value")
+            for item in access["fields"]
+            if item["name"] in {"username", "password"}
+        )
         assert requests.count(("POST", "/session")) == 1
-        restarted.state.beeagent_adapter.beescan.executor.shutdown(wait=True)
+        restarted_service.executor.shutdown(wait=True)
         print(
             json.dumps(
                 {
@@ -674,11 +1210,14 @@ def test_authentication_bootstrap_real_http_e2e(
                 "operator_ids": ["alice"],
                 "method": "POST",
                 "action": "/session",
-                "identity_paths": ["/account"],
+                "identity_paths": [
+                    "/my-account" if scenario == "paragraph_identity" else "/account"
+                ],
                 "valid_from": (now - timedelta(minutes=1)).isoformat(),
                 "expires_at": (now + timedelta(minutes=10)).isoformat(),
                 "request_budget": 3
-                if scenario.startswith("https_") or scenario == "budget_three"
+                if scenario.startswith("https_")
+                or scenario in {"budget_three", "active_context_anonymous_identity"}
                 else 4,
             }
         ]
@@ -693,6 +1232,61 @@ def test_authentication_bootstrap_real_http_e2e(
         monkeypatch.setattr(
             login_bootstrap, "ip_address", lambda _: SimpleNamespace(is_global=True)
         )
+    from beeagent_module.integrations.beescan import access_discovery, login_bootstrap
+
+    if scenario == "http200_anonymous_ambiguous_identity":
+        original_observe = access_discovery.observe
+        observe_calls = 0
+
+        def observe_ambiguous_anonymous(*args, **kwargs):
+            nonlocal observe_calls
+            observe_calls += 1
+            if observe_calls == 2:
+                raise ValueError("synthetic_anonymous_identity_ambiguous")
+            return original_observe(*args, **kwargs)
+
+        monkeypatch.setattr(access_discovery, "observe", observe_ambiguous_anonymous)
+
+    if scenario == "request_count_unverified":
+        original_provider = login_bootstrap.run_detection_provider
+        provider_calls = 0
+
+        def provider_without_verified_count(*args, **kwargs):
+            nonlocal provider_calls
+            provider_calls += 1
+            if provider_calls == 2:
+                kwargs["on_attempt"] = lambda value: None
+            return original_provider(*args, **kwargs)
+
+        monkeypatch.setattr(
+            login_bootstrap,
+            "run_detection_provider",
+            provider_without_verified_count,
+        )
+    elif scenario == "cleanup_unverified":
+        original_close = login_bootstrap.ManagedEgress.close
+
+        def close_without_verified_cleanup(egress):
+            original_close(egress)
+            egress.evidence["cleanup_verified"] = False
+
+        monkeypatch.setattr(
+            login_bootstrap.ManagedEgress,
+            "close",
+            close_without_verified_cleanup,
+        )
+
+    parsed_anonymous_forms = []
+    original_form_result = access_discovery.observed_login_form_result
+
+    def record_form_result(body):
+        result = original_form_result(body)
+        parsed_anonymous_forms.append(result[1])
+        return result
+
+    monkeypatch.setattr(
+        access_discovery, "observed_login_form_result", record_form_result
+    )
     from beeui_module.blocks.chat_workspace import render_chat_workspace
 
     block = render_chat_workspace(
@@ -735,7 +1329,11 @@ def test_authentication_bootstrap_real_http_e2e(
         if scenario == "wrong_password"
         else "lab-password",
         "principal": "lab-user",
-        "identity_path": "" if scenario.startswith("https_") else "/account",
+        "identity_path": ""
+        if scenario.startswith("https_")
+        or scenario
+        in {"paragraph_identity", "query_redirect", "http200_reflected_username"}
+        else "/account",
         "confirmation": "LOGIN",
     }
     if scenario in {"expired", "authority", "disabled"}:
@@ -758,31 +1356,77 @@ def test_authentication_bootstrap_real_http_e2e(
         assert not any(method == "POST" for method, _ in requests)
         service.executor.shutdown(wait=True)
         return
-    login = execute(client, headers, payload, action["action_id"])
+    if scenario.startswith("active_context_anonymous_"):
+        from beeagent_module.integrations.beescan.conversation import active_session
+
+        active_session_reads = []
+        session_token = active_session.set(
+            lambda policy: (
+                active_session_reads.append(True) or ("cookie", "sid=lab-session")
+            )
+        )
+        try:
+            login = execute(client, headers, payload, action["action_id"])
+        finally:
+            active_session.reset(session_token)
+        assert not active_session_reads, active_session_reads
+    else:
+        login = execute(client, headers, payload, action["action_id"])
+    service.executor.submit(lambda: None).result(timeout=90)
+    if scenario in {"http401_anonymous", "http403_anonymous"}:
+        expected_control_status = 401 if scenario == "http401_anonymous" else 403
+        assert (
+            "GET",
+            "/account",
+            expected_control_status,
+            False,
+        ) in response_statuses
+        assert ("GET", "/account", 200, True) in response_statuses
     if scenario in {
         "expired",
         "authority",
         "disabled",
         "wrong_password",
-        "wrong_redirect",
         "https_wrong_identity",
         "https_unverified",
         "https_unapproved_redirect",
         "https_external_redirect",
         "https_no_approval",
+        "http200_public",
+        "http200_missing_principal",
+        "http200_public_unsupported_form",
+        "http200_anonymous_ambiguous_identity",
+        "wrong_redirect",
+        "paragraph_identity",
+        "active_context_anonymous_identity",
+        "request_count_unverified",
+        "cleanup_unverified",
     }:
-        assert not login.json()["ok"]
+        assert not login.json()["ok"], {
+            "response": login.json(),
+            "requests": requests,
+            "cookie_presence": cookie_presence,
+        }
         posts = [(method, path) for method, path in requests if method == "POST"]
         assert len(posts) == (
             1
             if scenario
             in {
                 "wrong_password",
-                "wrong_redirect",
                 "https_wrong_identity",
                 "https_unverified",
                 "https_unapproved_redirect",
                 "https_external_redirect",
+                "http200_public",
+                "http200_missing_principal",
+                "http200_public_unsupported_form",
+                "http200_reflected_username",
+                "http200_anonymous_ambiguous_identity",
+                "wrong_redirect",
+                "paragraph_identity",
+                "active_context_anonymous_identity",
+                "request_count_unverified",
+                "cleanup_unverified",
             }
             else 0
         )
@@ -798,43 +1442,347 @@ def test_authentication_bootstrap_real_http_e2e(
                 result["request_count"],
                 result["request_count_exact"],
             ) == ("refused", 403, 1, True)
-        if scenario == "wrong_redirect":
+        if scenario in {"request_count_unverified", "cleanup_unverified"}:
+            assert len(posts) == 1
+            assert len(service.conversations.read(case_id, actor)["runs"]) == 1
+            if scenario == "request_count_unverified":
+                diagnostic = json.loads(
+                    next(
+                        (storage / "runs" / case_id / "module-beescan").glob(
+                            "login-session-*.json"
+                        )
+                    ).read_text()
+                )["diagnostic"]
+                assert diagnostic["reason"] == "request_count_unverified"
+                assert diagnostic["request_count_verified"] is False
+            else:
+                assert not list(
+                    (storage / "runs" / case_id / "module-beescan").glob(
+                        "login-session-*.json"
+                    )
+                )
+        if scenario in {
+            "http200_public",
+            "http200_wrong_action",
+            "http200_missing_principal",
+            "http200_unsupported_form",
+            "http200_public_unsupported_form",
+            "http200_anonymous_ambiguous_identity",
+            "wrong_redirect",
+            "paragraph_identity",
+            "active_context_anonymous_identity",
+        }:
+            refused_identity_path = (
+                "/my-account?tab=profile&view=account"
+                if scenario == "paragraph_identity"
+                else "/account"
+            )
+            post_index = requests.index(("POST", "/session"))
+            if scenario.startswith("active_context_anonymous_"):
+                assert cookie_presence[post_index + 1 : post_index + 3] == [
+                    ("GET", "/account", False),
+                    ("GET", "/account", True),
+                ]
+            if scenario.startswith("http200_"):
+                assert post_index == 5
+                assert len(requests) == 8
+            assert requests[post_index:] == [
+                ("POST", "/session"),
+                ("GET", refused_identity_path),
+                ("GET", refused_identity_path),
+            ]
             session_evidence = list(
                 (storage / "runs" / case_id / "module-beescan").glob(
                     "login-session-*.json"
                 )
             )
             assert len(session_evidence) == 1, login.text
+            from beeagent_module.integrations.beescan.review_source import (
+                AssessmentSnapshot,
+            )
+
+            snapshot = AssessmentSnapshot(storage)
+            source_record = snapshot.json(expected_source[0], "source.json")
+            source_owner = snapshot.json(expected_source[0], "web_owner.json")[
+                "binding"
+            ]
+            assert source_owner["run_id"] == expected_source[0]
+            assert source_owner["case_id"] == source_record["parent_run_id"]
+            assert source_owner["parent_case_id"] == case_id
             record = json.loads(session_evidence[0].read_text())
             result = deepcopy(record["diagnostic"])
+            anonymous_form_diagnostic = result.pop(
+                "anonymous_login_form_diagnostic", None
+            )
+            differential = {
+                key: result.pop(key)
+                for key in (
+                    "anonymous_identity_visible_in_response",
+                    "authenticated_session_proven",
+                    "anonymous_data_status",
+                    "anonymous_request",
+                    "authenticated_request",
+                    "response_comparison",
+                )
+            }
             assert result == {
                 "case_id": case_id,
                 "source_run_id": expected_source[0],
                 "source_sha256": expected_source[1],
-                "anonymous_status_code": 302,
+                "login_source_path": "/login",
+                "anonymous_status_code": 302 if scenario == "wrong_redirect" else 200,
                 "anonymous_redirect_matches_login": False,
+                "anonymous_login_form_detected": scenario
+                in {
+                    "http200_anonymous_ambiguous_identity",
+                    "http200_missing_principal",
+                    "http200_wrong_action",
+                },
+                "anonymous_login_form_structure_matches": (
+                    scenario
+                    in {
+                        "http200_missing_principal",
+                        "http200_anonymous_ambiguous_identity",
+                        "http200_wrong_action",
+                    }
+                ),
+                "anonymous_login_form_action_matches": scenario
+                in {
+                    "http200_missing_principal",
+                    "http200_anonymous_ambiguous_identity",
+                },
+                "anonymous_login_form_parse_result": (
+                    "not_checked"
+                    if scenario == "wrong_redirect"
+                    else "form_absent"
+                    if scenario == "http200_public"
+                    else "registered"
+                    if scenario
+                    in {
+                        "http200_missing_principal",
+                        "http200_anonymous_ambiguous_identity",
+                        "http200_wrong_action",
+                    }
+                    else "unsupported_structure"
+                    if scenario
+                    in {"http200_public_unsupported_form", "http200_unsupported_form"}
+                    else "form_absent"
+                ),
+                "anonymous_identity_confirmed": scenario
+                in {"active_context_anonymous_identity", "paragraph_identity"}
+                or scenario == "http200_public_unsupported_form",
+                "identity_path": "/my-account"
+                if scenario == "paragraph_identity"
+                else "/account",
+                "login_redirect_path": "/my-account"
+                if scenario == "paragraph_identity"
+                else "/account",
+                "anonymous_page_type": (
+                    "unrecognized_200"
+                    if scenario
+                    in {
+                        "http200_public",
+                        "http200_wrong_action",
+                        "http200_unsupported_form",
+                        "http200_public_unsupported_form",
+                        "active_context_anonymous_identity",
+                        "paragraph_identity",
+                        "http200_anonymous_ambiguous_identity",
+                    }
+                    else "login_challenge"
+                    if scenario == "http200_missing_principal"
+                    else "unconfirmed"
+                ),
+                "login_post_status_code": 302,
+                "request_count": 3,
                 "authenticated_status_code": 200,
                 "authenticated_body_present": True,
+                "authenticated_identity_confirmed": scenario
+                in {
+                    "active_context_anonymous_identity",
+                    "http200_anonymous_ambiguous_identity",
+                    "http200_wrong_action",
+                    "http200_unsupported_form",
+                    "http200_public_unsupported_form",
+                    "paragraph_identity",
+                    "wrong_redirect",
+                },
                 "request_count_verified": True,
-                "reason": "anonymous_access_unconfirmed",
+                "authenticated_session_status": "CONFIRMED"
+                if scenario
+                in {
+                    "http200_wrong_action",
+                    "http200_unsupported_form",
+                    "wrong_redirect",
+                }
+                else "UNCONFIRMED",
+                "anonymous_access_restriction": (
+                    "IDENTITY_OBSERVED"
+                    if scenario == "active_context_anonymous_identity"
+                    else "AMBIGUOUS"
+                    if scenario == "http200_anonymous_ambiguous_identity"
+                    else "CONFIRMED"
+                    if scenario == "http200_missing_principal"
+                    else "UNVERIFIED"
+                ),
+                "reason": (
+                    "authenticated_principal_unconfirmed"
+                    if scenario
+                    in {
+                        "http200_public",
+                        "http200_missing_principal",
+                    }
+                    else "anonymous_identity_ambiguous"
+                    if scenario == "http200_anonymous_ambiguous_identity"
+                    else "anonymous_private_data_exposed"
+                    if scenario == "active_context_anonymous_identity"
+                    else "anonymous_identity_observed"
+                    if scenario
+                    in {"http200_public_unsupported_form", "paragraph_identity"}
+                    else "anonymous_response_unconfirmed"
+                    if scenario == "wrong_redirect"
+                    else "anonymous_access_unconfirmed"
+                ),
             }
+            assert differential["anonymous_request"]["cookie_sent"] is False
+            assert differential["authenticated_request"]["cookie_sent"] is True
+            assert differential["anonymous_request"]["authentication_sent"] is False
+            assert differential["authenticated_request"]["authentication_sent"] is True
+            expected_diag_path = (
+                "/my-account" if scenario == "paragraph_identity" else "/account"
+            )
+            assert (
+                differential["anonymous_request"]["request_path"] == expected_diag_path
+            )
+            assert (
+                differential["authenticated_request"]["request_path"]
+                == expected_diag_path
+            )
+            assert (
+                differential["anonymous_request"]["status_code"]
+                == result["anonymous_status_code"]
+            )
+            assert (
+                differential["authenticated_request"]["status_code"]
+                == result["authenticated_status_code"]
+            )
+            assert differential["authenticated_session_proven"] is (
+                result["authenticated_session_status"] == "CONFIRMED"
+            )
+            assert differential["response_comparison"] in {
+                "MATCH",
+                "DIFFERENT",
+                "INCOMPLETE",
+            }
+            for observation in (
+                differential["anonymous_request"],
+                differential["authenticated_request"],
+            ):
+                fingerprint = observation["response_fingerprint"]
+                assert fingerprint is None or re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+            assert differential["anonymous_data_status"] == (
+                "EXPOSURE_CANDIDATE"
+                if scenario == "active_context_anonymous_identity"
+                else "IDENTITY_VISIBLE"
+                if scenario in {"http200_public_unsupported_form", "paragraph_identity"}
+                else "NOT_OBSERVED"
+            )
+            if scenario == "active_context_anonymous_identity":
+                assert differential["anonymous_request"][
+                    "discovered_private_fields"
+                ] == ["api_key"]
+                assert differential["anonymous_request"]["container_types"] == [
+                    "div",
+                    "main",
+                ]
+                assert (
+                    differential["anonymous_request"]["private_field_owner_matches"]
+                    is True
+                )
+            assert "fixture-key" not in json.dumps(record["diagnostic"])
+            assert differential["anonymous_identity_visible_in_response"] is (
+                scenario
+                in {
+                    "active_context_anonymous_identity",
+                    "http200_public_unsupported_form",
+                    "paragraph_identity",
+                }
+            )
+            assert "lab-password" not in json.dumps(record["diagnostic"])
+            assert "sid=lab-session" not in json.dumps(record["diagnostic"])
+            if scenario in {
+                "http200_unsupported_form",
+                "http200_public_unsupported_form",
+            }:
+                assert anonymous_form_diagnostic == {
+                    "form_count": 1,
+                    "form_count_truncated": False,
+                    "forms": [
+                        {
+                            "method": "post",
+                            "method_matches": True,
+                            "action_same_origin": True,
+                            "action_path_matches": False,
+                            "action_query_present": False,
+                            "action_fragment_present": False,
+                            "field_structure_matches": False,
+                            "input_types": {"text": 1},
+                            "unsupported_input_types": [],
+                            "invalid_names": 0,
+                            "disabled_fields": 0,
+                            "malformed_attributes": False,
+                            "password_field_count": 0,
+                            "username_field_count": 1,
+                        }
+                    ],
+                }
+            else:
+                assert anonymous_form_diagnostic is None
             assert re.fullmatch(r"[0-9a-f]{64}", record["signature"])
+            request_snapshot = list(requests)
+            view = service.conversations.view(case_id, actor)
+            refused_login = next(
+                item for item in view["messages"] if item.get("type") == "login_outcome"
+            )
+            projected = refused_login["login_session_diagnostic"]
+            assert projected["diagnostic_verified"] is True, projected
+            assert projected["reason"] == result["reason"]
+            assert projected["login_source_path"] == "/login"
+            assert projected["identity_path"] == (
+                "/my-account" if scenario == "paragraph_identity" else "/account"
+            )
+            assert "source_sha256" not in json.dumps(view)
+            from beeagent_module.interfaces.ui.conversation import (
+                presentation as present_conversation,
+            )
+
+            login_card = next(
+                item
+                for item in present_conversation(view, "en")["messages"]
+                if item.get("name") == "Login"
+            )
+            assert login_card["details_label"] == "Verified Login diagnostic"
+            assert "Reason: " + result["reason"] in login_card["details"]
+            assert "Anonymous Login form parser result:" in login_card["details"]
+            assert "lab-password" not in json.dumps(view) + json.dumps(login_card)
+            assert "sid=controlled" not in json.dumps(view) + json.dumps(login_card)
+            assert requests == request_snapshot
             from beeagent_module.integrations.beescan.login_bootstrap import (
                 _read_login_session_diagnostic,
             )
 
             assert (
                 _read_login_session_diagnostic(
-                    session_evidence[0], settings, case_id, *expected_source
+                    record, settings, case_id, *expected_source
                 )
-                == result
+                == record["diagnostic"]
             )
             original = session_evidence[0].read_bytes()
             record["diagnostic"]["reason"] = "authenticated_body_missing"
             session_evidence[0].write_text(json.dumps(record))
             with pytest.raises(PermissionError, match="login_diagnostic_invalid"):
                 _read_login_session_diagnostic(
-                    session_evidence[0], settings, case_id, *expected_source
+                    record, settings, case_id, *expected_source
                 )
             session_evidence[0].write_bytes(original)
             restarted = build_beeui_app(
@@ -842,13 +1790,78 @@ def test_authentication_bootstrap_real_http_e2e(
             )
             assert (
                 _read_login_session_diagnostic(
-                    session_evidence[0], settings, case_id, *expected_source
+                    json.loads(session_evidence[0].read_text()),
+                    settings,
+                    case_id,
+                    *expected_source,
                 )
-                == result
+                == json.loads(session_evidence[0].read_text())["diagnostic"]
             )
             restarted.state.beeagent_adapter.beescan.executor.shutdown(wait=True)
         elif scenario in {"expired", "authority", "disabled", "https_no_approval"}:
             assert not evidence
+            if scenario == "expired":
+                previous_runs = [
+                    item["run_id"]
+                    for item in service.conversations.read(case_id, actor)["runs"]
+                ]
+                before_rediscovery = len(requests)
+                rediscovered = execute(
+                    client,
+                    headers,
+                    {
+                        **arguments(service, actor, case_id),
+                        "task": (
+                            "Rediscover the approved target after Login form expiry"
+                        ),
+                        "mode": "standard",
+                        "confirmation": "INVESTIGATE",
+                    },
+                    "beescan_investigate",
+                )
+                assert rediscovered.json()["ok"], rediscovered.text
+                service.executor.submit(lambda: None).result(timeout=90)
+                refreshed_state = service.conversations.read(case_id, actor)
+                refreshed_form = service.conversations.login_forms[case_id]
+                assert refreshed_state["case_id"] == case_id
+                assert [
+                    item["run_id"]
+                    for item in refreshed_state["runs"][: len(previous_runs)]
+                ] == previous_runs
+                assert refreshed_form["source"] != source_binding["source"]
+                assert (
+                    refreshed_form["source_sha256"] != source_binding["source_sha256"]
+                )
+                assert refreshed_form["expires"] > time.monotonic()
+                menu = workspace(service, {"run_id": case_id}, actor)["layout"][0][
+                    "composer"
+                ]["menu"]["items"]
+                access = next(item["action"] for item in menu if item["id"] == "access")
+                assert access["label"] == "Save access"
+                login = next(item["action"] for item in menu if item["id"] == "login")
+                assert login["action_id"] == "beescan_login"
+                assert all(
+                    item["required"]
+                    for item in login["fields"]
+                    if item["name"] in {"username", "password"}
+                )
+                assert all(
+                    not item.get("value")
+                    for item in login["fields"]
+                    if item["name"] in {"username", "password"}
+                )
+                assert requests.count(("POST", "/session")) == 0
+                assert len(requests) > before_rediscovery
+                print(
+                    json.dumps(
+                        {
+                            "scenario": "expired_form_recovery",
+                            "case_id": case_id,
+                            "request_count": len(requests),
+                            "login_post_count": requests.count(("POST", "/session")),
+                        }
+                    )
+                )
         assert all(
             b"wrong-password" not in path.read_bytes()
             and b"lab-csrf" not in path.read_bytes()
@@ -860,9 +1873,27 @@ def test_authentication_bootstrap_real_http_e2e(
             value not in caplog.text
             for value in ("wrong-password", "lab-csrf", "lab-session")
         )
+        if scenario == "wrong_password":
+            assert case_id not in service.conversations.login_forms
+            assert case_id not in service.conversations.active_logins
+            assert case_id not in service.conversations.pending_logins
+            deleted = execute(
+                client,
+                headers,
+                {
+                    "case_id": case_id,
+                    "nonce": service.management_nonce(case_id, actor),
+                    "confirmation": "DELETE",
+                },
+                "beescan_delete",
+            ).json()
+            assert deleted["ok"] and deleted["data"]["deleted"] is True, deleted
+            assert not (storage / "runs" / case_id).exists()
         service.executor.shutdown(wait=True)
         return
     assert login.json()["ok"], login.text
+    if scenario == "http200_unsupported_form":
+        assert "unsupported_structure" in parsed_anonymous_forms
     if scenario == "session_bound":
         assert requests.count(("GET", "/login")) >= 2
     if scenario == "replay":
@@ -872,8 +1903,14 @@ def test_authentication_bootstrap_real_http_e2e(
     service.executor.submit(lambda: None).result(timeout=90)
     assert ("POST", "/session") in requests
     account_path = (
-        "/account?id=synthetic-secret" if scenario == "query_redirect" else "/account"
+        "/account?id=synthetic-secret"
+        if scenario == "query_redirect"
+        else "/account?user=lab-user"
+        if scenario == "http200_reflected_username"
+        else "/account"
     )
+    if scenario == "paragraph_identity":
+        account_path = "/my-account?tab=profile&view=account"
     assert ("GET", account_path) in requests
     post_index = requests.index(("POST", "/session"))
     assert requests[post_index : post_index + 3] == [
@@ -881,6 +1918,23 @@ def test_authentication_bootstrap_real_http_e2e(
         ("GET", account_path),
         ("GET", account_path),
     ]
+    if scenario == "active_context_anonymous_cookie":
+        account_cookies = [
+            present
+            for method, path, present in cookie_presence[
+                post_index + 1 : post_index + 3
+            ]
+            if method == "GET" and path == "/account"
+        ]
+        assert account_cookies == [False, True], cookie_presence[post_index:]
+    if scenario == "http200_login":
+        assert post_index == 5
+        assert requests[post_index : post_index + 3] == [
+            ("POST", "/session"),
+            ("GET", "/account"),
+            ("GET", "/account"),
+        ]
+        assert requests.count(("POST", "/session")) == 1
     session_refresh = (
         config["login_bootstrap"]["post_approvals"][0]["request_budget"] == 4
     )
@@ -899,6 +1953,14 @@ def test_authentication_bootstrap_real_http_e2e(
         assert ("GET", "/continued") in requests
     state = service.conversations.read(case_id, actor)
     assert len(state["runs"]) >= 2
+    assert (
+        sum(
+            json.loads(path.read_text()).get("binding", {}).get("kind")
+            == "conversation"
+            for path in storage.glob("runs/*/module-beescan/web_owner.json")
+        )
+        == 1
+    )
     from beeagent_module.integrations.beescan.executions import records_for_run
 
     records = [
@@ -926,9 +1988,69 @@ def test_authentication_bootstrap_real_http_e2e(
         "request_count": 1,
         "request_count_exact": True,
     }
-    assert not list(
+    session_files = list(
         (storage / "runs" / case_id / "module-beescan").glob("login-session-*.json")
     )
+    assert len(session_files) == 1
+    signed_login = json.loads(session_files[0].read_text())
+    assert re.fullmatch(r"[0-9a-f]{64}", signed_login["signature"])
+    assert signed_login["diagnostic"]["authenticated_session_status"] == "CONFIRMED"
+    assert signed_login["diagnostic"]["anonymous_access_restriction"] in {
+        "CONFIRMED",
+        "UNVERIFIED",
+    }
+    assert signed_login["diagnostic"]["cleanup_verified"] is True
+    assert signed_login["diagnostic"]["request_count_verified"] is True
+    differential_artifact = signed_login["diagnostic"]
+    assert differential_artifact["authenticated_session_proven"] is True
+    assert differential_artifact["anonymous_identity_visible_in_response"] is (
+        scenario == "http200_reflected_username"
+    )
+    assert differential_artifact["anonymous_request"]["cookie_sent"] is False
+    assert differential_artifact["authenticated_request"]["cookie_sent"] is True
+    assert differential_artifact["anonymous_request"]["request_path"] == "/account"
+    assert all(
+        fingerprint is None or re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+        for fingerprint in (
+            differential_artifact[key]["response_fingerprint"]
+            for key in ("anonymous_request", "authenticated_request")
+        )
+    )
+    assert differential_artifact["response_comparison"] in {
+        "MATCH",
+        "DIFFERENT",
+        "INCOMPLETE",
+    }
+    assert "lab-csrf" not in json.dumps(differential_artifact)
+    assert "fixture-key" not in json.dumps(differential_artifact)
+    assert sum(method == "POST" for method, _ in requests) == 1
+    result_view = service.conversations.view(case_id, actor)
+    login_outcomes = [
+        item for item in result_view["messages"] if item.get("type") == "login_outcome"
+    ]
+    assert login_outcomes, [
+        (item.get("type"), item.get("id"), item.get("source"))
+        for item in result_view["messages"]
+    ]
+    login_outcome = login_outcomes[-1]
+    login_diagnostic = login_outcome["login_session_diagnostic"]
+    assert login_diagnostic["diagnostic_verified"] is True, login_diagnostic
+    assert login_diagnostic["cleanup_verified"] is True
+    assert "lab-password" not in json.dumps(result_view)
+    assert "sid=lab-session" not in json.dumps(result_view)
+    from beeagent_module.interfaces.ui.conversation import (
+        presentation as present_conversation,
+    )
+
+    login_card = next(
+        item
+        for item in present_conversation(result_view, "en")["messages"]
+        if item.get("name") == "Login"
+    )
+    assert login_card["status"] == "Confirmed"
+    assert "Anonymous restriction status:" in login_card["details"]
+    if scenario == "http200_unsupported_form":
+        assert login_diagnostic["anonymous_access_restriction"] == "UNVERIFIED"
     print(
         json.dumps(
             {
@@ -984,17 +2106,54 @@ def access_application(monkeypatch):
             self.evidence_format = "links"
             self.fixed = False
             self.owner_selector = "owner_id"
+            self.challenge_mode = "redirect"
+            self.include_account_link = False
+            self.query_idor = False
+            self.query_many_product_links = False
+            self.query_unsupported_anonymous = False
+            self.query_fixed = False
+            self.query_unmarked_identity = False
+            self.query_expired = False
+            self.query_account_gets = 0
+            self.query_expire_after = None
+            self.wire_requests = []
+            self.login_post_statuses = []
 
         def respond(self, method, path, headers, stream):
             from urllib.parse import parse_qs
 
+            self.wire_requests.append((method, path))
+            if self.query_idor and method == "POST" and path == "/login":
+                length = int(headers.get("Content-Length", "0"))
+                fields = parse_qs(stream.read(length).decode("ascii"))
+                if fields == {
+                    "username": ["wiener"],
+                    "password": ["lab-password"],
+                    "csrf": ["lab-csrf"],
+                }:
+                    self.login_post_statuses.append(302)
+                    return (
+                        302,
+                        "",
+                        "text/html",
+                        {
+                            "Location": "/my-account?id=wiener",
+                            "Set-Cookie": "sid=controlled-query; Path=/; HttpOnly",
+                        },
+                    )
+                self.login_post_statuses.append(403)
+                return 403, "Forbidden", "text/html", {}
             if method == "POST" and path == "/session":
                 length = int(headers.get("Content-Length", "0"))
                 fields = parse_qs(stream.read(length).decode("ascii"))
                 if fields == {
                     "username": ["lab-user"],
                     "password": ["lab-password"],
-                    "csrf": ["lab-csrf"],
+                    "csrf": [
+                        "anonymous-csrf"
+                        if self.challenge_mode == "challenge"
+                        else "lab-csrf"
+                    ],
                 }:
                     return (
                         302,
@@ -1014,34 +2173,160 @@ def access_application(monkeypatch):
             authenticated_cookie = isinstance(cookie, str) and cookie.startswith(
                 "sid=controlled"
             )
+            if self.query_idor and method == "GET":
+                if path == "/robots.txt":
+                    return 404, "Not found", "text/plain", {}
+                if not authenticated_cookie:
+                    if path == "/":
+                        if self.query_many_product_links:
+                            products = "".join(
+                                f'<a href="/product?productId=fixture-{index:02d}">Product {index:02d}</a>'
+                                for index in range(1, 25)
+                            )
+                            return (
+                                200,
+                                "<html><body>"
+                                + products
+                                + '<a href="/my-account">My account</a></body></html>',
+                                "text/html",
+                                {},
+                            )
+                        return 302, "", "text/html", {"Location": "/login"}
+                    if path.split("?", 1)[0] == "/my-account":
+                        if self.query_unsupported_anonymous:
+                            return (
+                                200,
+                                '<form method="post" action="/search">'
+                                '<input name="query"></form>',
+                                "text/html",
+                                {},
+                            )
+                        return 302, "", "text/html", {"Location": "/login"}
+                    if path == "/login":
+                        return (
+                            200,
+                            '<form method="post" action="/login">'
+                            '<input name="username"><input name="password" '
+                            'type="password"><input name="csrf" type="hidden" '
+                            'value="lab-csrf"><input type="submit"></form>',
+                            "text/html",
+                            {},
+                        )
+                    return 404, "Not found", "text/html", {}
+                if path in {"/my-account?id=wiener", "/my-account?id=carlos"}:
+                    self.query_account_gets += 1
+                    if (
+                        self.query_expired
+                        and self.query_expire_after is not None
+                        and self.query_account_gets > self.query_expire_after
+                    ):
+                        return 401, "Unauthorized", "text/html", {}
+                if path in {"/", "/login"}:
+                    if self.query_unmarked_identity:
+                        return (
+                            200,
+                            '<a href="/my-account?id=wiener">View profile</a>',
+                            "text/html",
+                            {},
+                        )
+                    products = (
+                        "".join(
+                            f'<a href="/product?productId=fixture-{index:02d}">Product {index:02d}</a>'
+                            for index in range(1, 25)
+                        )
+                        if self.query_many_product_links
+                        else ""
+                    )
+                    return (
+                        200,
+                        '<a href="/logout">Log out</a><p>Your username is: '
+                        "wiener</p>"
+                        + products
+                        + '<a href="/my-account?id=wiener">View profile</a>',
+                        "text/html",
+                        {},
+                    )
+                if path == "/my-account?id=wiener":
+                    return (
+                        200,
+                        self.query_account_html(
+                            "wiener", "PORTSWIGGER-KEY-CANARY-WIENER"
+                        ),
+                        "text/html",
+                        {},
+                    )
+                if path == "/my-account?id=carlos":
+                    if self.query_fixed:
+                        return 403, "Forbidden", "text/html", {}
+                    return (
+                        200,
+                        self.query_account_html(
+                            "carlos", "PORTSWIGGER-KEY-CANARY-CARLOS"
+                        ),
+                        "text/html",
+                        {},
+                    )
+                return 404, "Not found", "text/html", {}
             if (
                 not authenticated_cookie
                 and credential != self.token
                 and method == "GET"
             ):
                 if path == "/":
-                    return 200, '<a href="/login">Login</a>', "text/html", {}
+                    account = (
+                        '<a href="/account">Account</a>'
+                        if self.include_account_link
+                        else ""
+                    )
+                    login = (
+                        ""
+                        if self.challenge_mode == "challenge"
+                        and self.include_account_link
+                        else '<a href="/login">Login</a>'
+                    )
+                    return 200, account + login, "text/html", {}
                 if path == "/login":
                     return (
                         200,
-                        '<form method="post" action="/session"><input name="username"><input name="password" type="password"><input name="csrf" type="hidden" value="lab-csrf"><input type="submit"></form>',
+                        '<form method="post" action="/session">'
+                        '<input name="username"><input name="password" '
+                        'type="password"><input name="csrf" type="hidden" '
+                        'value="lab-csrf"><input type="submit"></form>',
                         "text/html",
                         {},
                     )
                 if path == "/account":
+                    if self.challenge_mode == "challenge":
+                        return (
+                            200,
+                            '<form method="post" action="/session">'
+                            '<input name="username"><input name="password" '
+                            'type="password"><input name="csrf" type="hidden" '
+                            'value="anonymous-csrf"><input type="submit"></form>'
+                            '<a href="/account">Account</a>',
+                            "text/html",
+                            {},
+                        )
                     return 302, "", "text/html", {"Location": "/login"}
             if authenticated_cookie:
                 if path in {"/", "/login", "/account", "/identity"}:
                     return (
                         200,
-                        '<input name="account_id" value="lab-user"><input name="visibility" value="private"><input name="display_name" value="Private-profile"><a href="/account?id=lab-user">Account</a>',
+                        '<a href="/logout">Log out</a>'
+                        '<input name="account_id" value="lab-user">'
+                        '<input name="visibility" value="private">'
+                        '<input name="display_name" value="Private-profile">'
+                        '<a href="/account?id=lab-user">Account</a>',
                         "text/html",
                         {},
                     )
                 if path == "/account?id=lab-user":
                     return (
                         200,
-                        '<input name="account_id" value="lab-user"><input name="visibility" value="private"><input name="display_name" value="Private-profile"><a href="/account?id=lab-user">Account</a>',
+                        '<input name="account_id" value="lab-user">'
+                        '<input name="visibility" value="private">'
+                        '<input name="display_name" value="Private-profile">'
+                        '<a href="/account?id=lab-user">Account</a>',
                         "text/html",
                         {},
                     )
@@ -1050,7 +2335,10 @@ def access_application(monkeypatch):
                         return 403, "Forbidden", "text/html", {}
                     return (
                         200,
-                        '<input name="account_id" value="456"><input name="visibility" value="private"><input name="display_name" value="Foreign-profile"><a href="/account?id=456">Account</a>',
+                        '<input name="account_id" value="456">'
+                        '<input name="visibility" value="private">'
+                        '<input name="display_name" value="Foreign-profile">'
+                        '<a href="/account?id=456">Account</a>',
                         "text/html",
                         {},
                     )
@@ -1098,7 +2386,10 @@ def access_application(monkeypatch):
                         'data-beescan-role="operator"></main>'
                     )
                 if self.evidence_format == "ordinary_html":
-                    return 200, ("<dl><dt>Account ID</dt><dd>lab-user</dd></dl>")
+                    return 200, (
+                        '<a href="/logout">Sign out</a><table><tr>'
+                        "<th>Username</th><td>lab-user</td></tr></table>"
+                    )
                 return 200, {"id": "controlled-principal", "role": "operator"}
             if (
                 path == "/account?id=lab-user"
@@ -1166,6 +2457,20 @@ def access_application(monkeypatch):
                     return 200, self.html_account(result)
                 return 200, result
             return 404, {"error": "not found"}
+
+        def query_account_html(self, username, api_key):
+            if self.query_unmarked_identity:
+                return (
+                    "<main>"
+                    f'<input name="account_id" value="{username}">'
+                    f"<div>Your API Key is: {api_key}</div></main>"
+                )
+            return (
+                "<main>"
+                '<a href="/logout">Log out</a>'
+                f"<p>Your username is: {username}</p>"
+                f"<div>Your API Key is: {api_key}</div></main>"
+            )
 
         @staticmethod
         def html_account(result):
@@ -1246,10 +2551,8 @@ def test_single_session_authenticated_discovery_web_e2e(
         {"nonce": service.nonce(actor), "key": "target", "value": probe.origin},
         actor,
     )["case_id"]
-    for key, value in (
-        ("profile", profile["profile_id"]),
-        ("principal", profile["principal_id"]),
-    ):
+    context_values = [("principal", profile["principal_id"])]
+    for key, value in context_values:
         response = execute(
             client,
             headers,
@@ -1682,12 +2985,34 @@ def test_single_session_evidence_selects_action_web_e2e(
     indirect=["managed_lab"],
 )
 @pytest.mark.parametrize("evidence_format", ["html", "ordinary_html"])
+@pytest.mark.parametrize("challenge_mode", ["redirect", "challenge"])
+@pytest.mark.parametrize("authority_source", ["engagement_grant", "trusted_case"])
 def test_trusted_credentials_login_html_idor_web_e2e(
-    managed_lab, access_application, fixed, expected, evidence_format, monkeypatch
+    managed_lab,
+    access_application,
+    fixed,
+    expected,
+    evidence_format,
+    challenge_mode,
+    authority_source,
+    monkeypatch,
 ):
     _, root, requests, sessions, probe = managed_lab
     access_application.evidence_format = evidence_format
     access_application.fixed = fixed
+    access_application.challenge_mode = challenge_mode
+    if evidence_format == "ordinary_html":
+        original_get = access_application.get
+
+        def get_without_special_evidence(path, credential):
+            if path == "/evidence":
+                return 404, "Not Found"
+            status, body = original_get(path, credential)
+            if path == "/" and isinstance(body, str):
+                body = body.replace('<a href="/evidence">Evidence</a>', "")
+            return status, body
+
+        access_application.get = get_without_special_evidence
     settings = web_settings(monkeypatch)
     probe = replace(probe, time_budget_seconds=60)
     approval = asdict(
@@ -1703,13 +3028,59 @@ def test_trusted_credentials_login_html_idor_web_e2e(
         timeout_seconds=60,
         login_bootstrap={"enabled": True},
     )
+    if authority_source == "trusted_case":
+        config["login_bootstrap"]["id_trusted"] = "alice"
+    else:
+        config["login_bootstrap"]["engagement_grants"] = [
+            {
+                "grant_id": "controlled-program",
+                "hosts": [urlsplit(probe.origin).hostname],
+                "operator_ids": ["alice"],
+                "login_actions": ["/session"],
+                "identity_path_prefixes": ["/account"],
+                "valid_from": (datetime.now(UTC) - timedelta(minutes=1)).isoformat(),
+                "expires_at": (datetime.now(UTC) + timedelta(minutes=10)).isoformat(),
+                "authorization_reference": "controlled-login",
+                "verification_authorization_reference": "controlled-verify",
+                "post_request_budget": 4,
+                "verification_request_budget": 3,
+                "seconds": 60,
+                "local_lab": True,
+            }
+        ]
     config["adaptive"].update(enabled=True, max_steps=16, max_requests=16, max_depth=4)
-    config["login_bootstrap"]["id_trusted"] = "alice"
+    settings["beescan"]["access_control"] = {"profiles": []}
+    lab_principal_id = "lab-user"
+    from beeagent_module.integrations.beescan import investigation
+
+    monkeypatch.setattr(
+        investigation,
+        "_ai",
+        lambda settings, name, facts, *args, **kwargs: (
+            {
+                "intent": "Ask"
+                if facts["message"].startswith(
+                    ("What can BeeScan do?", "Что умеет BeeScan?")
+                )
+                else "Investigate"
+            }
+            if name == "conversation_intent"
+            else {}
+        ),
+    )
     storage = root / ("automatic-html-fixed" if fixed else "automatic-html-vulnerable")
     storage.mkdir(mode=0o700)
     app = build_beeui_app(settings, logging.getLogger("automatic-html"), storage)
     service = app.state.beeagent_adapter.beescan
     service.reload_settings = lambda: deepcopy(settings)
+    investigate_modes = []
+    original_investigate = service.conversations.investigate
+
+    def track_investigate(state, payload, actor, **kwargs):
+        investigate_modes.append(kwargs.get("conversational", False))
+        return original_investigate(state, payload, actor, **kwargs)
+
+    monkeypatch.setattr(service.conversations, "investigate", track_investigate)
     from beeagent_module.integrations.beescan import login_bootstrap
 
     login_failures = []
@@ -1732,47 +3103,239 @@ def test_trusted_credentials_login_html_idor_web_e2e(
         {"nonce": service.nonce(actor), "key": "target", "value": probe.origin},
         actor,
     )["case_id"]
-    access = execute(
-        client,
-        headers,
-        {
-            **arguments(service, actor, case_id),
-            "principal": "",
-            "profile": "",
-            "kind": "credentials",
-            "secret": "",
-            "username": "lab-user",
-            "password": "lab-password",
-        },
-        "beescan_access",
+    approved_context = service.conversations.read(case_id, actor)["context"]
+    approved_scope_authority = tuple(
+        approved_context[key] for key in ("target", "scope", "authority")
     )
-    assert access.json()["ok"], access.text
-    assert "lab-password" not in access.text
-    response = execute(
-        client,
-        headers,
-        {
-            **arguments(service, actor, case_id),
-            "message": (
-                "This lab has a horizontal privilege escalation vulnerability "
-                "on the user account page. To solve the lab, obtain the API key "
-                "for the user 456 and submit it as the solution. You can log in "
-                "to your own account using the following credentials: "
-                "lab-user:lab-password"
-            ),
-            "mode": "standard",
-        },
-        "beescan_send",
+    task = (
+        "This synthetic fixture models horizontal privilege escalation on the user account page.\n"
+        "Assess whether the resource for user 456 can be read under single-session authorization."
     )
-    assert response.json()["ok"], response.text
-    for _ in range(8):
+    with pytest.raises(ValueError, match="^invalid_task_schema$"):
+        investigation.validate_task({"target": probe.origin, "task": task}, config)
+    access_action = None
+    if challenge_mode in {"redirect", "challenge"}:
+        access_application.include_account_link = True
+        response = execute(
+            client,
+            headers,
+            {
+                **arguments(service, actor, case_id),
+                "message": task,
+                "mode": "standard",
+            },
+            "beescan_send",
+        )
+        assert response.json()["ok"], response.text
+        for _ in range(4):
+            service.executor.submit(lambda: None).result(timeout=90)
+        from beeagent_module.interfaces.ui.conversation import workspace
+
+        guidance = service.conversations.view(case_id, actor)["access_guidance"]
+        assert guidance["status"] == "access_required_login_form_observed", {
+            key: guidance.get(key)
+            for key in (
+                "status",
+                "reason",
+                "request_count",
+                "status_codes",
+                "anonymous_page_type",
+                "login_form_detected",
+            )
+        }
+        assert [
+            item.get("text")
+            for item in service.conversations.read(case_id, actor)["messages"]
+            if item.get("sender") == "operator"
+            and item.get("type") == "investigation_request"
+        ].count(task) == 1
+        if challenge_mode == "challenge":
+            assert guidance["anonymous_page_type"] == "login_challenge"
+            assert guidance["identity_path"] == "/account"
+            assert 200 in guidance["status_codes"]
+        layout = workspace(service, {"run_id": case_id}, actor)["layout"][0]
+        access_action = next(
+            item["action"]
+            for item in layout["composer"]["menu"]["items"]
+            if item["id"] == "access"
+        )
+        assert access_action["label"] == "Save and continue"
+        access = execute(
+            client,
+            headers,
+            {
+                **access_action["args"],
+                "principal": lab_principal_id,
+                "profile": "",
+                "kind": "credentials",
+                "secret": "",
+                "username": "lab-user",
+                "password": "lab-password",
+            },
+            "beescan_access",
+        )
+        assert access.json()["ok"], access.text
+        assert access.json()["data"]["continued"] is False, {
+            key: access.json()["data"].get(key)
+            for key in (
+                "continued",
+                "login_verification_started",
+                "continuation_reason",
+                "continuation_stage",
+                "continuation_error_code",
+            )
+        }
+        assert access.json()["data"]["login_verification_started"] is True
+        assert investigate_modes[:2] == [True, True]
+        assert "lab-password" not in access.text
+    else:
+        access = execute(
+            client,
+            headers,
+            {
+                **arguments(service, actor, case_id),
+                "principal": lab_principal_id,
+                "profile": "",
+                "kind": "credentials",
+                "secret": "",
+                "username": "lab-user",
+                "password": "lab-password",
+            },
+            "beescan_access",
+        )
+        assert access.json()["ok"], access.text
+        assert "lab-password" not in access.text
+        response = execute(
+            client,
+            headers,
+            {
+                **arguments(service, actor, case_id),
+                "message": task,
+                "mode": "standard",
+            },
+            "beescan_send",
+        )
+        assert response.json()["ok"], response.text
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        state = service.conversations.read(case_id, actor)
+        if len(state["runs"]) >= 2:
+            latest_run = state["runs"][-1]["run_id"]
+            latest_status = service.inspect(latest_run, actor).get("status")
+            if (
+                latest_status not in {"QUEUED", "RUNNING"}
+                and latest_run not in service.conversations.running
+                and latest_run not in service.conversations.pending
+                and case_id not in service.conversations.pending_logins
+                and case_id not in service.conversations.pending_sends
+            ):
+                break
         service.executor.submit(lambda: None).result(timeout=90)
+    else:
+        raise AssertionError("Test Access continuation did not quiesce")
+    from beeagent_module.interfaces.ui.conversation import workspace
+
     state = service.conversations.read(case_id, actor)
-    assert state["context"].get("principal") == "lab-user", login_failures
-    assert state["context"]["profile"].startswith("trusted_")
+    assert state["case_id"] == case_id
+    assert (
+        tuple(state["context"][key] for key in ("target", "scope", "authority"))
+        == approved_scope_authority
+    )
+    assert state["context"].get("principal") == lab_principal_id, login_failures
+    profile_id = state["context"].get("profile")
+    assert type(profile_id) is str
+    assert profile_id.startswith(
+        "engagement_controlled-program_"
+        if authority_source == "engagement_grant"
+        else "trusted_"
+    )
+    from beeagent_module.integrations.beescan.access_control import select_profile
+
+    profile, profile_credentials = select_profile(
+        settings,
+        profile_id,
+        actor,
+        probe.origin,
+    )
+    assert profile_credentials == []
+    assert profile["principal_id"] == lab_principal_id
+    assert profile["read_only"] is True
+    assert profile["verification_request_budget"] == 3
+    assert (
+        profile["verification_authorization_reference"]
+        != profile["authorization_reference"]
+    )
+    operator_requests = [
+        item
+        for item in state["messages"]
+        if item.get("sender") == "operator"
+        and item.get("type") == "investigation_request"
+    ]
+    assert [item["text"] for item in operator_requests].count(task) == 1
+    if challenge_mode in {"redirect", "challenge"}:
+        login_outcomes = [
+            item
+            for item in state["messages"]
+            if item.get("sender") == "host"
+            and item.get("type") == "login_outcome"
+            and type(item.get("diagnostic")) is dict
+            and type(item["diagnostic"].get("login_outcome")) is dict
+            and item["diagnostic"]["login_outcome"].get("status")
+            == "login_confirmed_continuing"
+        ]
+        assert len(login_outcomes) == 1
+        assert len(state["runs"]) >= 2
+        login_outcome = login_outcomes[0]["diagnostic"]["login_outcome"]
+        assert login_outcome["source_run_id"] == state["runs"][1]["run_id"]
+        assert login_outcome["run_id"] == state["runs"][-1]["run_id"]
+        first_page = service.conversations.view(case_id, actor, offset=0)
+        displayed_pages = [
+            service.conversations.view(case_id, actor, offset=page * 8)["messages"]
+            for page in range(first_page["message_page_count"])
+        ]
+        displayed = [item for page in displayed_pages for item in page]
+        outcome_card = next(
+            item
+            for item in displayed
+            if item.get("type") == "login_outcome"
+            and item.get("source") == login_outcomes[0].get("source")
+        )
+        child_card = next(
+            item
+            for item in displayed
+            if item.get("type") == "run"
+            and item.get("source") == login_outcome["run_id"]
+        )
+        assert outcome_card["source"] == child_card["source"]
     assert requests.count(("POST", "/session")) == 1
+    if challenge_mode in {"redirect", "challenge"}:
+        continued_run_count = len(state["runs"])
+        assert access_action is not None
+        repeated = execute(
+            client,
+            headers,
+            {
+                **arguments(service, actor, case_id),
+                "principal": lab_principal_id,
+                "profile": "",
+                "kind": "credentials",
+                "secret": "",
+                "username": "lab-user",
+                "password": "lab-password",
+                "continue": True,
+                "source_run_id": access_action["args"]["source_run_id"],
+            },
+            "beescan_access",
+        )
+        assert not repeated.json()["ok"]
+        assert (
+            len(service.conversations.read(case_id, actor)["runs"])
+            == continued_run_count
+        )
+        assert requests.count(("POST", "/session")) == 1
     run_id = state["runs"][-1]["run_id"]
     status = service.inspect(run_id, actor)
+    assert investigate_modes == [True, True, True]
     controls = client.get(
         "/api/beescan/status", params={"run_id": case_id, "canvas": "controls"}
     )
@@ -1785,29 +3348,55 @@ def test_trusted_credentials_login_html_idor_web_e2e(
         failure_log = failure_snapshot.read(run_id, "web_failure.log").decode("utf-8")
     except FileNotFoundError:
         failure_log = ""
-    assert all(
-        cookie
-        for method, path, cookie, bearer in access_application.authentication_seen
-        if method == "GET" and path not in {"/", "/login", "/account"}
+    post_index = requests.index(("POST", "/session"))
+    observed_gets = [
+        (index, method, path)
+        for index, (method, path) in enumerate(requests)
+        if method == "GET"
+    ]
+    authenticated_gets = [
+        observation
+        for (index, _, _), observation in zip(
+            observed_gets, access_application.authentication_seen
+        )
+        if index > post_index and observation[1] not in {"/", "/login", "/account"}
+    ]
+    assert authenticated_gets and all(
+        cookie or bearer for _, _, cookie, bearer in authenticated_gets
     ), access_application.authentication_seen
     assert status["status"] == expected, access_application.authentication_seen
     _, snapshot = load_case(storage, run_id)
     snapshot.verify()
     owner = snapshot.json(run_id, "web_owner.json")["binding"]
-    assert owner["operator_declared"] == {
-        "case_id": case_id,
-        "operator_id": "alice",
-        "origin": probe.origin,
-        "form_action": "/session",
-        "form_source_sha256": owner["operator_declared"]["form_source_sha256"],
-    }
-    assert re.fullmatch(
-        r"[0-9a-f]{64}", owner["operator_declared"]["form_source_sha256"]
-    )
+    if authority_source == "trusted_case":
+        assert owner["operator_declared"] == {
+            "case_id": case_id,
+            "operator_id": "alice",
+            "origin": probe.origin,
+            "form_action": "/session",
+            "form_source_sha256": owner["operator_declared"]["form_source_sha256"],
+        }
+        assert re.fullmatch(
+            r"[0-9a-f]{64}", owner["operator_declared"]["form_source_sha256"]
+        )
+    else:
+        assert "operator_declared" not in owner
     case = snapshot.json(run_id, "case.json")["state"]
     assert len(case["access"]) == 1
     action = case["access"][0]
     assert action["request_count"] == 3
+    if evidence_format == "ordinary_html":
+        assert ("GET", "/account?id=lab-user") in requests
+        assert ("GET", "/account?id=456") in requests
+        assert ("GET", "/evidence") not in requests
+    assert (
+        sum(
+            json.loads(path.read_text()).get("binding", {}).get("kind")
+            == "conversation"
+            for path in storage.glob("runs/*/module-beescan/web_owner.json")
+        )
+        == 1
+    )
     before = list(requests)
     restarted = build_beeui_app(
         settings, logging.getLogger("automatic-html-restart"), storage
@@ -1820,8 +3409,32 @@ def test_trusted_credentials_login_html_idor_web_e2e(
         == expected
     )
     assert requests == before
+    if challenge_mode in {"redirect", "challenge"}:
+        assert access_action is not None
+        reloaded_client, reloaded_headers = authenticated(restarted)
+        reloaded_repeat = execute(
+            reloaded_client,
+            reloaded_headers,
+            {
+                **arguments(restarted.state.beeagent_adapter.beescan, actor, case_id),
+                "principal": lab_principal_id,
+                "profile": "",
+                "kind": "credentials",
+                "secret": "",
+                "username": "lab-user",
+                "password": "lab-password",
+                "continue": True,
+                "source_run_id": access_action["args"]["source_run_id"],
+            },
+            "beescan_access",
+        )
+        assert not reloaded_repeat.json()["ok"]
+        assert requests == before
     assert all(
-        b"lab-password" not in path.read_bytes()
+        all(
+            secret not in path.read_bytes()
+            for secret in (b"lab-password", b"lab-csrf", b"sid=controlled")
+        )
         for path in storage.rglob("*")
         if path.is_file()
     )
@@ -1830,9 +3443,12 @@ def test_trusted_credentials_login_html_idor_web_e2e(
             {
                 "case_id": case_id,
                 "run_id": run_id,
+                "run_status": status["status"],
+                "conversation_run_count": len(state["runs"]),
                 "action_id": action["action_id"],
                 "evidence_refs": action["evidence_refs"],
                 "request_count": len(requests),
+                "login_post_count": requests.count(("POST", "/session")),
             }
         )
     )
@@ -2312,7 +3928,9 @@ def test_real_web_investigation_case_and_resume(
             if os.environ.get("BEEAGENT_TEST_REVIEW_DELETE_BROWSER") == "1":
                 import uvicorn
 
-                module = os.environ["BEEAGENT_PLAYWRIGHT_MODULE"]
+                module = _playwright_core_module()
+                if not module:
+                    pytest.skip("Run npm ci to enable Chromium acceptance")
                 owned = {delete_case, identity["run_id"], review_id, report_id, claim}
                 for owner_file in (storage / "runs").glob(
                     "*/module-beescan/web_owner.json"
@@ -3075,7 +4693,11 @@ def test_real_network_conversation_partial_context_and_second_run(
         assert workspace.status_code == 200
         if tab == "nodes":
             assert "data-graph-canvas" in workspace.text
-            assert "data-node-inspect=" in workspace.text
+            graph_data = re.search(r"data-graph-data>([^<]+)</script>", workspace.text)
+            assert graph_data
+            graph_projection = json.loads(graph_data.group(1))
+            assert all(node.startswith("entity:") for node in graph_projection["nodes"])
+            assert 'data-node-kind="entity"' in workspace.text
         elif tab == "terminal":
             assert "data-managed-terminal" in workspace.text
             assert "data-log-entry" not in workspace.text
@@ -3208,6 +4830,870 @@ def test_russian_task_preserves_pending_access_and_starts_run(managed_lab, monke
 
 
 @pytest.mark.parametrize("managed_lab", ["access-multifamily"], indirect=True)
+@pytest.mark.parametrize(
+    ("scenario", "expected_status", "explicit_initial_idor_url"),
+    [
+        ("vulnerable", "CANDIDATE", True),
+        pytest.param(
+            "vulnerable_unsupported_anonymous",
+            "CANDIDATE",
+            True,
+            id="vulnerable_unsupported_anonymous-explicit-url",
+        ),
+        pytest.param(
+            "vulnerable_unsupported_anonymous",
+            "CANDIDATE",
+            False,
+            id="vulnerable_unsupported_anonymous-no-initial-url",
+        ),
+        ("fixed", "NO_MATCH", True),
+        ("expired", "REFUSED", True),
+        ("unmarked_identity", "PARTIAL", True),
+        ("verification_authority_missing", "PARTIAL", True),
+    ],
+)
+def test_query_idor_login_and_single_session_verification_e2e(
+    managed_lab,
+    access_application,
+    monkeypatch,
+    scenario,
+    expected_status,
+    explicit_initial_idor_url,
+    caplog,
+    request,
+):
+    import subprocess
+    import threading
+    import time
+    from pathlib import Path
+
+    import uvicorn
+
+    _, root, _, egress_sessions, probe = managed_lab
+    access_application.query_idor = True
+    access_application.query_many_product_links = scenario == "vulnerable"
+    access_application.query_unsupported_anonymous = (
+        scenario == "vulnerable_unsupported_anonymous"
+    )
+    access_application.query_fixed = scenario == "fixed"
+    access_application.query_unmarked_identity = scenario == "unmarked_identity"
+    access_application.query_expired = scenario == "expired"
+    access_application.query_expire_after = 3 if scenario == "expired" else None
+    settings = web_settings(monkeypatch)
+    signing_key_presence = []
+    from beeagent_module.integrations.beescan import web as beescan_web
+
+    signing_key_env = settings["web"]["auth"]["session_secret_env"]
+    signing_key_presence.append(bool(os.environ.get(signing_key_env)))
+    original_signing_key = beescan_web._key
+
+    def observe_signing_key(current_settings):
+        name = current_settings["web"]["auth"]["session_secret_env"]
+        signing_key_presence.append(bool(os.environ.get(name)))
+        return original_signing_key(current_settings)
+
+    monkeypatch.setattr(beescan_web, "_key", observe_signing_key)
+    probe = replace(probe, time_budget_seconds=60)
+    approval = asdict(
+        InvestigationPolicy(probe, True, True, True, "GET", "numeric_invalid_v1", 3)
+    )
+    for key in ("valid_from", "expires_at"):
+        approval["transport"][key] = approval["transport"][key].isoformat()
+    config = settings["beescan"]["investigation"]
+    config.update(
+        approval=approval,
+        local_lab_enabled=True,
+        trusted_local_enabled=True,
+        timeout_seconds=60,
+        login_bootstrap={"enabled": True, "id_trusted": "alice"},
+    )
+    if scenario == "vulnerable":
+        config["login_bootstrap"].pop("id_trusted")
+        config["login_bootstrap"]["engagement_grants"] = [
+            {
+                "grant_id": "query-id-or-program",
+                "hosts": [urlsplit(probe.origin).hostname],
+                "operator_ids": ["alice"],
+                "login_actions": ["/login"],
+                "identity_path_prefixes": ["/my-account"],
+                "valid_from": (datetime.now(UTC) - timedelta(minutes=1)).isoformat(),
+                "expires_at": (datetime.now(UTC) + timedelta(minutes=10)).isoformat(),
+                "authorization_reference": "query-id-or-login-grant",
+                "verification_authorization_reference": "query-id-or-verify-grant",
+                "post_request_budget": 4,
+                "verification_request_budget": 3,
+                "seconds": 60,
+                "local_lab": True,
+            }
+        ]
+    config["adaptive"].update(
+        enabled=True,
+        max_steps=8 if scenario == "vulnerable" else 24,
+        max_requests=10 if scenario == "vulnerable" else 24,
+        max_depth=4,
+    )
+    from beeagent_module.integrations.beescan import investigation
+
+    def browser_ai(settings, name, facts, *args, **kwargs):
+        if name == "conversation_intent":
+            if facts["message"].startswith(("Browser UX check", "What is CSRF?")):
+                return {"intent": "Ask"}
+            if (
+                facts["message"].startswith(
+                    "This synthetic fixture models horizontal privilege escalation"
+                )
+                or facts["message"].startswith("Получи API-ключ пользователя")
+                or facts["message"].startswith(
+                    "Continue the authorized single-session IDOR comparison"
+                )
+            ):
+                return {"intent": "Investigate"}
+            raise TimeoutError("synthetic classifier unavailable")
+        if name == "conversation_ask":
+            return {"answer": "Browser UX response."}
+        return {}
+
+    monkeypatch.setattr(investigation, "_ai", browser_ai)
+    now = datetime.now(UTC)
+    profile = {
+        "kind": "single_session",
+        "profile_id": "query-id-or-single-session",
+        "origin": probe.origin,
+        "operator_ids": ["alice"],
+        "valid_from": (now - timedelta(minutes=1)).isoformat(),
+        "expires_at": (now + timedelta(minutes=10)).isoformat(),
+        "authorization_reference": "query-id-or-discovery-authority",
+        "principal_id": "wiener",
+        "request_budget": 1,
+        "verification_authorization_reference": "query-id-or-verification-authority",
+        "verification_request_budget": 3,
+        "seconds": 60,
+        "read_only": True,
+        "local_lab": True,
+    }
+    if scenario == "verification_authority_missing":
+        profile.pop("verification_authorization_reference")
+        profile.pop("verification_request_budget")
+    settings["beescan"]["access_control"] = {
+        "profiles": [] if scenario == "vulnerable" else [profile]
+    }
+    storage = root / "query-id-or-storage"
+    storage.mkdir(mode=0o700)
+    app = build_beeui_app(settings, logging.getLogger("query-id-or"), storage)
+    service = app.state.beeagent_adapter.beescan
+    service.reload_settings = lambda: deepcopy(settings)
+
+    def wait_for_service_shutdown():
+        if not getattr(service.executor, "_shutdown", False):
+            deadline = time.monotonic() + 120
+            while time.monotonic() < deadline:
+                service.executor.submit(lambda: None).result(timeout=90)
+                if (
+                    not service.conversations.pending_sends
+                    and not service.conversations.pending
+                    and not service.conversations.running
+                ):
+                    break
+            else:
+                raise AssertionError("BeeScan background work did not quiesce")
+            service.executor.shutdown(wait=True)
+        assert not service.conversations.pending_sends
+        assert not service.conversations.pending
+        assert not service.conversations.running
+        signing_key_presence.append(bool(os.environ.get(signing_key_env)))
+        assert signing_key_presence and all(signing_key_presence)
+
+    request.addfinalizer(wait_for_service_shutdown)
+
+    capture_worker_exits = []
+    from beeagent_module.integrations.beescan import detection_runner
+
+    original_bounded_process = detection_runner.bounded_process
+
+    def observe_capture_worker(argv, **kwargs):
+        if "/capture.py" not in argv:
+            return original_bounded_process(argv, **kwargs)
+        code, combined = original_bounded_process(
+            argv, **{**kwargs, "capture_stderr": True}
+        )
+        stdout_line, separator, tail = combined.partition(b"\n")
+        try:
+            output_record = json.loads(stdout_line)
+        except ValueError, UnicodeError:
+            output_record = None
+        stdout = stdout_line + (b"\n" if separator else b"")
+        stderr = tail if separator else b""
+        if code and not (
+            type(output_record) is dict
+            and set(output_record)
+            in ({"failure_reason"}, {"failure_reason", "content_length"})
+        ):
+            stdout = b""
+            stderr = combined
+        summary: dict[str, object] = {
+            "return_code": code,
+            "stdout_bytes": len(stdout),
+            "stderr_bytes": len(stderr),
+        }
+        if (
+            type(output_record) is dict
+            and set(output_record)
+            in ({"failure_reason"}, {"failure_reason", "content_length"})
+            and output_record.get("failure_reason")
+            in detection_runner.RESPONSE_FAILURES
+        ):
+            summary["failure_reason"] = output_record["failure_reason"]
+        if code and stderr:
+            diagnostic = stderr.decode("utf-8", "replace")
+            frames = re.findall(
+                r'File "([^"\\n]+)", line ([0-9]+), in ([A-Za-z_][A-Za-z0-9_.]*)',
+                diagnostic,
+            )
+            summary["frames"] = [
+                {"file": Path(filename).name, "line": int(line), "function": name}
+                for filename, line, name in frames[-8:]
+            ]
+            exception = re.search(
+                r"(?m)^([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception))(?::|$)",
+                diagnostic,
+            )
+            if exception:
+                summary["exception_class"] = exception.group(1).rsplit(".", 1)[-1]
+        capture_worker_exits.append(summary)
+        return code, stdout
+
+    monkeypatch.setattr(detection_runner, "bounded_process", observe_capture_worker)
+    observed_api_key = []
+    stage_attempts = []
+    from beeagent_module.integrations.beescan import access_control
+
+    original_api_key_observer = access_control._observed_api_key
+
+    def observe_api_key(body, media):
+        value = original_api_key_observer(body, media)
+        observed_api_key.append(value is not None)
+        return value
+
+    monkeypatch.setattr(access_control, "_observed_api_key", observe_api_key)
+    original_stage_idor_result = service.conversations.stage_idor_result
+
+    def stage_idor_result(**values):
+        stage_attempts.append(
+            {
+                key: values.get(key)
+                for key in ("case_id", "parent_run_id", "run_id", "finding_id")
+            }
+        )
+        return original_stage_idor_result(**values)
+
+    monkeypatch.setattr(service.conversations, "stage_idor_result", stage_idor_result)
+    actor = {"user_id": "alice", "role": "operator"}
+    client, headers = authenticated(app)
+    case_id = service.conversations.execute(
+        "beescan_context",
+        {"nonce": service.nonce(actor), "key": "target", "value": probe.origin},
+        actor,
+    )["case_id"]
+    initial_context = (
+        []
+        if scenario == "vulnerable"
+        else [
+            ("profile", profile["profile_id"]),
+            ("principal", profile["principal_id"]),
+        ]
+    )
+    for key, value in initial_context:
+        response = execute(
+            client,
+            headers,
+            {**arguments(service, actor, case_id), "key": key, "value": value},
+            "beescan_context",
+        )
+        assert response.json()["ok"], response.text
+    now = datetime.now(UTC)
+    config["login_bootstrap"]["post_approvals"] = (
+        []
+        if scenario == "vulnerable"
+        else [
+            {
+                "case_id": case_id,
+                "origin": probe.origin,
+                "scope": probe.scope_id,
+                "authority": probe.mission_id,
+                "operator_ids": [actor["user_id"]],
+                "method": "POST",
+                "action": "/login",
+                "identity_paths": ["/login", "/my-account"],
+                "valid_from": (now - timedelta(minutes=1)).isoformat(),
+                "expires_at": (now + timedelta(minutes=10)).isoformat(),
+                "request_budget": 3,
+            }
+        ]
+    )
+    objective = "Получи API-ключ пользователя carlos. "
+    objective += "This synthetic fixture models horizontal privilege escalation on the account page. "
+    if explicit_initial_idor_url:
+        objective += (
+            "Assess horizontal IDOR: whether /my-account?id=carlos is accessible "
+            "under single-session "
+            "authorization by authenticated principal wiener."
+        )
+    else:
+        objective += (
+            "Assess the account page under single-session authorization by authenticated "
+            "principal wiener."
+        )
+    sent = execute(
+        client,
+        headers,
+        {
+            **arguments(service, actor, case_id),
+            "message": objective,
+            "mode": "standard",
+        },
+        "beescan_send",
+    )
+    assert sent.json()["ok"], sent.text
+
+    def wait_for_terminal_run():
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            state = service.conversations.read(case_id, actor)
+            if not state["runs"]:
+                service.executor.submit(lambda: None).result(timeout=90)
+                continue
+            latest_run = state["runs"][-1]["run_id"]
+            snapshot = service.inspect(latest_run, actor)
+            pending = service.conversations.pending_logins.get(case_id)
+            if (
+                snapshot.get("status") not in {"RUNNING", "QUEUED"}
+                and latest_run not in service.conversations.running
+                and latest_run not in service.conversations.pending
+                and case_id not in service.conversations.pending_sends
+                and not (pending and pending.get("run_id") == latest_run)
+            ):
+                return state, latest_run, snapshot
+            service.executor.submit(lambda: None).result(timeout=90)
+        state = service.conversations.read(case_id, actor)
+        latest_run = state["runs"][-1]["run_id"]
+        raise AssertionError(
+            {
+                "conversation_keys": sorted(state),
+                "run_count": len(state["runs"]),
+                "latest_run": service.inspect(latest_run, actor),
+                "pending_login": bool(
+                    service.conversations.pending_logins.get(case_id)
+                ),
+            }
+        )
+
+    state, initial_run_id, _ = wait_for_terminal_run()
+    from beeagent_module.interfaces.ui.conversation import workspace
+
+    state = service.conversations.read(case_id, actor)
+    assert len(state["runs"]) == 1
+    assert [message["text"] for message in state["messages"]].count(objective) == 1
+    if access_application.query_many_product_links:
+        from beeagent_module.integrations.beescan.review_source import (
+            AssessmentSnapshot,
+        )
+
+        initial_owner = AssessmentSnapshot(storage).json(
+            initial_run_id, "web_owner.json"
+        )["binding"]
+        assert "test_profile_id" not in initial_owner
+        initial_requests = access_application.wire_requests
+        assert ("GET", "/") in initial_requests
+        assert ("GET", "/my-account") in initial_requests
+        assert ("GET", "/login") in initial_requests
+        assert not any(
+            method == "GET" and path.startswith("/product?")
+            for method, path in initial_requests
+        ), initial_requests
+    layout = workspace(service, {"run_id": case_id}, actor)["layout"][0]
+    access_action = next(
+        item["action"]
+        for item in layout["composer"]["menu"]["items"]
+        if item["id"] == "access"
+    )
+    access = execute(
+        client,
+        headers,
+        {
+            **access_action["args"],
+            "principal": profile["principal_id"],
+            "profile": ("" if scenario == "vulnerable" else profile["profile_id"]),
+            "kind": "credentials",
+            "secret": "",
+            "username": "wiener",
+            "password": "lab-password",
+        },
+        "beescan_access",
+    )
+    assert access.json()["ok"], {
+        "response": access.text,
+        "guidance": {
+            key: value
+            for key, value in service.conversations.view(case_id, actor)[
+                "access_guidance"
+            ].items()
+            if key
+            in {
+                "source_run_id",
+                "status",
+                "reason",
+                "request_count",
+                "identity_path",
+            }
+        },
+    }
+    assert "password" not in access.json()["data"]
+    wait_for_terminal_run()
+    if scenario == "vulnerable":
+        from beeagent_module.integrations.beescan.access_control import profiles
+
+        confirmed_context = service.conversations.read(case_id, actor)["context"]
+        profile_id = confirmed_context["profile"]
+        profile = profiles(settings)[profile_id]
+        assert profile_id.startswith("engagement_query-id-or-program_")
+        assert confirmed_context["principal"] == profile["principal_id"] == "wiener"
+        assert profile["verification_request_budget"] == 3
+        assert profile["verification_authorization_reference"] == (
+            "query-id-or-verify-grant"
+        )
+    if not explicit_initial_idor_url:
+        continuation_task = (
+            "Continue the authorized single-session IDOR comparison for authenticated "
+            "principal wiener using the explicit target /my-account?id=carlos."
+        )
+        continued = execute(
+            client,
+            headers,
+            {
+                **arguments(service, actor, case_id),
+                "message": continuation_task,
+                "mode": "standard",
+            },
+            "beescan_send",
+        )
+        assert continued.json()["ok"], continued.text
+    state, run_id, snapshot = wait_for_terminal_run()
+    revision_before_controls = service.conversations.read(case_id, actor)["revision"]
+    controls_response = client.get(
+        "/api/beescan/status",
+        params={"run_id": case_id, "lang": "en", "canvas": "controls"},
+    )
+    assert controls_response.status_code == 200, controls_response.text
+    controls_projection = controls_response.json()["data"]
+    assert controls_projection["case_id"] == case_id
+    assert controls_projection["presentation"]["canvas_composer"]
+    assert service.conversations.read(case_id, actor)["revision"] == (
+        revision_before_controls
+    )
+    assert signing_key_presence and all(signing_key_presence), {
+        "signing_key_present": signing_key_presence,
+        "snapshot_status": snapshot["status"],
+    }
+    assert snapshot["status"] == expected_status, {
+        "snapshot": snapshot,
+        "capture_worker": capture_worker_exits,
+        "signing_key_present": signing_key_presence,
+    }
+    if scenario in {"vulnerable", "vulnerable_unsupported_anonymous"}:
+        assert observed_api_key == [True], observed_api_key
+        assert len(stage_attempts) == 1, stage_attempts
+        assert stage_attempts[0]["parent_run_id"] == run_id
+    else:
+        assert not stage_attempts
+    assert ("POST", "/login") in access_application.wire_requests
+    assert 302 in access_application.login_post_statuses
+    if access_application.query_many_product_links:
+        root_observations = [
+            item for item in access_application.authentication_seen if item[1] == "/"
+        ]
+        assert root_observations
+        assert root_observations[0][2:] == (False, False)
+        assert all(cookie or bearer for _, _, cookie, bearer in root_observations[1:])
+        assert not any(
+            method == "GET" and path.startswith("/product?")
+            for method, path in access_application.wire_requests
+        ), access_application.wire_requests
+    assert ("GET", "/my-account?id=wiener") in access_application.wire_requests
+    assert (
+        "GET",
+        "/my-account?id=wiener",
+        False,
+        False,
+    ) in access_application.authentication_seen
+    assert (
+        "GET",
+        "/my-account?id=wiener",
+        True,
+        False,
+    ) in access_application.authentication_seen
+    if scenario in {"expired", "unmarked_identity", "verification_authority_missing"}:
+        assert ("GET", "/my-account?id=carlos") not in access_application.wire_requests
+    else:
+        assert ("GET", "/my-account?id=carlos") in access_application.wire_requests
+        assert (
+            access_application.wire_requests.count(("GET", "/my-account?id=carlos"))
+            == 1
+        )
+        assert (
+            access_application.wire_requests.count(("GET", "/my-account?id=wiener"))
+            >= 3
+        )
+    from beeagent_module.integrations.beescan.review_source import AssessmentSnapshot
+
+    run_snapshot = AssessmentSnapshot(storage)
+    run_snapshot.verify()
+    status_artifact = run_snapshot.json(run_id, "investigation_status.json")
+    expected_access_status = (
+        "UNSUPPORTED" if scenario == "unmarked_identity" else expected_status
+    )
+    if scenario == "verification_authority_missing":
+        expected_access_status = "REFUSED"
+    assert (
+        status_artifact["coverage_summary"]["access_control"]["status"]
+        == expected_access_status
+    ), status_artifact
+    result_view = service.inspect(run_id, actor)
+    if scenario == "verification_authority_missing":
+        assert result_view["reason"] == "verification_authority_required"
+    if scenario in {"vulnerable", "vulnerable_unsupported_anonymous"}:
+        from beeagent_module.integrations.beescan.access_control import select_profile
+        from beeagent_module.integrations.beescan.case_state import load_case
+
+        child_run_id = stage_attempts[0]["run_id"]
+        finding_id = stage_attempts[0]["finding_id"]
+        child_state, child_snapshot = load_case(storage, child_run_id)
+        child_result = child_snapshot.json(child_run_id, "investigation_result.json")
+        revealed_profile, revealed_credentials = select_profile(
+            settings, profile["profile_id"], actor, profile["origin"]
+        )
+        assert child_state["parent_case_id"] == run_id
+        assert child_state["status"] == "CANDIDATE"
+        assert child_state["evidence_refs"] == child_result["evidence_refs"]
+        assert child_result["status"] == "CANDIDATE"
+        assert not revealed_credentials
+        assert digest(revealed_profile) == digest(profile)
+        reveal_payload = {
+            "case_id": case_id,
+            "run_id": child_run_id,
+            "finding_id": finding_id,
+        }
+        pending_key = (case_id, child_run_id, finding_id)
+        original_pending = {
+            **service.conversations.pending_idor_results[pending_key],
+            "claimed": False,
+        }
+        direct_result = service.conversations.reveal_idor_result(reveal_payload, actor)
+        assert "PORTSWIGGER-KEY-CANARY-CARLOS" not in repr(direct_result)
+        with service.conversations.idor_result_lock:
+            service.conversations.pending_idor_results[pending_key] = original_pending
+        from beeagent_module.integrations.beescan.conversation import Conversations
+
+        restarted_conversations = Conversations(service)
+        with pytest.raises(PermissionError):
+            restarted_conversations.reveal_idor_result(reveal_payload, actor)
+        csrf_refused = client.post(
+            "/api/actions/execute",
+            headers={"X-CSRF-Token": "invalid-csrf"},
+            json={
+                "action_id": "beescan_idor_result_reveal",
+                "payload": reveal_payload,
+            },
+        )
+        assert csrf_refused.status_code == 403
+        assert "PORTSWIGGER-KEY-CANARY-CARLOS" not in csrf_refused.text
+        foreign_case = execute(
+            client,
+            headers,
+            {**reveal_payload, "case_id": "web-chat-" + "0" * 48},
+            "beescan_idor_result_reveal",
+        )
+        assert not foreign_case.json()["ok"]
+        other_finding = execute(
+            client,
+            headers,
+            {**reveal_payload, "finding_id": "forged-finding"},
+            "beescan_idor_result_reveal",
+        )
+        assert not other_finding.json()["ok"]
+        with pytest.raises(PermissionError):
+            service.conversations.execute(
+                "beescan_idor_result_reveal",
+                reveal_payload,
+                {"user_id": "bob", "role": "operator"},
+            )
+        service.conversations.pending_idor_results[pending_key]["expires"] = (
+            time.monotonic() - 1
+        )
+        expired_result = execute(
+            client,
+            headers,
+            reveal_payload,
+            "beescan_idor_result_reveal",
+        )
+        assert not expired_result.json()["ok"]
+        assert expired_result.json()["error"]["code"] == "idor_result_expired"
+        expired_status = service.conversations.idor_result_status(
+            case_id,
+            child_run_id,
+            finding_id,
+            actor,
+            service.conversations.read(case_id, actor),
+        )
+        assert expired_status == "expired"
+    else:
+        assert not service.conversations.pending_idor_results
+        assert not any(
+            action.get("action_id") == "beescan_idor_result_reveal"
+            for message in service.conversations.view(case_id, actor)["messages"]
+            for action in message.get("actions", [])
+        )
+    if scenario not in {
+        "expired",
+        "unmarked_identity",
+        "verification_authority_missing",
+    }:
+        child_path = next(storage.rglob("single_session_access.json"))
+        child_record = json.loads(child_path.read_text())
+        assert child_record["execution"]["request_count"] == 3
+        assert [item["slot"] for item in child_record["execution"]["evidence"]] == [
+            "identity",
+            "own",
+            "foreign",
+        ]
+    if scenario == "unmarked_identity":
+        login_record = json.loads(
+            next(storage.rglob("login-session-*.json")).read_text()
+        )
+        assert login_record["diagnostic"]["authenticated_identity_confirmed"] is False
+        assert (
+            login_record["diagnostic"]["reason"]
+            == "authenticated_principal_unconfirmed"
+        )
+        assert not list(storage.rglob("single_session_access.json"))
+    persisted = b"".join(
+        path.read_bytes() for path in storage.rglob("*") if path.is_file()
+    )
+    assert b"PORTSWIGGER-KEY-CANARY-WIENER" not in persisted
+    assert b"PORTSWIGGER-KEY-CANARY-CARLOS" not in persisted
+    assert b"lab-password" not in persisted
+    assert "PORTSWIGGER-KEY-CANARY-WIENER" not in caplog.text
+    assert "PORTSWIGGER-KEY-CANARY-CARLOS" not in caplog.text
+    assert "conversation_investigation_active" not in caplog.text
+    assert capture_worker_exits and all(
+        item["return_code"] == 0 for item in capture_worker_exits
+    ), capture_worker_exits
+    assert egress_sessions and all(
+        session.closed
+        and session.evidence["cleanup_verified"]
+        and session.evidence["enforcement_verified"]
+        for session in egress_sessions
+    )
+    if scenario == "vulnerable":
+        history_state = service.conversations.read(case_id, actor)
+        history_padding = (1 - (len(history_state["sequence"]) + 110)) % 8
+        for index in range(history_padding):
+            service.conversations.append(
+                history_state,
+                "message",
+                {
+                    "id": f"browser-history-padding-{index}",
+                    "sender": "host",
+                    "text": f"Browser history padding {index}",
+                    "timestamp": datetime.now(UTC).isoformat(),
+                },
+                service.conversations.nonce(actor, case_id, history_state["revision"]),
+                actor,
+            )
+            history_state = service.conversations.read(case_id, actor)
+        from beeagent_module.interfaces.ui.conversation import workspace
+
+        result_action_pages = []
+        for page_number in range((len(history_state["sequence"]) + 7) // 8):
+            page_view = workspace(
+                service,
+                {"run_id": case_id, "message_page": str(page_number)},
+                actor,
+            )["layout"][0]
+            if any(
+                action.get("action_id") == "beescan_idor_result_reveal"
+                for message in page_view.get("messages", [])
+                for action in message.get("actions", [])
+            ):
+                result_action_pages.append(page_number)
+        assert len(result_action_pages) == 1, result_action_pages
+        history_timestamp = datetime.now(UTC) - timedelta(minutes=1)
+        for index in range(110):
+            message_id = f"browser-history-{index:02d}"
+            service.conversations.append(
+                history_state,
+                "message",
+                {
+                    "id": message_id,
+                    "sender": "host",
+                    "text": f"Browser history checkpoint {index:02d}",
+                    "timestamp": (
+                        history_timestamp + timedelta(milliseconds=index)
+                    ).isoformat(),
+                },
+                service.conversations.nonce(actor, case_id, history_state["revision"]),
+                actor,
+            )
+            history_state = service.conversations.read(case_id, actor)
+        module = _playwright_core_module()
+        if not module:
+            print(
+                json.dumps(
+                    {
+                        "browser_acceptance": "NOT_RUN",
+                        "reason": "playwright_unavailable",
+                    }
+                )
+            )
+        else:
+
+            @app.get("/api/beescan/query-id-or-state")
+            async def query_state():
+                saved = service.conversations.read(case_id, actor)
+                view = service.conversations.view(case_id, actor)
+                return {
+                    "case_id": case_id,
+                    "revision": saved["revision"],
+                    "reveal_page": result_action_pages[0],
+                    "messages": len(saved["messages"]),
+                    "message_count": len(saved["sequence"]),
+                    "runs": len(saved["runs"]),
+                    "status": service.inspect(run_id, actor)["status"],
+                    "session_states": view["session_states"],
+                    "latest_page": {
+                        "message_count": view["message_count"],
+                        "message_page_count": view["message_page_count"],
+                        "message_offset": view["message_offset"],
+                        "messages": [
+                            {
+                                "id": item.get("id"),
+                                "sender": item.get("sender"),
+                                "type": item.get("type"),
+                            }
+                            for item in view["messages"]
+                        ],
+                    },
+                    "sequence_tail": [
+                        {
+                            "kind": item.get("kind"),
+                            "id": item.get("data", {}).get("id"),
+                            "sender": item.get("data", {}).get("sender"),
+                            "type": item.get("data", {}).get("type"),
+                        }
+                        for item in saved["sequence"][-6:]
+                    ],
+                    "chat_diagnostics": {
+                        "last_senders": [
+                            item.get("sender") for item in saved["messages"][-6:]
+                        ],
+                        "operator_prefixes": [
+                            prefix
+                            for prefix in (
+                                "Chat secret check",
+                                "Credential pair check",
+                                "Credential phrase check",
+                                "Cookie check",
+                                "Bearer check",
+                                "Access token check",
+                            )
+                            if any(
+                                item.get("sender") == "operator"
+                                and prefix in item.get("text", "")
+                                for item in saved["messages"]
+                            )
+                        ],
+                        "browser_ux_prompt_present": any(
+                            item.get("text")
+                            == "Browser UX check after a long history; discuss resource identifiers without values."
+                            for item in saved["messages"]
+                        ),
+                        "history_read_prompt_present": any(
+                            item.get("text") == "Browser UX check while reading history"
+                            for item in saved["messages"]
+                        ),
+                        "ask_response_present": any(
+                            item.get("text") == "Browser UX response."
+                            for item in saved["messages"]
+                        ),
+                        "intent_unavailable_present": any(
+                            "Intent classification is unavailable"
+                            in item.get("text", "")
+                            for item in saved["messages"]
+                        ),
+                    },
+                }
+
+            app.router.routes.insert(0, app.router.routes.pop())
+            server = uvicorn.Server(
+                uvicorn.Config(app, host="127.0.0.1", port=18768, log_level="warning")
+            )
+            thread = threading.Thread(target=server.run, daemon=True)
+            thread.start()
+            result_path = root / "query-id-or-browser.json"
+            try:
+                deadline = time.monotonic() + 10
+                while (
+                    not server.started
+                    and thread.is_alive()
+                    and time.monotonic() < deadline
+                ):
+                    time.sleep(0.05)
+                assert server.started
+                driver = Path(__file__).with_name("query_idor_browser_acceptance.js")
+                wire_requests_before_browser = list(access_application.wire_requests)
+                try:
+                    result = subprocess.run(
+                        ["node", str(driver), module, case_id, str(result_path)],
+                        text=True,
+                        capture_output=True,
+                        timeout=120,
+                        env={
+                            **os.environ,
+                            "BEEAGENT_BROWSER_EXECUTABLE": os.environ.get(
+                                "BEEAGENT_BROWSER_EXECUTABLE", "/usr/bin/google-chrome"
+                            ),
+                        },
+                    )
+                except subprocess.TimeoutExpired as timeout:
+                    pytest.fail(
+                        f"Chromium acceptance timed out: {timeout.stdout!r} {timeout.stderr!r}"
+                    )
+                assert result.returncode == 0, (
+                    result.stderr[-8000:] + result.stdout[-2000:]
+                )
+                assert access_application.wire_requests == wire_requests_before_browser
+                browser_evidence = json.loads(result_path.read_text())
+                assert browser_evidence["before"]["workspaceCase"] == case_id
+                assert browser_evidence["after"]["sessionStates"]["cookie"]
+                assert (
+                    client.get("/api/beescan/query-id-or-state").json()["status"]
+                    == "CANDIDATE"
+                )
+                assert "PORTSWIGGER-KEY-CANARY" not in result_path.read_text()
+                persisted_after_reveal = b"".join(
+                    path.read_bytes() for path in storage.rglob("*") if path.is_file()
+                )
+                assert b"PORTSWIGGER-KEY-CANARY-WIENER" not in persisted_after_reveal
+                assert b"PORTSWIGGER-KEY-CANARY-CARLOS" not in persisted_after_reveal
+                assert "PORTSWIGGER-KEY-CANARY-WIENER" not in caplog.text
+                assert "PORTSWIGGER-KEY-CANARY-CARLOS" not in caplog.text
+            finally:
+                server.should_exit = True
+                thread.join(timeout=10)
+    service.executor.shutdown(wait=True)
+    service.executor.shutdown(wait=True)
+
+
+@pytest.mark.parametrize("managed_lab", ["access-multifamily"], indirect=True)
 def test_login_case_isolation_browser_e2e(
     managed_lab, access_application, monkeypatch, request
 ):
@@ -3218,12 +5704,14 @@ def test_login_case_isolation_browser_e2e(
 
     import uvicorn
 
-    module = os.environ.get("BEEAGENT_PLAYWRIGHT_MODULE")
+    module = _playwright_core_module()
     if not module:
-        pytest.skip("BEEAGENT_PLAYWRIGHT_MODULE is required for browser acceptance")
+        pytest.skip("Run npm ci to enable Chromium acceptance")
     _, root, requests, sessions, probe = managed_lab
     access_application.evidence_format = "ordinary_html"
     access_application.fixed = False
+    access_application.challenge_mode = "challenge"
+    access_application.include_account_link = True
     settings = web_settings(monkeypatch)
     probe = replace(probe, time_budget_seconds=60)
     approval = asdict(
@@ -3240,14 +5728,174 @@ def test_login_case_isolation_browser_e2e(
         login_bootstrap={"enabled": True, "id_trusted": "alice"},
     )
     config["adaptive"].update(enabled=True, max_steps=16, max_requests=16, max_depth=4)
+    from beeagent_module.integrations.beescan import investigation
+
+    live_ai = os.environ.get("BEEAGENT_BS22_LIVE_AI") == "1"
+    profile_name: str | None = None
+
+    if live_ai:
+        from urllib.parse import urlsplit
+
+        from beeagent_module.core.ai_profiles import resolve_ai_profile
+
+        profile_name, selected_profile = resolve_ai_profile(
+            settings,
+            config.get("ai_profile"),
+            require_api_key=True,
+        )
+        ai_hostname = urlsplit(selected_profile["base_url"]).hostname
+        assert ai_hostname, "Active AI profile has no provider hostname"
+        monkeypatch.setenv("NO_PROXY", ai_hostname)
+        monkeypatch.setenv("no_proxy", ai_hostname)
+    else:
+        monkeypatch.setattr(
+            investigation,
+            "_ai",
+            lambda settings, name, facts, *args, **kwargs: (
+                {
+                    "intent": "Ask"
+                    if facts["message"].startswith(
+                        (
+                            "What can BeeScan do?",
+                            "Что умеет BeeScan?",
+                            "What is CSRF?",
+                            "What did the saved discovery observations",
+                        )
+                    )
+                    else "Investigate"
+                }
+                if name == "conversation_intent"
+                else {"answer": "Synthetic Chat response."}
+                if name == "conversation_ask"
+                else {}
+            ),
+        )
+    now = datetime.now(UTC)
+    profile = {
+        "kind": "single_session",
+        "profile_id": "fixture-single-session-profile",
+        "origin": probe.origin,
+        "operator_ids": ["alice"],
+        "valid_from": (now - timedelta(minutes=1)).isoformat(),
+        "expires_at": (now + timedelta(minutes=10)).isoformat(),
+        "authorization_reference": "controlled-session-authorization",
+        "principal_id": "lab-user",
+        "request_budget": 1,
+        "verification_authorization_reference": "controlled-session-verification",
+        "verification_request_budget": 3,
+        "seconds": 60,
+        "read_only": True,
+        "local_lab": True,
+    }
+    settings["beescan"]["access_control"] = {"profiles": [profile]}
     storage = root / "browser-login-storage"
     storage.mkdir(mode=0o700)
     app = build_beeui_app(settings, logging.getLogger("browser-login"), storage)
     service = app.state.beeagent_adapter.beescan
     service.reload_settings = lambda: deepcopy(settings)
     request.addfinalizer(lambda: service.executor.shutdown(wait=True))
+    ask_messages = []
+    original_ask = service.conversations.ask
+
+    def record_ask(state, message, nonce, actor, *, locale=None, append_operator=True):
+        ask_messages.append(message)
+        return original_ask(
+            state,
+            message,
+            nonce,
+            actor,
+            locale=locale,
+            append_operator=append_operator,
+        )
+
+    monkeypatch.setattr(service.conversations, "ask", record_ask)
     actor = {"user_id": "alice", "role": "operator"}
     client, headers = authenticated(app)
+    from beeagent_module.integrations.beescan.review_source import AssessmentSnapshot
+
+    diagnostic_snapshot = AssessmentSnapshot(storage)
+
+    def case_diagnostic(case_id, request_start, request_end):
+        state = service.conversations.read(case_id, actor)
+        view = service.conversations.view(case_id, actor)
+        runs = []
+        for run in state["runs"]:
+            run_id = run["run_id"]
+            try:
+                run_status = diagnostic_snapshot.json(
+                    run_id, "investigation_status.json"
+                )
+            except FileNotFoundError:
+                run_status = {}
+            try:
+                run_intake = diagnostic_snapshot.json(run_id, "web_intake.json").get(
+                    "intake", {}
+                )
+            except FileNotFoundError:
+                run_intake = {}
+            discovery = run_status.get("single_session_discovery", [])
+            runs.append(
+                {
+                    "run_id": run_id,
+                    "status": run_status.get("status"),
+                    "reason": run_status.get("reason"),
+                    "stop_reason": run_status.get("stop_reason"),
+                    "task": run_intake.get("task"),
+                    "target": run_intake.get("target"),
+                    "single_session_discovery": [
+                        {
+                            key: item.get(key)
+                            for key in (
+                                "path",
+                                "query_parameter_names",
+                                "identity_matches_principal",
+                                "private_field_present",
+                                "discovered_private_fields",
+                                "private_object_count",
+                                "owned_private_object_count",
+                                "allowed_candidate_count",
+                                "candidate_provenance_kinds",
+                                "reason_code",
+                            )
+                        }
+                        for item in discovery
+                    ],
+                }
+            )
+        from urllib.parse import parse_qsl, urlsplit
+
+        get_paths = []
+        for method, path in access_application.wire_requests[request_start:request_end]:
+            if method != "GET":
+                continue
+            parsed = urlsplit(path)
+            query = [
+                (key, value if key in {"id", "account_id", "userId"} else "<redacted>")
+                for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+            ]
+            get_paths.append({"path": parsed.path, "query": query})
+        return {
+            "case_id": case_id,
+            "runs": runs,
+            "run_links": [
+                {
+                    "sender": item.get("sender"),
+                    "type": item.get("type"),
+                    "run_id": item.get("source"),
+                    "source_run_id": (item.get("diagnostic") or {}).get(
+                        "source_run_id"
+                    ),
+                }
+                for item in state["messages"]
+                if item.get("type") in {"run", "continuation", "login_outcome"}
+            ],
+            "get_paths": get_paths,
+            "identity_confirmed": view["session_states"]["cookie"],
+            "verification_authority_present": bool(
+                profile.get("verification_authorization_reference")
+                and profile.get("verification_request_budget", 0) > 0
+            ),
+        }
 
     def new_case():
         return service.conversations.execute(
@@ -3256,25 +5904,105 @@ def test_login_case_isolation_browser_e2e(
             actor,
         )["case_id"]
 
-    case_b = new_case()
-    access = execute(
+    no_authority_case = new_case()
+    for key in ("scope", "authority"):
+        cleared = execute(
+            client,
+            headers,
+            {
+                **arguments(service, actor, no_authority_case),
+                "key": key,
+                "value": "",
+            },
+            "beescan_context",
+        )
+        assert cleared.json()["ok"], cleared.text
+    general_question = "What is CSRF? Answer in one short sentence."
+    general_question_requests = list(requests)
+    general_question_response = execute(
         client,
         headers,
         {
-            **arguments(service, actor, case_b),
-            "principal": "",
-            "profile": "",
-            "kind": "credentials",
-            "secret": "",
-            "username": "lab-user",
-            "password": "lab-password",
+            **arguments(service, actor, no_authority_case),
+            "message": general_question,
+            "mode": "standard",
         },
-        "beescan_access",
+        "beescan_send",
     )
-    assert access.json()["ok"], access.text
+    assert general_question_response.json()["ok"], general_question_response.text
+    for _ in range(8):
+        service.executor.submit(lambda: None).result(timeout=90)
+    general_question_state = service.conversations.read(no_authority_case, actor)
+    assert general_question in ask_messages
+    assert not general_question_state["runs"]
+    assert requests == general_question_requests
+    no_authority_requests = list(requests)
+    no_authority_task = (
+        "This synthetic fixture models horizontal privilege escalation on the account page. "
+        "Assess whether /my-account?id=carlos is accessible under single-session "
+        "authorization by authenticated principal wiener."
+    )
+    no_authority_response = execute(
+        client,
+        headers,
+        {
+            **arguments(service, actor, no_authority_case),
+            "message": no_authority_task,
+            "mode": "standard",
+        },
+        "beescan_send",
+    )
+    assert no_authority_response.json()["ok"], no_authority_response.text
+    for _ in range(8):
+        service.executor.submit(lambda: None).result(timeout=90)
+    no_authority_state = service.conversations.read(no_authority_case, actor)
+    no_authority_refusals = [
+        item
+        for item in no_authority_state["messages"]
+        if item.get("sender") == "host" and item.get("type") == "refused"
+    ]
+    assert no_authority_refusals, {
+        "run_count": len(no_authority_state["runs"]),
+        "messages": [
+            {key: item.get(key) for key in ("sender", "type", "diagnostic")}
+            for item in no_authority_state["messages"]
+        ],
+        "target_request_delta": len(requests) - len(no_authority_requests),
+    }
+    no_authority_refusal = no_authority_refusals[-1]
+    assert no_authority_refusal["diagnostic"]["reason_code"] == (
+        "approved_context_required"
+    )
+    assert no_authority_refusal["diagnostic"]["stage"] == "context"
+    assert no_authority_refusal["diagnostic"]["execution_started"] is False
+    assert not no_authority_state["runs"]
+    assert requests == no_authority_requests
+    no_authority_chat_evidence = {
+        "case_id": no_authority_case,
+        "reason_code": no_authority_refusal["diagnostic"]["reason_code"],
+        "stage": no_authority_refusal["diagnostic"]["stage"],
+        "capability": no_authority_refusal["diagnostic"]["capability"],
+        "execution_started": no_authority_refusal["diagnostic"]["execution_started"],
+        "run_count": len(no_authority_state["runs"]),
+        "target_request_delta": len(requests) - len(no_authority_requests),
+    }
+
+    case_b_request_start = len(access_application.wire_requests)
+    case_b = new_case()
+    for key, value in (
+        ("profile", profile["profile_id"]),
+        ("principal", profile["principal_id"]),
+    ):
+        response = execute(
+            client,
+            headers,
+            {**arguments(service, actor, case_b), "key": key, "value": value},
+            "beescan_context",
+        )
+        assert response.json()["ok"], response.text
     objective = (
-        "This lab has a horizontal privilege escalation vulnerability on the user "
-        "account page. To solve the lab, obtain the API key for the user 456."
+        "This synthetic fixture models horizontal privilege escalation on the user account page.\n"
+        "Assess whether the resource for user 456 can be read under single-session authorization."
     )
     sent = execute(
         client,
@@ -3285,11 +6013,187 @@ def test_login_case_isolation_browser_e2e(
     assert sent.json()["ok"], sent.text
     for _ in range(8):
         service.executor.submit(lambda: None).result(timeout=90)
+    guidance = service.conversations.view(case_b, actor)["access_guidance"]
+    assert guidance["status"] == "access_required_login_form_observed", {
+        key: guidance.get(key)
+        for key in ("status", "reason", "login_form_detected", "anonymous_page_type")
+    } | {
+        "context": {
+            key: service.conversations.read(case_b, actor)["context"].get(key)
+            for key in ("profile", "principal")
+        },
+        "configured_profiles": len(settings["beescan"]["access_control"]["profiles"]),
+    }
+    assert case_b in service.conversations.login_forms
+    from beeagent_module.interfaces.ui.conversation import workspace
+
+    layout = workspace(service, {"run_id": case_b}, actor)["layout"][0]
+    access_action = next(
+        item["action"]
+        for item in layout["composer"]["menu"]["items"]
+        if item["id"] == "access"
+    )
+    access = execute(
+        client,
+        headers,
+        {
+            **access_action["args"],
+            "principal": profile["principal_id"],
+            "profile": profile["profile_id"],
+            "kind": "credentials",
+            "secret": "",
+            "username": "lab-user",
+            "password": "lab-password",
+        },
+        "beescan_access",
+    )
+    assert access.json()["ok"], access.text
+    access_data = access.json()["data"]
+    assert access_data.get("continued") is False, {
+        key: access_data.get(key)
+        for key in (
+            "status",
+            "reason",
+            "continued",
+            "login_verification_started",
+            "continuation_reason",
+            "continuation_stage",
+            "continuation_error_code",
+        )
+    }
+    assert access_data.get("login_verification_started") is True
+    for _ in range(8):
+        service.executor.submit(lambda: None).result(timeout=90)
     state_b = service.conversations.read(case_b, actor)
-    assert len(state_b["runs"]) == 2
+    assert len(state_b["runs"]) == 3, {
+        "run_statuses": [
+            (run.get("run_id"), run.get("status"), run.get("reason"))
+            for run in state_b["runs"]
+        ],
+        "message_states": [
+            (
+                message.get("sender"),
+                message.get("type"),
+                message.get("diagnostic", {}).get("status"),
+            )
+            for message in state_b["messages"]
+        ],
+        "access_guidance": {
+            key: service.conversations.view(case_b, actor)["access_guidance"].get(key)
+            for key in (
+                "status",
+                "reason",
+                "login_form_detected",
+                "anonymous_page_type",
+            )
+        },
+    }
     run_b = state_b["runs"][-1]["run_id"]
     assert service.inspect(run_b, actor)["status"] == "CANDIDATE"
+    case_b_request_end = len(access_application.wire_requests)
+    case_b_diagnostic = case_diagnostic(
+        case_b, case_b_request_start, case_b_request_end
+    )
+    explicit_case = new_case()
+    for key, value in (
+        ("profile", profile["profile_id"]),
+        ("principal", profile["principal_id"]),
+    ):
+        service.conversations.execute(
+            "beescan_context",
+            {
+                **arguments(service, actor, explicit_case),
+                "key": key,
+                "value": value,
+            },
+            actor,
+        )
+    explicit = execute(
+        client,
+        headers,
+        {
+            **arguments(service, actor, explicit_case),
+            "task": "Run Discovery within this Case's approved Scope.",
+            "mode": "standard",
+            "confirmation": "INVESTIGATE",
+        },
+        "beescan_investigate",
+    )
+    assert explicit.json()["ok"], explicit.text
+    for _ in range(8):
+        service.executor.submit(lambda: None).result(timeout=90)
+    explicit_state = service.conversations.read(explicit_case, actor)
+    assert len(explicit_state["runs"]) == 1
+    explicit_run = explicit_state["runs"][0]["run_id"]
+    assert service.inspect(explicit_run, actor)["status"] == "PARTIAL"
+    assert explicit_case in service.conversations.login_forms
+    case_a_request_start = len(access_application.wire_requests)
     case_a = new_case()
+    for key, value in (
+        ("profile", profile["profile_id"]),
+        ("principal", profile["principal_id"]),
+    ):
+        service.conversations.execute(
+            "beescan_context",
+            {
+                **arguments(service, actor, case_a),
+                "key": key,
+                "value": value,
+            },
+            actor,
+        )
+    from beeagent_module.interfaces.ui.conversation import workspace
+
+    mode_field = next(
+        field
+        for field in workspace(service, {"run_id": case_a}, actor)["layout"][0][
+            "composer"
+        ]["fields"]
+        if field["name"] == "mode"
+    )
+    assert mode_field["value"] == "standard"
+    assert [item["value"] for item in mode_field["options"]] == [
+        "standard",
+        "deep",
+    ]
+    now = datetime.now(UTC)
+    config["login_bootstrap"]["post_approvals"] = [
+        {
+            "case_id": case_a,
+            "origin": probe.origin,
+            "scope": probe.scope_id,
+            "authority": probe.mission_id,
+            "operator_ids": [actor["user_id"]],
+            "method": "POST",
+            "action": "/session",
+            "identity_paths": ["/account"],
+            "valid_from": (now - timedelta(minutes=1)).isoformat(),
+            "expires_at": (now + timedelta(minutes=10)).isoformat(),
+            "request_budget": 3,
+        }
+    ]
+    for index in range(60):
+        response = execute(
+            client,
+            headers,
+            {
+                **arguments(service, actor, case_a),
+                "message": (
+                    "What can BeeScan do? Archived synthetic conversation "
+                    f"message {index:02d}"
+                ),
+                "mode": "standard",
+            },
+            "beescan_send",
+        )
+        assert response.json()["ok"], response.text
+        service.executor.submit(lambda: None).result(timeout=90)
+    archived_view = service.conversations.view(case_a, actor, offset=0)
+    assert archived_view["message_count"] > 100
+    assert any(
+        "Archived synthetic conversation message" in item["text"]
+        for item in archived_view["messages"]
+    ), archived_view["messages"]
     if os.environ.get("BEEAGENT_TEST_DELETE_TREE") == "1":
         access = execute(
             client,
@@ -3372,10 +6276,40 @@ def test_login_case_isolation_browser_e2e(
         assert client.get("/beescan", params={"run_id": case_a}).status_code != 200
         return
 
+    completion_gate = {"armed": False, "active": False}
+    completion_release = threading.Event()
+    original_finish = service.conversations.finish
+
+    def delay_completion(invocation):
+        if completion_gate["armed"]:
+            completion_gate["armed"] = False
+            completion_gate["active"] = True
+            try:
+                completion_release.wait()
+            finally:
+                completion_gate["active"] = False
+        return original_finish(invocation)
+
+    service.conversations.finish = delay_completion
+
+    @app.post("/api/beescan/test-arm-completion")
+    async def arm_completion():
+        completion_release.clear()
+        completion_gate["armed"] = True
+        return {"ok": True}
+
+    @app.post("/api/beescan/test-release-completion")
+    async def release_completion():
+        completion_release.set()
+        return {"ok": True}
+
     @app.get("/api/beescan/test-state")
     async def test_state():
         state = service.conversations.read(case_a, actor)
         view = service.conversations.view(case_a, actor)
+        from beeagent_module.interfaces.ui.conversation import presentation
+
+        projected = presentation(view, "ru")
         return {
             "requests": len(requests),
             "posts": requests.count(("POST", "/session")),
@@ -3384,6 +6318,21 @@ def test_login_case_isolation_browser_e2e(
             "cookie": view["session_states"]["cookie"],
             "processing": view["processing"],
             "status": view["status"],
+            "message_offset": view["message_offset"],
+            "message_count": view["message_count"],
+            "presentation_complete": projected["complete"],
+            "completion_delayed": completion_gate["active"],
+            "execution_states": [
+                {
+                    "status": item.get("execution", {}).get("status"),
+                    "progress": item.get("execution", {}).get("progress"),
+                }
+                for item in projected["messages"]
+                if item.get("kind") == "execution"
+            ],
+            "visible_messages": [
+                item.get("text", "") for item in projected["messages"]
+            ],
         }
 
     app.router.routes.insert(0, app.router.routes.pop())
@@ -3399,28 +6348,159 @@ def test_login_case_isolation_browser_e2e(
             time.sleep(0.05)
         assert server.started
         driver = Path(__file__).with_name("beescan_browser_acceptance.js")
+        target_posts_before_browser = requests.count(("POST", "/session"))
         result = subprocess.run(
             ["node", str(driver), module, case_a, case_b, run_b, str(result_path)],
             text=True,
             capture_output=True,
             timeout=120,
         )
-        assert result.returncode == 0, result.stderr[-8000:]
+        if result.returncode:
+            case_a_diagnostic = case_diagnostic(
+                case_a, case_a_request_start, len(access_application.wire_requests)
+            )
+            raise AssertionError(
+                "Browser E2E failed; sanitized Case A/B comparison: "
+                + json.dumps(
+                    {"case_a": case_a_diagnostic, "case_b": case_b_diagnostic},
+                    sort_keys=True,
+                )
+                + "\n"
+                + result.stderr[-4000:]
+            )
         evidence = json.loads(result_path.read_text())
+        case_a_diagnostic = case_diagnostic(
+            case_a, case_a_request_start, len(access_application.wire_requests)
+        )
+        print(
+            "BS22_CASE_DIAGNOSTICS "
+            + json.dumps(
+                {"case_a": case_a_diagnostic, "case_b": case_b_diagnostic},
+                sort_keys=True,
+            )
+        )
+        evidence["ai_execution"] = "configured_profile" if live_ai else "test_stub"
+        evidence["no_authority_chat"] = no_authority_chat_evidence
+        if os.environ.get("BEEAGENT_LIFECYCLE_HISTORY_ONLY") == "1":
+            assert evidence["exceptions"] == []
+            assert evidence["lifecycle_history"]["case_id"] == case_a
+            assert evidence["lifecycle_history"]["login_post_delta"] == 1
+            assert evidence["lifecycle_history"]["terminal_status"] == "PARTIAL"
+            assert evidence["lifecycle_history"]["completion_delay_observed"] is True
+            assert evidence["lifecycle_history"]["archived_message_indexes"] == list(
+                range(60)
+            )
+            assert evidence["lifecycle_history"]["history_ids_unique"] is True
+            assert evidence["lifecycle_history"]["reload_kept_case"] is True
+            assert evidence["lifecycle_history"]["final_message_visible"] is True
+            assert evidence["lifecycle_history"]["secrets_redacted_from_html"] is True
+            assert sessions and all(
+                session.closed
+                and session.evidence["cleanup_verified"]
+                and session.evidence["enforcement_verified"]
+                for session in sessions
+            )
+            assert all(
+                secret not in result_path.read_text()
+                for secret in (
+                    "lab-password",
+                    "sid=controlled",
+                    "controlled-single-session-token",
+                )
+            )
+            assert all(
+                b"lab-password" not in path.read_bytes()
+                and b"sid=controlled" not in path.read_bytes()
+                and b"controlled-single-session-token" not in path.read_bytes()
+                for path in storage.rglob("*")
+                if path.is_file()
+            )
+            return
+        if live_ai:
+            assert profile_name is not None, "Live AI profile was not resolved"
+            evidence["ai_profile"] = profile_name
+        if os.environ.get("BEEAGENT_DISCOVERY_ONLY") == "1":
+            state_a = service.conversations.read(case_a, actor)
+            assert evidence["case_a"] == case_a
+            assert len(state_a["runs"]) == 1
+            discovery_run = state_a["runs"][0]["run_id"]
+            assert evidence["discovery_run"] == discovery_run
+            assert service.inspect(discovery_run, actor)["status"] == "PARTIAL"
+            assert evidence["pagination"]["message_count"] > 8
+            assert (
+                evidence["pagination"]["requests_after"]
+                == evidence["pagination"]["requests_before"]
+            )
+            assert (
+                evidence["pagination"]["runs_after"]
+                == evidence["pagination"]["runs_before"]
+            )
+            assert evidence["pagination"]["reload_preserved_earlier_page"] is True
+            assert evidence["live_network_rows"] > 0
+            assert evidence["chat_hint_posts"] == [
+                "Run Discovery within this Case's approved Scope.",
+                "Check finding",
+            ]
+            assert (
+                evidence["readonly_review"]["runs_after"]
+                == evidence["readonly_review"]["runs_before"]
+            )
+            assert (
+                evidence["readonly_review"]["target_requests_after"]
+                == evidence["readonly_review"]["target_requests_before"]
+            )
+            assert requests.count(("POST", "/session")) == target_posts_before_browser
+            assert evidence["exceptions"] == []
+            assert all(Path(path).is_file() for path in evidence["screenshots"])
+            _, snapshot = load_case(storage, discovery_run)
+            snapshot.verify()
+            assert all(
+                secret not in result_path.read_text()
+                for secret in (
+                    "lab-password",
+                    "sid=controlled",
+                    "controlled-single-session-token",
+                )
+            )
+            print(json.dumps({"browser_evidence": str(result_path)}))
+            return
         assert evidence["case_a"] == case_a and evidence["case_b"] == case_b
         assert evidence["exceptions"] == []
-        assert evidence["child_live"]["run_id"] == evidence["run_a"]
-        assert "run:" + evidence["run_a"] in evidence["child_live"]["node_ids"]
-        assert (root / "browser-acceptance.child-running.png").is_file()
-        assert (root / "browser-acceptance.live.png").is_file()
-        assert (root / "browser-acceptance.restored.png").is_file()
-        state_a = service.conversations.read(case_a, actor)
-        assert len(state_a["runs"]) == 2
+        assert evidence["initial_nodes"] == 0 and evidence["initial_edges"] == 0
+        assert evidence["authenticated_graph"]["run_id"] == evidence["run_a"]
+        assert evidence["authenticated_graph"]["node_ids"]
+        assert all(
+            item.startswith("entity:")
+            for item in evidence["authenticated_graph"]["node_ids"]
+        )
+        assert all(
+            item.startswith("entity:") for item in evidence["case_a_view"]["node_ids"]
+        )
+        assert len(set(evidence["case_a_view"]["node_ids"])) == len(
+            evidence["case_a_view"]["node_ids"]
+        )
+        assert evidence["case_a_view"]["labels"].count("/account") == 1
+        assert evidence["inspector"]["response_status"] == 200
+        assert evidence["inspector"]["request_count"] >= 1
         assert (
-            service.inspect(state_a["runs"][-1]["run_id"], actor)["status"]
+            evidence["graph_interactions"]["target_requests_before"]
+            == evidence["graph_interactions"]["target_requests_after"]
+        )
+        assert evidence["viewport_checks"]["desktop_compact"]["viewport"] == 1440
+        assert evidence["viewport_checks"]["mobile_compact"]["viewport"] == 390
+        assert evidence["viewport_checks"]["mobile_expanded"]["viewport"] == 390
+        assert all(Path(path).is_file() for path in evidence["screenshots"])
+        state_a = service.conversations.read(case_a, actor)
+        assert len(state_a["runs"]) >= 2
+        assert (
+            service.inspect(evidence["final_run_ids"][-1], actor)["status"]
             == "CANDIDATE"
         )
         assert requests.count(("POST", "/session")) == 2
+        assert (
+            "What did the saved discovery observations say about /account?"
+            in ask_messages
+        )
         assert sessions and all(
             session.closed
             and session.evidence["cleanup_verified"]
@@ -3452,6 +6532,7 @@ def test_login_case_isolation_browser_e2e(
         )
         print(json.dumps({"browser_evidence": str(result_path)}))
     finally:
+        completion_release.set()
         service.executor.shutdown(wait=True)
         server.should_exit = True
         thread.join(timeout=10)
@@ -3465,17 +6546,31 @@ def test_case_header_browser_acceptance(tmp_path, monkeypatch):
     import uvicorn
     from fastapi import Request
 
+    from beeagent_module.integrations.beescan import web as beescan_web
     from beeagent_module.integrations.beescan.web import _sign
 
-    module = os.environ.get("BEEAGENT_PLAYWRIGHT_MODULE")
+    module = _playwright_core_module()
     if not module:
-        pytest.skip("BEEAGENT_PLAYWRIGHT_MODULE is required for browser acceptance")
+        pytest.skip("Run npm ci to enable Chromium acceptance")
     settings = web_settings(monkeypatch)
     storage = tmp_path / "case-header-storage"
     storage.mkdir(mode=0o700)
     app = build_beeui_app(settings, logging.getLogger("case-header"), storage)
     service = app.state.beeagent_adapter.beescan
     service.reload_settings = lambda: deepcopy(settings)
+    from beeagent_module.integrations.beescan import investigation
+
+    monkeypatch.setattr(
+        investigation,
+        "_ai",
+        lambda settings, name, facts, *args, **kwargs: (
+            {"intent": "Ask"}
+            if name == "conversation_intent"
+            else {"answer": "Синтетическая проверка заголовка."}
+            if name == "conversation_ask"
+            else {}
+        ),
+    )
     actor = {"user_id": "alice", "role": "operator"}
 
     @app.post("/api/beescan/__case_header_diagnostic")
@@ -3506,6 +6601,14 @@ def test_case_header_browser_acceptance(tmp_path, monkeypatch):
     case_b = service.conversations.create(
         {"nonce": service.nonce(actor)}, actor, initial_action="beescan_attach"
     )["case_id"]
+    assert (
+        service.manage(
+            "beescan_rename",
+            {"case_id": case_b, "title": "Проверка IDOR"},
+            actor,
+        )["case_id"]
+        == case_b
+    )
 
     def add_terminal_history(case, index, command="pwd"):
         with service.conversations.lock(case, actor):
@@ -3603,6 +6706,19 @@ def test_case_header_browser_acceptance(tmp_path, monkeypatch):
     delete_upload = service.conversations.read(delete_case, actor)["attachments"][0][
         "storage_run"
     ]
+    current_time = time.time()
+    original_time = beescan_web.time.time
+    try:
+        beescan_web.time.time = lambda: current_time - 601
+        expired_new_case_nonce = service.nonce(actor)
+    finally:
+        beescan_web.time.time = original_time
+    try:
+        service._run_id(actor, expired_new_case_nonce)
+    except PermissionError as error:
+        assert str(error) == "web_nonce_refused"
+    else:
+        raise AssertionError("The signed new Case nonce must be expired")
     from types import SimpleNamespace
 
     from beeagent_module.integrations.beescan.case_state import digest
@@ -3666,6 +6782,7 @@ def test_case_header_browser_acceptance(tmp_path, monkeypatch):
                 f"http://127.0.0.1:{port}",
                 delete_case,
                 delete_upload,
+                expired_new_case_nonce,
             ],
             text=True,
             capture_output=True,
@@ -3682,10 +6799,11 @@ def test_case_header_browser_acceptance(tmp_path, monkeypatch):
 
 def test_managed_terminal_browser_acceptance(tmp_path, monkeypatch):
     import uvicorn
+    from fastapi import Request
 
-    module = os.environ.get("BEEAGENT_PLAYWRIGHT_MODULE")
+    module = _playwright_core_module()
     if not module:
-        pytest.skip("BEEAGENT_PLAYWRIGHT_MODULE is required for browser acceptance")
+        pytest.skip("Run npm ci to enable Chromium acceptance")
     settings = web_settings(monkeypatch)
     storage = tmp_path / "terminal-browser-storage"
     storage.mkdir(mode=0o700)
@@ -3724,6 +6842,41 @@ def test_managed_terminal_browser_acceptance(tmp_path, monkeypatch):
     login_case = new_case()
     for _ in range(64):
         new_case()
+
+    @app.post("/api/beescan/__test_login_refusal")
+    async def test_login_refusal(request: Request):
+        payload = await request.json()
+        case_id = payload.get("case_id") if type(payload) is dict else None
+        if type(case_id) is not str:
+            return {"ok": False}
+        with service.conversations.lock(case_id, actor):
+            state = service.conversations.read(case_id, actor)
+            service.conversations.append(
+                state,
+                "message",
+                {
+                    "id": "login-refused",
+                    "sender": "host",
+                    "text": "Login diagnostic refused.",
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "type": "login_outcome",
+                    "source": "login-run",
+                    "diagnostic": {
+                        "login_outcome": {
+                            "status": "login_session_unconfirmed",
+                            "source_run_id": "login-run",
+                            "run_id": None,
+                            "reason": "anonymous_access_unconfirmed",
+                            "session_reason": None,
+                            "post_performed": True,
+                        }
+                    },
+                },
+                service.conversations.nonce(actor, case_id, state["revision"]),
+                actor,
+            )
+        return {"ok": True, "revision": state["revision"]}
+
     listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     listener.bind(("127.0.0.1", 0))
     listener.listen()

@@ -7,6 +7,8 @@ import time
 from copy import deepcopy
 from dataclasses import asdict
 from datetime import UTC, datetime
+from html.parser import HTMLParser
+from urllib.parse import urlsplit
 
 from beeagent_module.integrations.beescan.case_state import digest, save_case
 from beeagent_module.integrations.beescan.detection import _persist
@@ -69,6 +71,68 @@ def _field(body, selector):
     ):
         return None
     return value
+
+
+def _observed_api_key(body, media):
+    """Return one narrowly observed PortSwigger API key, without retaining HTML."""
+    if media in {"text/html", "application/xhtml+xml"} and type(body) is str:
+
+        class PrivateFieldValues(HTMLParser):
+            def __init__(self):
+                super().__init__(convert_charrefs=True)
+                self.blocks = []
+                self.stack = []
+
+            def handle_starttag(self, tag, attrs):
+                if (
+                    tag
+                    in {
+                        "div",
+                        "main",
+                        "section",
+                        "article",
+                        "aside",
+                        "p",
+                    }
+                    and len(self.stack) < 16
+                ):
+                    block = {"tag": tag, "parts": [], "size": 0}
+                    self.stack.append(block)
+
+            def handle_data(self, data):
+                for block in self.stack:
+                    if block["size"] < 2048:
+                        part = data[: 2048 - block["size"]]
+                        block["parts"].append(part)
+                        block["size"] += len(part)
+
+            def handle_endtag(self, tag):
+                for index in range(len(self.stack) - 1, -1, -1):
+                    if self.stack[index]["tag"] == tag:
+                        block = self.stack.pop(index)
+                        self.blocks.append(" ".join("".join(block["parts"]).split()))
+                        break
+
+        parser = PrivateFieldValues()
+        parser.feed(body)
+        parser.close()
+        values = [
+            match.group(1)
+            for block in parser.blocks
+            if (
+                match := re.fullmatch(
+                    r"Your API Key is:\s*([A-Za-z0-9_.-]{1,256})",
+                    block,
+                    re.IGNORECASE,
+                )
+            )
+        ]
+        values = list(dict.fromkeys(values))
+        return values[0] if len(values) == 1 else None
+    if type(body) is dict and type(body.get("api_key")) is str:
+        value = body["api_key"]
+        return value if re.fullmatch(r"[A-Za-z0-9_.-]{1,256}", value) else None
+    return None
 
 
 def profiles(settings):
@@ -417,6 +481,26 @@ def select_profile(settings, profile_id, actor, origin):
     return profile, credentials
 
 
+def eligible_single_session_profiles(settings, actor, origin, principal_id=None):
+    matches = []
+    for profile_id, profile in profiles(settings).items():
+        if (
+            profile.get("kind") != "single_session"
+            or "verification_authorization_reference" not in profile
+            or profile.get("verification_request_budget") != 3
+            or principal_id is not None
+            and profile.get("principal_id") != principal_id
+        ):
+            continue
+        try:
+            selected, credentials = select_profile(settings, profile_id, actor, origin)
+        except PermissionError:
+            continue
+        if selected == profile and not credentials:
+            matches.append(profile_id)
+    return matches
+
+
 def available_test_profiles(settings, actor, origin):
     if not origin:
         return []
@@ -558,6 +642,9 @@ def execute_single_session_access(
         transport, artifacts=api, assessment_run_id=execution_case_id, seconds=seconds
     )
     evidence, count, exact, failure, failure_stage = [], 0, True, None, None
+    http_records = []
+    observed_foreign_api_key = None
+    observed_foreign_principal_id = None
 
     def authorize():
         from beeagent_module.integrations.beescan.web import _read_owned
@@ -745,6 +832,22 @@ def execute_single_session_access(
                         for field in binding["private_fields"]
                     )
                 )
+            if (
+                slot == "foreign"
+                and complete
+                and not denied
+                and authenticated
+                and object_bound
+                and foreign_bound
+                and owner_bound
+                and private_match
+            ):
+                observed_foreign_api_key = _observed_api_key(
+                    document if isinstance(document, dict) else body,
+                    capture.get("content_type"),
+                )
+                if type(expected_owner) is str and 1 <= len(expected_owner) <= 128:
+                    observed_foreign_principal_id = expected_owner
             request_sha256 = digest([intent.identity, slot, path, count])
             response_sha256 = hashlib.sha256(raw).hexdigest()
             request_id = "ssr-" + request_sha256[:48]
@@ -769,6 +872,19 @@ def execute_single_session_access(
             )
             _persist(api, ref + ".json", _plain(item))
             evidence.append(item)
+            safe_path = urlsplit(path).path
+            if safe_path.startswith("/") and not any(
+                ord(character) < 32 for character in safe_path
+            ):
+                http_records.append(
+                    {
+                        "method": "GET",
+                        "path": safe_path[:512],
+                        "status_code": capture["status_code"],
+                        "evidence_ref": ref,
+                        "observed_at": item.captured_at.isoformat(),
+                    }
+                )
     except PermissionError:
         failure = "REFUSED"
     except OSError, ValueError:
@@ -806,6 +922,7 @@ def execute_single_session_access(
             "action_id": action_id,
             "failure_stage": failure_stage if failure else None,
             "source_sha256": source_sha256,
+            "http_records": http_records[:3],
         },
     )
     _persist(
@@ -850,6 +967,30 @@ def execute_single_session_access(
             "evidence_refs": list(result.evidence_refs),
         },
     )
+    conversation_binding = getattr(invocation, "conversation_binding", None)
+    if conversation_binding is None:
+        conversation_binding = service.conversations.pending.get(invocation.run_id)
+    if (
+        result.status == "CANDIDATE"
+        and len(result.findings) == 1
+        and observed_foreign_api_key is not None
+        and observed_foreign_principal_id is not None
+        and conversation_binding
+    ):
+        case_id, _context, actor = conversation_binding[:3]
+        service.conversations.stage_idor_result(
+            case_id=case_id,
+            parent_run_id=invocation.run_id,
+            run_id=execution_case_id,
+            finding_id=result.findings[0].finding_id,
+            actor=actor,
+            principal_id=profile["principal_id"],
+            profile_id=profile["profile_id"],
+            profile_sha256=digest(profile),
+            origin=profile["origin"],
+            display_principal=observed_foreign_principal_id,
+            value=observed_foreign_api_key,
+        )
     invocation.observe_execution(
         execution_case_id,
         "verification",
@@ -1162,6 +1303,27 @@ def load_single_session_case(state, snapshot, case_id):
             or lifecycle.get("assessment_run_id") != case_id
         ):
             raise ValueError("single_session_checkpoint_changed")
+        http_records = record.get("http_records", [])
+        if (
+            type(http_records) is not list
+            or len(http_records) > 3
+            or any(
+                type(item) is not dict
+                or set(item)
+                != {"method", "path", "status_code", "evidence_ref", "observed_at"}
+                or item["method"] != "GET"
+                or type(item["path"]) is not str
+                or not item["path"].startswith("/")
+                or "?" in item["path"]
+                or "#" in item["path"]
+                or type(item["status_code"]) is not int
+                or not 100 <= item["status_code"] <= 599
+                or item["evidence_ref"] not in state["evidence_refs"]
+                or type(item["observed_at"]) is not str
+                for item in http_records
+            )
+        ):
+            raise ValueError("single_session_http_records_changed")
         for ref in state["evidence_refs"]:
             snapshot.json(case_id, ref + ".json")
         snapshot.verify()

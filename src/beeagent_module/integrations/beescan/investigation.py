@@ -16,7 +16,7 @@ from ipaddress import ip_address, ip_network
 from pathlib import Path
 from types import ModuleType
 from typing import Any
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urlsplit
 
 import yaml
 
@@ -346,7 +346,7 @@ def _prompt(settings, name, facts):
         prompt["system"]
         + "\n"
         + prompt["user"].replace(
-            "{facts_json}", json.dumps(facts, ensure_ascii=True, sort_keys=True)
+            "{facts_json}", json.dumps(facts, ensure_ascii=False, sort_keys=True)
         )
     )
     if len(result) > settings["beescan"]["investigation"]["input_chars_max"]:
@@ -354,17 +354,70 @@ def _prompt(settings, name, facts):
     return result
 
 
-def _ai(settings, name, facts, schema, logger, *, deadline=None, on_call=None):
+def _ai(
+    settings,
+    name,
+    facts,
+    schema,
+    logger,
+    *,
+    deadline=None,
+    on_call=None,
+    diagnostic_sink=None,
+):
     config = settings["beescan"]["investigation"]
-    profile = named_ai_profile(settings)
+    if isinstance(diagnostic_sink, dict):
+        diagnostic_sink.clear()
+        diagnostic_sink.update(
+            category="runtime_dependency_unavailable",
+            reason_code="runtime_dependency_unavailable",
+            http_status=None,
+        )
+    try:
+        profile = named_ai_profile(settings)
+    except ValueError as exc:
+        code = str(exc)
+        if code == "investigation_ai_key_missing":
+            category, reason = "missing_ai_credential", "credential_missing"
+        else:
+            category, reason = "invalid_profile", "profile_invalid"
+        if isinstance(diagnostic_sink, dict):
+            diagnostic_sink.update(category=category, reason_code=reason)
+        raise
+    except ImportError:
+        if isinstance(diagnostic_sink, dict):
+            diagnostic_sink.update(
+                category="runtime_dependency_unavailable",
+                reason_code="runtime_dependency_unavailable",
+            )
+        raise
     private_logger = logging.Logger("beescan.ai.private")
     private_logger.addHandler(logging.NullHandler())
     timeout = config["timeout_seconds"]
     if deadline is not None:
         timeout = min(timeout, deadline - time.monotonic())
         if timeout <= 0:
+            if isinstance(diagnostic_sink, dict):
+                diagnostic_sink.update(
+                    category="timeout", reason_code="deadline_expired"
+                )
             raise TimeoutError("investigation_deadline")
-    prompt = _prompt(settings, name, facts)
+    try:
+        prompt = _prompt(settings, name, facts)
+    except ImportError:
+        if isinstance(diagnostic_sink, dict):
+            diagnostic_sink.update(
+                category="runtime_dependency_unavailable",
+                reason_code="runtime_dependency_unavailable",
+            )
+        raise
+    except OSError, KeyError, TypeError, ValueError, yaml.YAMLError:
+        if isinstance(diagnostic_sink, dict):
+            diagnostic_sink.update(
+                category="prompt_validation_failure",
+                reason_code="prompt_invalid",
+            )
+        raise
     if on_call is not None:
         on_call()
     diagnostics = {}
@@ -393,6 +446,19 @@ def _ai(settings, name, facts, schema, logger, *, deadline=None, on_call=None):
         ),
         diagnostics=diagnostics,
     )
+    if isinstance(diagnostic_sink, dict):
+        category = diagnostics.get(
+            "category", "success" if raw else "invalid_json_schema"
+        )
+        reason_code = diagnostics.get("reason_code", "invalid_response")
+        if category == "configuration":
+            category, reason_code = "invalid_profile", "profile_invalid"
+        diagnostic_sink.clear()
+        diagnostic_sink.update(
+            category=category,
+            reason_code=reason_code,
+            http_status=diagnostics.get("http_status"),
+        )
     if type(raw) is not str or not 1 <= len(raw) <= config["output_chars_max"]:
         category = diagnostics.get("category", "unavailable")
         logger.warning(
@@ -401,7 +467,16 @@ def _ai(settings, name, facts, schema, logger, *, deadline=None, on_call=None):
             diagnostics.get("http_status"),
         )
         raise ValueError("investigation_ai_" + category)
-    return _json(raw)
+    try:
+        return _json(raw)
+    except ValueError:
+        if isinstance(diagnostic_sink, dict):
+            diagnostic_sink.update(
+                category="invalid_json_schema",
+                reason_code="schema_rejected",
+                http_status=diagnostics.get("http_status"),
+            )
+        raise
 
 
 def classify_task(settings, task, logger, *, deadline=None):
@@ -1244,9 +1319,15 @@ def _publish_investigation_result(
 
 
 _EXPLICIT_TASK_IDENTIFIER_RE = re.compile(
-    r"(?i)\bfor\s+(?:the\s+)?(?:user|account)(?:\s+id)?\s+"
-    r"([A-Za-z0-9_.-]{1,128})\b"
-    r"|\b(?:user|account)\s+id\s+([A-Za-z0-9_.-]{1,128})\b"
+    r"(?iu)(?<![A-Za-zА-Яа-я0-9_])"
+    r"(?:for\s+(?:the\s+)?(?:user|account)(?:\s+id)?"
+    r"|(?:user|account)\s+id"
+    r"|user|account"
+    r"|пользовател(?:ь|я|ю)"
+    r"|уч[её]тн(?:ую\s+запись|ой\s+записи)"
+    r"|аккаунт(?:а|у)?)"
+    r"(?:\s+|[:#]\s*)(?P<identifier>[A-Za-z0-9_.-]{1,128})"
+    r"(?![A-Za-z0-9_.-])"
 )
 _TASK_IDENTIFIER_STOPWORDS = frozenset(
     {
@@ -1266,15 +1347,54 @@ _TASK_IDENTIFIER_STOPWORDS = frozenset(
 )
 
 
-def _explicit_task_identifiers(task, principal_id):
+def _explicit_task_identifiers(
+    task, principal_id, endpoint_path=None, parameter_name=None, target_origin=None
+):
     candidates = set()
-    for first, second in _EXPLICIT_TASK_IDENTIFIER_RE.findall(task):
-        value = first or second
+    for match in _EXPLICIT_TASK_IDENTIFIER_RE.finditer(task):
+        value = match.group("identifier").rstrip(".")
+        if not value:
+            continue
         if value.casefold() in _TASK_IDENTIFIER_STOPWORDS:
             continue
         if value == principal_id:
             continue
         candidates.add(value)
+    if endpoint_path is not None and parameter_name is not None:
+        for match in re.finditer(
+            r"(?<![A-Za-z0-9_./:-])(?:(?P<scheme>https?)://"
+            r"(?P<authority>[^/\s?#]+))?"
+            r"(?P<path>/[A-Za-z0-9_./~-]{1,256})\?"
+            r"(?P<query>[A-Za-z0-9_.~%=&-]{1,512})",
+            task,
+        ):
+            if match.group("authority") is not None:
+                parsed_origin = urlsplit(
+                    f"{match.group('scheme')}://{match.group('authority')}"
+                )
+                if (
+                    target_origin is None
+                    or f"{parsed_origin.scheme}://{parsed_origin.netloc}"
+                    != target_origin
+                ):
+                    continue
+            if match.group("path") != endpoint_path:
+                continue
+            query = match.group("query").removesuffix(".")
+            try:
+                pairs = parse_qsl(query, strict_parsing=True, keep_blank_values=True)
+            except ValueError:
+                continue
+            if len(pairs) != 1:
+                continue
+            name, value = pairs[0]
+            if (
+                name == parameter_name
+                and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", value)
+                and value != principal_id
+                and query == urlencode([(name, value)])
+            ):
+                candidates.add(value)
     return candidates
 
 
@@ -1415,9 +1535,11 @@ def execute_investigation(
     discovery_egress_runs = []
     verification_entries = {}
     single_session_objects = []
+    single_session_foreign_records = []
     single_session_sources = {}
     single_session_bindings = {}
     single_session_identity = False
+    single_session_preference = None
     prior_case_metrics = {}
     prior_active_count = 0
     assessment_state = None
@@ -2184,10 +2306,16 @@ def execute_investigation(
                     raise TimeoutError("investigation_deadline") from None
                 raise
             if decision.family is None:
+                reason = decision.reason
+                if (
+                    reason == "eligible_single_session_resource_missing"
+                    and single_session_profile is not None
+                ):
+                    reason = "insufficient_evidence"
                 status.update(
-                    reason=decision.reason,
-                    stop_reason=decision.reason,
-                    verification_reason=decision.reason,
+                    reason=reason,
+                    stop_reason=reason,
+                    verification_reason=reason,
                 )
                 return
             if decision.family == "information_disclosure":
@@ -2210,7 +2338,14 @@ def execute_investigation(
                     for source_ref in {
                         decision.source.own.source_ref,
                         single_session_bindings.get("identity", {}).get("source_ref"),
+                        (
+                            decision.source.foreign.provenance_ref
+                            if decision.source.foreign.provenance_kind
+                            == "authenticated_http"
+                            else None
+                        ),
                     }
+                    if source_ref is not None
                 )
                 if None in bindings:
                     raise PermissionError("single_session_source_unavailable")
@@ -2375,7 +2510,7 @@ def execute_investigation(
                         decision.family,
                         decision.action_id,
                         result_status,
-                        refs,
+                        tuple(sorted(set(refs))),
                         tuple(f["finding_id"] for f in findings),
                     )
                 )
@@ -2623,10 +2758,15 @@ def execute_investigation(
         nonlocal intent, general_case, session, sensitive, ai_calls, ai_profile
         nonlocal assessment_state, assessment_findings, candidate_target
         nonlocal single_session_identity
+        nonlocal single_session_preference
         import importlib
 
         from beescan.capabilities.catalog import Capability, ToolCatalog, ToolDefinition
         from beescan.domain.access_control import read_only_resource
+        from beescan.domain.access_discovery import (
+            DiscoveredObject,
+            ForeignCandidate,
+        )
         from beescan.domain.debug_disclosure import TransientText
 
         from beeagent_module.integrations.beescan.case_state import digest
@@ -2645,6 +2785,13 @@ def execute_investigation(
             raise PermissionError("investigation_not_approved")
         if current_policy.transport is None:
             raise PermissionError("investigation_not_approved")
+        single_session_profile = (
+            web_invocation.profile
+            if web_invocation is not None
+            and web_invocation.profile
+            and web_invocation.profile.get("kind") == "single_session"
+            else None
+        )
 
         def next_action(decision):
             if decision.resource is None:
@@ -2656,6 +2803,62 @@ def execute_investigation(
                 + decision.reason
                 + ")."
             )
+
+        def account_resource_score(resource):
+            parsed = urlsplit(resource.relative_url)
+            query_names = [key for key, _ in parse_qsl(parsed.query)]
+            names = [parsed.path, *query_names]
+            words = set()
+            for value in names:
+                value = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", value)
+                words.update(
+                    word[:-1] if word.endswith("s") and len(word) > 3 else word
+                    for word in re.findall(r"[a-z0-9]+", value.lower())
+                )
+            score = 0
+            if resource.relation == "authentication":
+                score += 8
+            if words & {
+                "account",
+                "auth",
+                "identity",
+                "user",
+                "profile",
+                "owner",
+                "member",
+                "role",
+                "permission",
+                "session",
+                "tenant",
+            }:
+                score += 5
+            if words & {
+                "relation",
+                "related",
+                "object",
+                "record",
+                "resource",
+                "workspace",
+                "case",
+                "item",
+            }:
+                score += 3
+            if words & {"account", "identity", "profile", "user"} and any(
+                name.lower() in {"id", "account_id", "user_id", "principal_id"}
+                for name in query_names
+            ):
+                score += 5
+            path_words = set(re.findall(r"[a-z0-9]+", parsed.path.lower()))
+            path_words = {
+                word[:-1] if word.endswith("s") and len(word) > 3 else word
+                for word in path_words
+            }
+            if any(
+                name.lower().endswith("_ref") and name.lower()[:-4] in path_words
+                for name in query_names
+            ):
+                score += 2
+            return score
 
         api_domain = importlib.import_module("beescan.domain.general_investigation")
         api_file = getattr(api_domain, "__file__", None)
@@ -2781,20 +2984,25 @@ def execute_investigation(
             and binding.get("run_id") == run_id
             and binding.get("expires", 0) > time.monotonic()
         )
-        authenticated_session = bool(
+        if credentials_available:
+            skipped_resources[:] = [
+                item
+                for item in skipped_resources
+                if item["reason"] != "redirect_followed"
+            ]
+        session_credential_present = bool(
             web_invocation is not None
             and conversation_binding
             and any(kind in conversation_binding[1] for kind in ("bearer", "cookie"))
         )
+        authenticated_session = False
         login_navigation = bool(
             web_invocation is not None and multifamily and not authenticated_session
         )
         status["login_lifecycle"] = {
             "credentials": "available" if credentials_available else "unavailable",
             "binding": "matched" if credentials_available else "mismatched",
-            "authenticated_session": "available"
-            if authenticated_session
-            else "unavailable",
+            "authenticated_session": "unavailable",
             "authentication_navigation": "selected"
             if login_navigation
             else "not_selected",
@@ -2803,6 +3011,79 @@ def execute_investigation(
             web_invocation.observe_execution(
                 run_id, "discovery", "RUNNING", provider="host-web-capture"
             )
+        observed_login_resources = set()
+
+        def excluded_resources():
+            return tuple(
+                sorted(
+                    {
+                        *(item["relative_url"] for item in skipped_resources),
+                        *observed_login_resources,
+                    }
+                )
+            )
+
+        rediscovery_path = None
+        if (
+            credentials_available
+            and web_invocation is not None
+            and conversation_binding
+        ):
+            previous_form = web_invocation.service.conversations.login_forms.get(
+                conversation_binding[0]
+            )
+            if (
+                previous_form
+                and previous_form.get("operator") == conversation_binding[2]["user_id"]
+                and (
+                    previous_form.get("origin"),
+                    previous_form.get("scope"),
+                    previous_form.get("authority"),
+                )
+                == tuple(
+                    conversation_binding[1].get(key)
+                    for key in ("target", "scope", "authority")
+                )
+            ):
+                previous_run = web_invocation.service.inspect(
+                    previous_form["discovery_run"], conversation_binding[2]
+                )
+                previous_source = snapshot.json(previous_form["source"], "source.json")
+                snapshot.verify()
+                previous_path = (
+                    previous_source.get("facts", {})
+                    .get("request", {})
+                    .get("relative_url")
+                )
+                if (
+                    previous_run.get("evidence_authenticated")
+                    and digest(previous_source) == previous_form["source_sha256"]
+                    and type(previous_path) is str
+                ):
+                    login_destination = api_domain.canonical_resource(
+                        current_policy.transport.origin, "/", previous_path
+                    )
+                    redirect_source = next(
+                        (
+                            item["relative_url"]
+                            for item in reversed(
+                                previous_run.get("redirect_resources", [])
+                            )
+                            if item.get("outcome") == "followed"
+                            and item.get("destination") == login_destination
+                        ),
+                        None,
+                    )
+                    if (
+                        type(redirect_source) is str
+                        and read_only_resource(redirect_source)
+                        and api_domain.canonical_resource(
+                            current_policy.transport.origin, "/", redirect_source
+                        )
+                        == redirect_source
+                    ):
+                        rediscovery_path = redirect_source
+
         if general_case.surfaces:
             initial = api_domain.decide_general(
                 general_case,
@@ -2811,9 +3092,7 @@ def execute_investigation(
                 at=datetime.now(UTC),
                 continue_verification=multifamily,
                 prioritize_navigation=login_navigation,
-                excluded_relative_urls=tuple(
-                    item["relative_url"] for item in skipped_resources
-                ),
+                excluded_relative_urls=excluded_resources(),
             )
             selected = (
                 intent.request("resource", initial.resource.relative_url)
@@ -2826,8 +3105,12 @@ def execute_investigation(
         else:
             selected = intent.discovery
             depth = 0
+        if rediscovery_path is not None:
+            selected = intent.request("resource", rediscovery_path)
+            depth = 0
         redirect_chain = []
         while selected is not None:
+            identity_confirmed = False
             authorize()
             if (len(general_case.surfaces) if multifamily else len(general_entries)) + (
                 verification_step_count() if multifamily else 0
@@ -2916,9 +3199,7 @@ def execute_investigation(
                     at=datetime.now(UTC),
                     continue_verification=multifamily,
                     prioritize_navigation=login_navigation,
-                    excluded_relative_urls=tuple(
-                        item["relative_url"] for item in skipped_resources
-                    ),
+                    excluded_relative_urls=excluded_resources(),
                 )
                 case_decisions.append(
                     {
@@ -2953,6 +3234,7 @@ def execute_investigation(
                     digest(snapshot.json(facts.request.child_run_id, "source.json")),
                     transient_content[facts.response_id].reveal_to_host(),
                     selected.relative_url,
+                    facts.status_code,
                 )
                 binding = getattr(web_invocation, "conversation_binding", None)
                 form = (
@@ -2962,7 +3244,15 @@ def execute_investigation(
                 )
                 if form and form.get("discovery_run") == run_id:
                     status.update(reason="login_form_observed")
-                    break
+                    observed_login_resources.add(selected.relative_url)
+                    if not redirect_chain and not credentials_available:
+                        status.update(
+                            next_actions=[
+                                "A supported login form was observed. Confirm Test Access for this Case to continue the same bounded discovery with the authenticated session."
+                            ]
+                        )
+                        general_checkpoint(pending=False)
+                        break
             if redirect_chain:
                 redirect_resources.append(
                     {
@@ -2981,6 +3271,18 @@ def execute_investigation(
                     for item in (*redirect_chain, selected.relative_url)
                 )
                 redirect_chain = []
+                if (
+                    selected.relative_url in observed_login_resources
+                    and not credentials_available
+                ):
+                    status.update(
+                        reason="login_form_observed",
+                        next_actions=[
+                            "A supported login form was observed. Confirm Test Access for this Case to continue the same bounded discovery with the authenticated session."
+                        ],
+                    )
+                    general_checkpoint(pending=False)
+                    break
                 decision = api_domain.decide_general(
                     general_case,
                     catalog=catalog,
@@ -2988,9 +3290,7 @@ def execute_investigation(
                     at=datetime.now(UTC),
                     continue_verification=multifamily,
                     prioritize_navigation=login_navigation,
-                    excluded_relative_urls=tuple(
-                        item["relative_url"] for item in skipped_resources
-                    ),
+                    excluded_relative_urls=excluded_resources(),
                 )
                 case_decisions.append(
                     {
@@ -3020,29 +3320,35 @@ def execute_investigation(
             if (
                 multifamily
                 and web_invocation is not None
-                and web_invocation.profile is not None
-                and web_invocation.profile.get("kind") == "single_session"
+                and single_session_profile is not None
+                and single_session_profile.get("kind") == "single_session"
+                and session_credential_present
                 and facts.status_code == 200
             ):
-                from beescan.domain.access_discovery import (
-                    DiscoveredObject,
-                    ForeignCandidate,
-                )
-
                 from beeagent_module.integrations.beescan.access_discovery import (
+                    diagnostic_relative_url,
                     observe,
+                    safe_link,
                 )
 
-                profile = web_invocation.profile
+                profile = single_session_profile
+                query_source = transient_query_sources.get(selected.relative_url)
+                observed_path = (
+                    query_source.reveal_to_host()
+                    if query_source is not None
+                    else selected.relative_url
+                )
+                parser_diagnostic = {}
                 identity, objects, _ = observe(
                     content.reveal_to_host(),
                     facts.content_type,
                     current_policy.transport.origin,
-                    selected.relative_url,
+                    observed_path,
                     {
                         "account_id": profile["principal_id"],
                         "role": "operator",
                     },
+                    diagnostic=parser_diagnostic,
                 )
                 source_ref = (
                     "source-"
@@ -3057,9 +3363,21 @@ def execute_investigation(
                         snapshot.json(facts.request.child_run_id, "source.json")
                     ),
                 }
-                single_session_identity = (
-                    single_session_identity or identity is not None
+                identity_confirmed = (
+                    identity is not None and len(identity) > 3 and bool(identity[2])
                 )
+                single_session_identity = single_session_identity or identity_confirmed
+                if (
+                    identity_confirmed
+                    and identity is not None
+                    and identity[3] == profile["principal_id"]
+                ):
+                    authenticated_session = True
+                    login_navigation = False
+                    status["login_lifecycle"].update(
+                        authenticated_session="available",
+                        authentication_navigation="not_selected",
+                    )
                 session_id = (
                     "session-"
                     + hmac.digest(
@@ -3068,7 +3386,7 @@ def execute_investigation(
                         "sha256",
                     ).hex()[:48]
                 )
-                if identity is not None:
+                if identity_confirmed and identity is not None:
                     identity_path, identity_selector, _, identity_value = identity
                     if identity_value == profile["principal_id"]:
                         single_session_bindings["identity"] = {
@@ -3082,207 +3400,339 @@ def execute_investigation(
                             "relative_url": identity_path,
                             "identity_selector": identity_selector,
                         }
-                task_candidates = _explicit_task_identifiers(
-                    current_task["task"], profile["principal_id"]
-                )
                 for record in objects:
-                    if len(single_session_objects) >= 64:
-                        break
-                    parsed = urlsplit(record["url"])
-                    if not parsed.query or not record["fields"]:
+                    if (
+                        len(single_session_foreign_records) >= 64
+                        or not record.get("fields")
+                        or record.get("visibility") != "private"
+                    ):
                         continue
+                    locator = safe_link(
+                        current_policy.transport.origin,
+                        observed_path,
+                        record.get("url"),
+                    )
+                    if locator is None:
+                        continue
+                    parsed = urlsplit(locator)
                     try:
                         pairs = parse_qsl(
                             parsed.query, strict_parsing=True, keep_blank_values=True
                         )
                     except ValueError:
                         continue
-                    for name, value in pairs[:8]:
-                        if len(single_session_objects) >= 64:
-                            break
-                        endpoint = parsed.path
-                        if name != record["object_key"] or value != str(record["id"]):
-                            continue
-                        try:
-                            if record["owner"] == profile["principal_id"]:
-                                if record["visibility"] != "private":
-                                    continue
-                                object_ref = (
-                                    "object-"
-                                    + hmac.digest(
-                                        source_key, str(record["id"]).encode(), "sha256"
-                                    ).hex()[:48]
-                                )
-                                if object_ref in single_session_bindings:
-                                    continue
-                                single_session_objects.append(
-                                    DiscoveredObject(
-                                        general_case.case_id,
-                                        profile["principal_id"],
-                                        session_id,
-                                        source_ref,
-                                        facts.response_id,
-                                        object_ref,
-                                        endpoint,
-                                        "shape-"
-                                        + hmac.digest(
-                                            source_key,
-                                            json.dumps(
-                                                (
-                                                    record["type"],
-                                                    record["object_key"],
-                                                    record["fields"],
-                                                ),
-                                                sort_keys=True,
-                                            ).encode(),
-                                            "sha256",
-                                        ).hex()[:48],
-                                        profile["principal_id"],
-                                        "private",
-                                        True,
-                                        True,
-                                        (name,),
-                                    )
-                                )
-                                single_session_bindings[object_ref] = {
-                                    "case_id": general_case.case_id,
-                                    "session_id": session_id,
-                                    "source_ref": source_ref,
-                                    "response_id": facts.response_id,
-                                    "source_run_id": facts.request.child_run_id,
-                                    "source_sha256": single_session_sources[source_ref][
-                                        "source_sha256"
-                                    ],
-                                    "relative_url": record["url"],
-                                    "endpoint": endpoint,
-                                    "parameter": name,
-                                    "object_ref": object_ref,
-                                    "object_id": record["id"],
-                                    "owner_id": record["owner"],
-                                    "object_selector": record.get(
-                                        "object_selector", record["object_key"]
+                    if (
+                        len(pairs) != 1
+                        or pairs[0][1] != str(record.get("id"))
+                        or record.get("owner") is None
+                    ):
+                        continue
+                    try:
+                        shape = (
+                            "shape-"
+                            + hmac.digest(
+                                source_key,
+                                json.dumps(
+                                    (
+                                        record["type"],
+                                        record["object_key"],
+                                        record["fields"],
                                     ),
-                                    "owner_selector": record["owner_selector"],
-                                    "private_fields": record["fields"],
-                                }
-                                identity_binding = single_session_bindings.get(
-                                    "identity"
+                                    sort_keys=True,
+                                ).encode(),
+                                "sha256",
+                            ).hex()[:48]
+                        )
+                        if str(record["owner"]) == profile["principal_id"]:
+                            if len(single_session_objects) >= 64:
+                                continue
+                            object_ref = (
+                                "object-"
+                                + hmac.digest(
+                                    source_key, str(record["id"]).encode(), "sha256"
+                                ).hex()[:48]
+                            )
+                            if object_ref in single_session_bindings:
+                                continue
+                            endpoint, (name, _) = parsed.path, pairs[0]
+                            single_session_objects.append(
+                                DiscoveredObject(
+                                    general_case.case_id,
+                                    profile["principal_id"],
+                                    session_id,
+                                    source_ref,
+                                    facts.response_id,
+                                    object_ref,
+                                    endpoint,
+                                    shape,
+                                    profile["principal_id"],
+                                    "private",
+                                    True,
+                                    True,
+                                    (name,),
                                 )
-                                if len(task_candidates) == 1 and identity_binding:
-                                    candidate_value = next(iter(task_candidates))
-                                    candidate_ref = (
-                                        "candidate-"
-                                        + hmac.digest(
-                                            source_key,
-                                            candidate_value.encode(),
-                                            "sha256",
-                                        ).hex()[:48]
-                                    )
-                                    task_ref = (
-                                        "task-"
-                                        + hmac.digest(
-                                            source_key,
-                                            current_task["task"].encode(),
-                                            "sha256",
-                                        ).hex()[:48]
-                                    )
-                                    foreign = ForeignCandidate(
-                                        general_case.case_id,
-                                        profile["principal_id"],
-                                        session_id,
-                                        "task",
-                                        task_ref,
-                                        candidate_ref,
-                                        endpoint,
-                                        name,
-                                    )
-                                    if not any(
-                                        type(item) is ForeignCandidate
-                                        and item.candidate_ref == foreign.candidate_ref
-                                        and item.endpoint_path == foreign.endpoint_path
-                                        and item.parameter_name
-                                        == foreign.parameter_name
-                                        for item in single_session_objects
-                                    ):
-                                        single_session_objects.append(foreign)
-                                    if candidate_ref not in single_session_bindings:
-                                        foreign_url = (
-                                            endpoint
-                                            + "?"
-                                            + name
-                                            + "="
-                                            + candidate_value
-                                        )
-                                        single_session_bindings[candidate_ref] = {
-                                            **single_session_bindings[object_ref],
-                                            "provenance_kind": "task",
-                                            "task_sha256": digest(current_task["task"]),
-                                            "source_ref": task_ref,
-                                            "relative_url": foreign_url,
-                                            "endpoint": endpoint,
-                                            "parameter": name,
-                                            "candidate_ref": candidate_ref,
-                                            "object_id": candidate_value,
-                                            "owner_id": candidate_value,
-                                            "object_selector": record.get(
-                                                "object_selector", record["object_key"]
-                                            ),
-                                            "owner_selector": record["owner_selector"],
-                                            "private_fields": record["fields"],
-                                            "session_id": session_id,
-                                        }
-                            elif record["owner"] != profile["principal_id"]:
+                            )
+                            own_binding = {
+                                "case_id": general_case.case_id,
+                                "session_id": session_id,
+                                "source_ref": source_ref,
+                                "response_id": facts.response_id,
+                                "source_run_id": facts.request.child_run_id,
+                                "source_sha256": single_session_sources[source_ref][
+                                    "source_sha256"
+                                ],
+                                "evidence_refs": facts.evidence_refs,
+                                "relative_url": locator,
+                                "endpoint": endpoint,
+                                "parameter": name,
+                                "object_ref": object_ref,
+                                "object_id": record["id"],
+                                "owner_id": profile["principal_id"],
+                                "object_selector": record.get(
+                                    "object_selector", record["object_key"]
+                                ),
+                                "owner_selector": record["owner_selector"],
+                                "private_fields": record["fields"],
+                            }
+                            single_session_bindings[object_ref] = own_binding
+                            identity_binding = single_session_bindings.get("identity")
+                            task_candidates = _explicit_task_identifiers(
+                                current_task["task"],
+                                profile["principal_id"],
+                                endpoint,
+                                name,
+                                current_policy.transport.origin,
+                            )
+                            if len(task_candidates) == 1 and identity_binding:
+                                candidate_value = next(iter(task_candidates))
                                 candidate_ref = (
                                     "candidate-"
                                     + hmac.digest(
-                                        source_key, str(record["id"]).encode(), "sha256"
+                                        source_key,
+                                        json.dumps(
+                                            (candidate_value, endpoint, name),
+                                            sort_keys=True,
+                                        ).encode(),
+                                        "sha256",
+                                    ).hex()[:48]
+                                )
+                                task_ref = (
+                                    "task-"
+                                    + hmac.digest(
+                                        source_key,
+                                        current_task["task"].encode(),
+                                        "sha256",
                                     ).hex()[:48]
                                 )
                                 foreign = ForeignCandidate(
                                     general_case.case_id,
                                     profile["principal_id"],
                                     session_id,
-                                    "authenticated_http",
-                                    source_ref,
+                                    "task",
+                                    task_ref,
                                     candidate_ref,
                                     endpoint,
                                     name,
                                 )
                                 if not any(
                                     type(item) is ForeignCandidate
-                                    and item.principal_id == foreign.principal_id
-                                    and item.session_id == foreign.session_id
-                                    and item.candidate_ref == foreign.candidate_ref
-                                    and item.endpoint_path == foreign.endpoint_path
-                                    and item.parameter_name == foreign.parameter_name
+                                    and item.candidate_ref == candidate_ref
+                                    and item.endpoint_path == endpoint
+                                    and item.parameter_name == name
                                     for item in single_session_objects
                                 ):
                                     single_session_objects.append(foreign)
-                                if candidate_ref in single_session_bindings:
-                                    continue
+                                foreign_url = (
+                                    endpoint
+                                    + "?"
+                                    + urlencode([(name, candidate_value)])
+                                )
                                 single_session_bindings[candidate_ref] = {
-                                    "case_id": general_case.case_id,
-                                    "session_id": session_id,
+                                    **own_binding,
+                                    "provenance_kind": "task",
+                                    "task_sha256": digest(current_task["task"]),
+                                    "source_ref": task_ref,
+                                    "relative_url": foreign_url,
+                                    "candidate_ref": candidate_ref,
+                                    "object_id": candidate_value,
+                                    "owner_id": candidate_value,
+                                }
+                        else:
+                            single_session_foreign_records.append(
+                                {
+                                    "record": record,
+                                    "locator": locator,
                                     "source_ref": source_ref,
                                     "response_id": facts.response_id,
                                     "source_run_id": facts.request.child_run_id,
                                     "source_sha256": single_session_sources[source_ref][
                                         "source_sha256"
                                     ],
-                                    "relative_url": record["url"],
-                                    "endpoint": endpoint,
-                                    "parameter": name,
-                                    "candidate_ref": candidate_ref,
-                                    "object_id": record["id"],
-                                    "owner_id": record["owner"],
-                                    "object_selector": record.get(
-                                        "object_selector", record["object_key"]
-                                    ),
-                                    "owner_selector": record["owner_selector"],
-                                    "private_fields": record["fields"],
+                                    "evidence_refs": facts.evidence_refs,
+                                    "session_id": session_id,
+                                    "shape": shape,
                                 }
-                        except ValueError:
+                            )
+                    except KeyError, TypeError, ValueError:
+                        continue
+                for candidate_source in single_session_foreign_records:
+                    record = candidate_source["record"]
+                    parsed = urlsplit(candidate_source["locator"])
+                    pairs = parse_qsl(
+                        parsed.query, strict_parsing=True, keep_blank_values=True
+                    )
+                    if len(pairs) != 1:
+                        continue
+                    name, candidate_value = pairs[0]
+                    candidate_ref = (
+                        "candidate-"
+                        + hmac.digest(
+                            source_key,
+                            json.dumps(
+                                (candidate_value, parsed.path, name), sort_keys=True
+                            ).encode(),
+                            "sha256",
+                        ).hex()[:48]
+                    )
+                    for own in single_session_objects:
+                        if (
+                            type(own) is not DiscoveredObject
+                            or own.shape != candidate_source["shape"]
+                            or own.relative_url != parsed.path
+                            or name not in own.parameter_names
+                            or single_session_bindings.get(own.object_ref, {}).get(
+                                "object_id"
+                            )
+                            == record.get("id")
+                            or own.source_ref == candidate_source["source_ref"]
+                        ):
                             continue
+                        if any(
+                            type(item) is ForeignCandidate
+                            and item.candidate_ref == candidate_ref
+                            and item.endpoint_path == parsed.path
+                            and item.parameter_name == name
+                            and item.provenance_kind == "authenticated_http"
+                            for item in single_session_objects
+                        ):
+                            continue
+                        foreign = ForeignCandidate(
+                            general_case.case_id,
+                            profile["principal_id"],
+                            candidate_source["session_id"],
+                            "authenticated_http",
+                            candidate_source["source_ref"],
+                            candidate_ref,
+                            parsed.path,
+                            name,
+                        )
+                        single_session_objects[:] = [
+                            item
+                            for item in single_session_objects
+                            if not (
+                                type(item) is ForeignCandidate
+                                and item.candidate_ref == candidate_ref
+                                and item.endpoint_path == parsed.path
+                                and item.parameter_name == name
+                            )
+                        ]
+                        single_session_objects.append(foreign)
+                        single_session_bindings[candidate_ref] = {
+                            "case_id": general_case.case_id,
+                            "session_id": candidate_source["session_id"],
+                            "provenance_kind": "authenticated_http",
+                            "source_ref": candidate_source["source_ref"],
+                            "source_run_id": candidate_source["source_run_id"],
+                            "source_sha256": candidate_source["source_sha256"],
+                            "evidence_refs": candidate_source["evidence_refs"],
+                            "response_id": candidate_source["response_id"],
+                            "relative_url": candidate_source["locator"],
+                            "endpoint": parsed.path,
+                            "parameter": name,
+                            "candidate_ref": candidate_ref,
+                            "object_id": record["id"],
+                            "owner_id": record["owner"],
+                            "object_selector": record.get(
+                                "object_selector", record["object_key"]
+                            ),
+                            "owner_selector": record["owner_selector"],
+                            "private_fields": record["fields"],
+                        }
+                try:
+                    query_parameter_names = sorted(
+                        {
+                            name
+                            for name, _ in parse_qsl(
+                                urlsplit(observed_path).query,
+                                keep_blank_values=True,
+                            )
+                            if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", name)
+                        }
+                    )[:16]
+                except ValueError:
+                    query_parameter_names = []
+                allowed_candidates = [
+                    item
+                    for item in single_session_objects
+                    if type(item) is ForeignCandidate
+                ]
+                owned_private_object_count = parser_diagnostic.get(
+                    "owned_private_object_count", 0
+                )
+                status.setdefault("single_session_discovery", [])
+                if len(status["single_session_discovery"]) < 64:
+                    status["single_session_discovery"].append(
+                        {
+                            "path": diagnostic_relative_url(observed_path),
+                            "query_parameter_names": query_parameter_names,
+                            "content_type": facts.content_type,
+                            "identity_observed": parser_diagnostic.get(
+                                "identity_observed", False
+                            ),
+                            "identity_matches_principal": parser_diagnostic.get(
+                                "identity_matches_principal", False
+                            ),
+                            "authenticated_session_confirmed": authenticated_session,
+                            "private_data_observed": parser_diagnostic.get(
+                                "private_data_observed", False
+                            ),
+                            "private_data_exposure_confirmed": parser_diagnostic.get(
+                                "private_data_exposure_confirmed", False
+                            ),
+                            "container_types": parser_diagnostic.get(
+                                "container_types", []
+                            ),
+                            "username_marker_present": parser_diagnostic.get(
+                                "username_marker_present", False
+                            ),
+                            "private_field_present": parser_diagnostic.get(
+                                "private_field_present", False
+                            ),
+                            "discovered_private_fields": parser_diagnostic.get(
+                                "discovered_private_fields", []
+                            ),
+                            "private_field_owner_matches": parser_diagnostic.get(
+                                "private_field_owner_matches", False
+                            ),
+                            "private_object_count": parser_diagnostic.get(
+                                "private_object_count", 0
+                            ),
+                            "owned_private_object_count": owned_private_object_count,
+                            "object_count": len(objects),
+                            "allowed_candidate_count": len(allowed_candidates),
+                            "requests_completed": status["request_count"],
+                            "candidate_provenance_kinds": sorted(
+                                {item.provenance_kind for item in allowed_candidates}
+                            ),
+                            "reason_code": (
+                                "candidate_observed"
+                                if allowed_candidates
+                                else parser_diagnostic.get("rejection_reason")
+                                if not owned_private_object_count
+                                else "foreign_candidate_not_observed"
+                            ),
+                        }
+                    )
             transient_content.pop(facts.response_id)
             observed_entries = ()
             if integrated:
@@ -3306,11 +3756,122 @@ def execute_investigation(
             if integrated:
                 from beescan.domain.debug_disclosure import SensitiveValue
 
+                from beeagent_module.integrations.beescan.access_discovery import (
+                    GetLinks,
+                    safe_link,
+                )
+
                 observed_links = {
                     value.reveal_to_host()
                     for descriptor, value in observed_entries
                     if descriptor.relation in {"link", "form"}
                 }
+                if facts.content_type in {"text/html", "application/xhtml+xml"}:
+                    link_parser = GetLinks()
+                    link_parser.feed(content.reveal_to_host())
+                    link_parser.close()
+                    for raw_link in link_parser.links:
+                        link = safe_link(
+                            current_policy.transport.origin,
+                            selected.relative_url,
+                            raw_link,
+                        )
+                        if link is None:
+                            continue
+                        parsed_link = urlsplit(link)
+                        if not parsed_link.query:
+                            continue
+                        try:
+                            query_pairs = parse_qsl(
+                                parsed_link.query,
+                                strict_parsing=True,
+                                keep_blank_values=True,
+                            )
+                        except ValueError:
+                            continue
+                        if (
+                            len(query_pairs) == 1
+                            and query_pairs[0][0] in {"id", "user_id", "account_id"}
+                            and re.fullmatch(
+                                r"[A-Za-z0-9_.-]{1,128}", query_pairs[0][1]
+                            )
+                            and parsed_link.query
+                            == urlencode([(query_pairs[0][0], query_pairs[0][1])])
+                        ):
+                            observed_links.add(link)
+                explicit_own_url = None
+                if (
+                    single_session_identity
+                    and web_invocation is not None
+                    and single_session_profile is not None
+                    and single_session_profile.get("kind") == "single_session"
+                    and identity_confirmed
+                ):
+                    explicit_targets = set()
+                    task_url_pattern = re.compile(
+                        r"(?<![A-Za-z0-9_./:-])(?:(?P<scheme>https?)://"
+                        r"(?P<authority>[^/\s?#]+))?"
+                        r"(?P<path>/[A-Za-z0-9_./~-]{1,256})\?"
+                        r"(?P<query>[A-Za-z0-9_.~%=&-]{1,512})"
+                    )
+                    for match in task_url_pattern.finditer(current_task["task"]):
+                        if match.group("authority") is not None:
+                            task_origin = urlsplit(
+                                f"{match.group('scheme')}://{match.group('authority')}"
+                            )
+                            if (
+                                f"{task_origin.scheme}://{task_origin.netloc}"
+                                != current_policy.transport.origin
+                            ):
+                                continue
+                        query = match.group("query").removesuffix(".")
+                        try:
+                            target_pairs = parse_qsl(
+                                query,
+                                strict_parsing=True,
+                                keep_blank_values=True,
+                            )
+                        except ValueError:
+                            continue
+                        if (
+                            len(target_pairs) != 1
+                            or target_pairs[0][0] not in {"id", "user_id", "account_id"}
+                            or not re.fullmatch(
+                                r"[A-Za-z0-9_.-]{1,128}", target_pairs[0][1]
+                            )
+                            or target_pairs[0][1]
+                            == single_session_profile["principal_id"]
+                            or query != urlencode(target_pairs)
+                        ):
+                            continue
+                        explicit_targets.add(
+                            (
+                                match.group("path"),
+                                target_pairs[0][0],
+                                target_pairs[0][1],
+                            )
+                        )
+                    if len(explicit_targets) == 1:
+                        endpoint, parameter, _ = next(iter(explicit_targets))
+                        own_url = (
+                            endpoint
+                            + "?"
+                            + urlencode(
+                                [(parameter, single_session_profile["principal_id"])]
+                            )
+                        )
+                        if read_only_resource(own_url):
+                            token = (
+                                "r"
+                                + hmac.digest(
+                                    source_key, own_url.encode("ascii"), "sha256"
+                                ).hex()[:24]
+                            )
+                            explicit_own_url = endpoint + "?" + parameter + "=" + token
+                            transient_query_sources[explicit_own_url] = SensitiveValue(
+                                own_url
+                            )
+                            observed_links.add(explicit_own_url)
                 safe_resources = []
                 for item in surface.resources:
                     if "?" not in item.relative_url:
@@ -3354,6 +3915,25 @@ def execute_investigation(
                         raise ValueError("query_source_collision")
                     transient_query_sources[alias] = SensitiveValue(item.relative_url)
                     safe_resources.append(replace(item, relative_url=alias))
+                if explicit_own_url is not None:
+                    own_resource = next(
+                        (
+                            item
+                            for item in safe_resources
+                            if item.relative_url == explicit_own_url
+                        ),
+                        None,
+                    )
+                    if own_resource is None:
+                        own_resource = api_domain.Resource(
+                            explicit_own_url,
+                            "link",
+                            facts.response_id,
+                            facts.evidence_refs,
+                            min(depth + 1, 8),
+                        )
+                        safe_resources.append(own_resource)
+                    single_session_preference = own_resource.action_id
                 surface = replace(
                     surface,
                     resources=tuple(safe_resources),
@@ -3369,6 +3949,31 @@ def execute_investigation(
                     },
                 )
             general_case = api_domain.record_surface(general_case, surface)
+            single_session_pair_ready = False
+            if (
+                multifamily
+                and authenticated_session
+                and web_invocation is not None
+                and web_invocation.profile is not None
+                and web_invocation.profile.get("kind") == "single_session"
+            ):
+                from beescan.capabilities.catalog import (
+                    ACCESS_CONTROL_SINGLE_SESSION_GET,
+                    EffortMode,
+                )
+                from beescan.domain.access_discovery import (
+                    select_single_session_hypothesis,
+                )
+
+                hypothesis, _ = select_single_session_hypothesis(
+                    tuple(single_session_objects),
+                    case_id=general_case.case_id,
+                    expectation="owned_private",
+                    expectation_ref=web_invocation.profile["authorization_reference"],
+                    effort_mode=EffortMode(web_invocation.mode),
+                    available_profiles=(ACCESS_CONTROL_SINGLE_SESSION_GET,),
+                )
+                single_session_pair_ready = hypothesis is not None
             source = source_manifest[-1]
             general_entries.append(
                 {
@@ -3385,6 +3990,9 @@ def execute_investigation(
                     },
                 }
             )
+            if single_session_pair_ready:
+                general_checkpoint(pending=True)
+                break
             if answer is not None:
                 sensitive = answer
             if integrated and not multifamily:
@@ -3639,6 +4247,8 @@ def execute_investigation(
                         if remaining <= plan["required_requests"]:
                             break
             preference = None
+            if single_session_preference is not None:
+                preference = single_session_preference
             available_resources = [
                 item
                 for item in general_case.resources
@@ -3647,17 +4257,47 @@ def execute_investigation(
                 and item.depth <= general_case.max_depth
             ][:64]
             available = [item.action_id for item in available_resources]
-            if multifamily and not login_navigation:
-                preferred_resource = next(
+            if multifamily:
+                ranked_resources = sorted(
                     (
-                        item
-                        for item in available_resources
-                        if item.relative_url in transient_query_sources
+                        (account_resource_score(item), index, item)
+                        for index, item in enumerate(available_resources)
                     ),
-                    None,
+                    key=lambda entry: (-entry[0], entry[1]),
+                )
+                preferred_resource = next(
+                    (item for score, _, item in ranked_resources if score > 0), None
                 )
                 if preferred_resource is not None:
                     preference = preferred_resource.action_id
+                elif (
+                    web_invocation is not None
+                    and web_invocation.profile is not None
+                    and web_invocation.profile.get("kind") == "single_session"
+                    and single_session_identity
+                    and not any(
+                        type(item) is ForeignCandidate
+                        for item in single_session_objects
+                    )
+                ):
+                    owned_object_observed = any(
+                        type(item).__name__ == "DiscoveredObject"
+                        for item in single_session_objects
+                    )
+                    status.update(
+                        status="PARTIAL",
+                        complete=False,
+                        reason="insufficient_evidence",
+                        next_actions=[
+                            (
+                                "An authenticated session and owned private object were observed, but no related-resource source or foreign private object was found. Provide an evidenced foreign identifier or make an authorized ownership/relationship source available; no identifiers were guessed."
+                                if owned_object_observed
+                                else "An authenticated session was confirmed, but no owned private object, related-resource source, or foreign private object was found. Provide an evidenced object or ownership/relationship source; no identifiers were guessed."
+                            )
+                        ],
+                    )
+                    general_checkpoint(pending=True)
+                    break
             if (
                 ai_calls == 0
                 and preference is None
@@ -3718,9 +4358,7 @@ def execute_investigation(
                     preferred_action_id=preference,
                     continue_verification=multifamily,
                     prioritize_navigation=login_navigation,
-                    excluded_relative_urls=tuple(
-                        item["relative_url"] for item in skipped_resources
-                    ),
+                    excluded_relative_urls=excluded_resources(),
                 )
             except ValueError:
                 status["ai_assistance"] = "rejected"
@@ -3731,9 +4369,7 @@ def execute_investigation(
                     at=datetime.now(UTC),
                     continue_verification=multifamily,
                     prioritize_navigation=login_navigation,
-                    excluded_relative_urls=tuple(
-                        item["relative_url"] for item in skipped_resources
-                    ),
+                    excluded_relative_urls=excluded_resources(),
                 )
             case_decisions.append(
                 {

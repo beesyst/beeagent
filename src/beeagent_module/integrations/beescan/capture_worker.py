@@ -96,6 +96,12 @@ class LoginFormParser(HTMLParser):
 
 def _session_form(stream, config, origin):
     path = config["login_source_path"]
+    if (
+        type(path) is not str
+        or type(config.get("origin")) is not str
+        or type(config.get("relative_url")) is not str
+    ):
+        raise ValueError("login_form_session_unavailable")
     request = (
         f"GET {path} HTTP/1.1\r\nHost: {origin.netloc}\r\n"
         "Connection: close\r\nAccept: text/html\r\nUser-Agent: BeeAgent-BS2\r\n\r\n"
@@ -168,6 +174,8 @@ def _session_form(stream, config, origin):
     if len(parser.forms) != 1:
         raise ValueError("login_form_session_unavailable")
     action, fields = parser.forms[0]
+    if type(action) is not str:
+        raise ValueError("login_form_session_unavailable")
     destination = urlsplit(urljoin(config["origin"] + path, action))
     if (
         destination.scheme + "://" + destination.netloc != config["origin"]
@@ -178,7 +186,7 @@ def _session_form(stream, config, origin):
         != tuple(tuple(item) for item in config["login_fields"])
     ):
         raise ValueError("login_form_session_unavailable")
-    return cookie, fields
+    return cookie, fields, int(status[1])
 
 
 def normalized_headers(values, *, https):
@@ -237,11 +245,22 @@ def capture_login(stream, config, path, origin):
     ):
         raise ValueError("invalid_login_body")
     session_cookie, fields = "", None
+    login_form_refresh = None
     if config.get("login_session_bound") is True:
+        login_source_path = config.get("login_source_path")
+        if type(login_source_path) is not str:
+            raise ValueError("login_form_session_unavailable")
         with open("/attempt", "r+b", buffering=0) as marker:
             marker.write(b"1")
             os.fsync(marker.fileno())
-        session_cookie, fields = _session_form(stream, config, origin)
+        session_cookie, fields, refresh_status = _session_form(stream, config, origin)
+        login_form_refresh = {
+            "method": "GET",
+            "request_path": urlsplit(login_source_path).path,
+            "status_code": refresh_status,
+            "cookie_sent": False,
+            "authentication_sent": False,
+        }
     try:
         submitted = dict(parse_qsl(payload.decode("ascii"), strict_parsing=True))
     except ValueError:
@@ -314,7 +333,7 @@ def capture_login(stream, config, path, origin):
     finally:
         stream.close()
     if status_code not in {200, 302, 303}:
-        return {
+        result = {
             "origin": config["origin"],
             "connected_ip": config["connected_ip"],
             "port": config["port"],
@@ -325,6 +344,9 @@ def capture_login(stream, config, path, origin):
             "redirect_location": None,
             "complete": True,
         }
+        if login_form_refresh is not None:
+            result["login_form_refresh"] = login_form_refresh
+        return result
     if (
         len(cookies) != 1
         or len(locations) > 1
@@ -342,6 +364,8 @@ def capture_login(stream, config, path, origin):
         if name.lower() == "domain" or name.lower() == "path" and value != "/":
             raise ValueError("invalid_login_cookie_scope")
     location = locations[0] if locations else None
+    if location is not None and type(location) is not str:
+        raise ValueError("redirect_refused")
     if location is not None and location.startswith(("http://", "https://")):
         parsed = urlsplit(location)
         if (
@@ -368,7 +392,7 @@ def capture_login(stream, config, path, origin):
         destination.write(pair.encode("ascii"))
         destination.flush()
         os.fsync(destination.fileno())
-    return {
+    result = {
         "origin": config["origin"],
         "connected_ip": config["connected_ip"],
         "port": config["port"],
@@ -379,12 +403,18 @@ def capture_login(stream, config, path, origin):
         "redirect_location": location,
         "complete": True,
     }
+    if login_form_refresh is not None:
+        result["login_form_refresh"] = login_form_refresh
+    return result
 
 
 def capture(config):
     investigation = config.get("investigation", False)
     if type(investigation) is not bool:
         raise ValueError
+    capture_cookie_presence = config.get("capture_cookie_presence", False)
+    if type(capture_cookie_presence) is not bool:
+        raise ValueError("invalid_capture_selection")
     exposure = config.get("git_exposure", False)
     if (
         type(exposure) is not bool
@@ -399,7 +429,11 @@ def capture(config):
         path = config["relative_url"]
         if config.get("relative_url_private") is True:
             with open("/relative-url", "rb") as source:
-                path = source.read(513).decode("ascii")
+                relative_url_bytes = source.read(513)
+            try:
+                path = relative_url_bytes.decode("ascii")
+            except UnicodeDecodeError:
+                raise ValueError from None
         if type(path) is not str:
             raise ValueError
         parsed = urlsplit(path)
@@ -417,7 +451,10 @@ def capture(config):
             or not 1024 <= config["body_bytes_max"] <= 73728
         ):
             raise ValueError
-    origin = urlsplit(config["origin"])
+    origin_value = config.get("origin")
+    if type(origin_value) is not str:
+        raise ValueError
+    origin = urlsplit(origin_value)
     family = socket.AF_INET6 if ":" in config["connected_ip"] else socket.AF_INET
     with socket.socket(family, socket.SOCK_STREAM) as connection:
         connection.settimeout(config["seconds"])
@@ -465,6 +502,12 @@ def capture(config):
                     limit=config["body_bytes_max"],
                     general=config.get("general", False),
                 )
+                if capture_cookie_presence:
+                    result["cookie_sent"] = (
+                        bool(authentication)
+                        and config.get("authentication_kind") == "cookie"
+                    )
+                    result["authentication_sent"] = bool(authentication)
                 result.update(
                     origin=config["origin"],
                     connected_ip=config["connected_ip"],

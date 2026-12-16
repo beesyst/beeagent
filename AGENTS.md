@@ -337,7 +337,19 @@ Determine the change level from `docs/SDLC.md` and `docs/SECURITY.md`:
 
 Run checks proportional to the change.
 
-ChatGPT may independently run BeeMCP tests when needed for diagnosis, regression checks or final review. Do not run tests automatically on every request. Before starting, verify the exact `target` and that the `suite` is available and allowlisted for it. Follow security restrictions and required confirmations. If no suitable suite is available, report the limitation and give the exact command for local verification.
+### FAST and RELEASE
+
+Select the test stage by delivery status and select required checks by the actual changed boundary and risk level.
+
+**FAST is the default during implementation and correction cycles.** Run only tests that cover changed contracts, behavior, failure cases and affected integration boundaries. Include relevant positive, negative and security cases. For Web/UI behavior, run focused HTTP or browser smoke when needed to prove the behavior. Do not run each repository's full pytest suite after every correction, and do not repeat an unchanged test set. After a failure, diagnose and fix it, then rerun the affected checks; expand verification only when evidence shows the current scope is insufficient. Always inspect the changed-file inventory and run `git diff --check`.
+
+FAST does not waive security checks for affected boundaries. For security-sensitive changes, verify the relevant authorization, refusal, provenance, secrets, budgets, cleanup, rollback or recovery cases in FAST and RELEASE as applicable. Select SAST, SCA, DAST, IAST or fuzzing only when required by the risk and changed boundary.
+
+**RELEASE is the final integrated readiness gate** after related changes are complete and all affected repositories are ready for PR. Run the full required suites for affected repositories, relevant browser E2E, security regressions, builds and compatibility checks. A prior PASS does not cover later changes to the tested contract. After a later correction, rerun affected checks and refresh the RELEASE evidence required for readiness.
+
+Hosted CI remains required before merge. Do not mark a PR ready to merge while required local or hosted checks are missing or failing.
+
+This BeeMCP-specific rule does not replace the FAST/RELEASE checks for implementation and correction work. ChatGPT may independently run BeeMCP tests when needed for diagnosis, regression checks or final review; it does not run them automatically on every request. Before starting, verify the exact `target` and that the `suite` is available and allowlisted for it. Follow security restrictions and required confirmations. If no suitable suite is available, report the limitation and give the exact command for local verification.
 
 When evaluating verification evidence:
 

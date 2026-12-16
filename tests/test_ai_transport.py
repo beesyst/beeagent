@@ -438,6 +438,7 @@ def test_openrouter_chat_schema_and_bounded_reasoning_disable():
         "http_status": 200,
         "finish_reason": "stop",
         "category": "ok",
+        "reason_code": "success",
     }
 
 
@@ -464,9 +465,9 @@ def test_openrouter_chat_schema_and_bounded_reasoning_disable():
                     }
                 ]
             },
-            "refused",
+            "provider_refusal",
         ),
-        ({"choices": []}, "invalid_response"),
+        ({"choices": []}, "invalid_json_schema"),
     ],
 )
 def test_provider_diagnostics_are_safe_and_distinguish_failure(
@@ -486,15 +487,23 @@ def test_provider_diagnostics_are_safe_and_distinguish_failure(
 
 
 @pytest.mark.parametrize(
-    "status,category", [(401, "refused"), (429, "temporary"), (503, "temporary")]
+    "status,category,reason,retries",
+    [
+        (401, "provider_refusal", "http_refused", 1),
+        (429, "http_transport_failure", "rate_limited", 2),
+        (503, "http_transport_failure", "provider_unavailable", 2),
+    ],
 )
 def test_http_failure_diagnostics_do_not_log_private_exception(
-    status, category, caplog
+    status, category, reason, retries, caplog
 ):
     from email.message import Message
     from urllib.error import HTTPError
 
+    calls = []
+
     def opener(*args, **kwargs):
+        calls.append(1)
         raise HTTPError(
             "https://provider.test/private",
             status,
@@ -505,8 +514,34 @@ def test_http_failure_diagnostics_do_not_log_private_exception(
 
     diagnostics = {}
     assert _call(diagnostics=diagnostics, urlopen=opener) is None
-    assert diagnostics == {"category": category, "http_status": status}
+    assert diagnostics == {
+        "category": category,
+        "reason_code": reason,
+        "http_status": status,
+    }
+    assert len(calls) == retries
     assert "PRIVATE" not in caplog.text and "/private" not in caplog.text
+
+
+def test_transient_ai_failure_retries_once_then_succeeds():
+    calls = []
+
+    def opener(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise TimeoutError("private timeout detail")
+        return _Response(
+            {"output": [{"content": [{"type": "output_text", "text": "{}"}]}]}
+        )
+
+    diagnostics = {}
+    assert _call(urlopen=opener, diagnostics=diagnostics) == "{}"
+    assert len(calls) == 2
+    assert diagnostics == {
+        "http_status": 200,
+        "category": "ok",
+        "reason_code": "success",
+    }
 
 
 def test_conversation_openrouter_budget_and_reasoning_policy(

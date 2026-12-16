@@ -18,6 +18,7 @@ from contextlib import nullcontext
 from copy import deepcopy
 from datetime import UTC, datetime
 from itertools import islice
+from types import SimpleNamespace
 
 from beeagent_module.integrations.beescan.case_state import digest, load_case
 from beeagent_module.integrations.beescan.detection import _persist
@@ -573,6 +574,13 @@ class WebInvestigations:
                 ):
                     raise PermissionError("web_dast_profile_unsupported")
         except PermissionError as error:
+            if str(error) in {
+                "no_approved_verification_profile",
+                "ambiguous_verification_profile",
+            }:
+                return self._refuse(
+                    current, actor, task, payload["mode"], run_id, str(error)
+                )
             if "target_policy" not in current["beescan"] or str(error) not in {
                 "target_excluded",
                 "internal_destination_denied",
@@ -781,7 +789,12 @@ class WebInvestigations:
             os.fsync(runs)
         finally:
             os.close(runs)
-        return {"case_id": run_id, "run_id": run_id, "status": "REFUSED"}
+        return {
+            "case_id": run_id,
+            "run_id": run_id,
+            "status": "REFUSED",
+            "reason": reason,
+        }
 
     def _receipt(self, snapshot, settings):
         cases = [key for key in snapshot.files if key[1] == "case.json"]
@@ -816,6 +829,9 @@ class WebInvestigations:
 
         token = active_session.set(self.conversations.resolver(invocation))
         publish: Callable[[str, str | None], None] | None = None
+        failure_status = None
+        terminal_reason = None
+        completion_published = False
         try:
             if getattr(invocation, "conversation_binding", None):
                 from beeagent_module.integrations.beescan.dast import _api
@@ -885,6 +901,8 @@ class WebInvestigations:
                     "web_receipt.json",
                     self._receipt(snapshot, invocation.settings),
                 )
+                if publish:
+                    publish("COMPLETED", result.get("reason"))
             elif publish and result.get("status") in {
                 "REFUSED",
                 "ERROR",
@@ -901,14 +919,15 @@ class WebInvestigations:
                         failure_reason,
                     )
 
-                    publish(
+                    failure_status = (
                         "TIMEOUT"
                         if isinstance(error, TimeoutError)
                         else "REFUSED"
                         if isinstance(error, PermissionError)
-                        else "ERROR",
-                        failure_reason(error),
+                        else "ERROR"
                     )
+                    terminal_reason = failure_reason(error)
+                    publish(failure_status, terminal_reason)
                 from beeagent_module.integrations.beescan.dast import _api
 
                 snapshot = AssessmentSnapshot(self.storage)
@@ -940,8 +959,8 @@ class WebInvestigations:
                     {
                         "run_id": invocation.run_id,
                         "case_id": invocation.case_id,
-                        "status": "ERROR",
-                        "reason": "web_execution_incomplete",
+                        "status": failure_status or "ERROR",
+                        "reason": terminal_reason or "web_execution_incomplete",
                         "complete": False,
                         "request_count": count,
                         "request_count_exact": False,
@@ -952,28 +971,86 @@ class WebInvestigations:
         finally:
             try:
                 self.conversations.finish(invocation)
+                completion_published = True
             except OSError, ValueError, RuntimeError, KeyError, TypeError:
                 self.logger.error(
                     "Conversation result publication unavailable: run_id=%s",
                     invocation.run_id,
                 )
-            self.conversations.running.discard(invocation.run_id)
             active_session.reset(token)
             os.close(lock)
             try:
-                self.conversations.continue_login(invocation)
-            except OSError, ValueError, RuntimeError, KeyError, TypeError:
-                self.logger.error(
-                    "Automatic login continuation unavailable: run_id=%s",
-                    invocation.run_id,
-                )
+                if completion_published:
+                    try:
+                        self.conversations.continue_login(invocation)
+                    except OSError, ValueError, RuntimeError, KeyError, TypeError:
+                        self.logger.error(
+                            "Automatic login continuation unavailable: run_id=%s",
+                            invocation.run_id,
+                        )
+            finally:
+                self.conversations.running.discard(invocation.run_id)
+
+    def retry_publication(self, payload, actor):
+        settings = self.reload_settings()
+        principal(settings, actor, execute=True)
+        if (
+            type(payload) is not dict
+            or set(payload) != {"case_id", "run_id"}
+            or type(payload["case_id"]) is not str
+            or re.fullmatch(r"web-chat-[0-9a-f]{48}", payload["case_id"]) is None
+            or type(payload["run_id"]) is not str
+            or re.fullmatch(r"web-[0-9a-f]{48}", payload["run_id"]) is None
+        ):
+            raise ValueError("invalid_publication_retry")
+        case_id = payload["case_id"]
+        run_id = payload["run_id"]
+        if run_id in self.conversations.running or run_id in self.conversations.pending:
+            raise PermissionError("publication_worker_active")
+        with self.conversations.lock(case_id, actor, wait=True):
+            state = self.conversations.read(case_id, actor)
+            run = next(
+                (item for item in state["runs"] if item["run_id"] == run_id), None
+            )
+            if run is None:
+                raise PermissionError("publication_run_unavailable")
+            if digest("completion:" + run_id) in state["nonces"]:
+                return {"case_id": case_id, "run_id": run_id, "published": True}
+            owner = _read_owned(self.storage, settings, run_id, actor)
+            if (
+                owner.get("case_id") != run_id
+                or owner.get("parent_case_id") != case_id
+                or owner.get("principal_id") != principal(settings, actor)
+                or owner.get("authority_sha256") != run.get("authority_sha256")
+            ):
+                raise PermissionError("publication_run_binding_invalid")
+            result = self.inspect(run_id, actor, latest=False)
+            if (
+                type(result) is not dict
+                or result.get("run_id") != run_id
+                or result.get("status") in {"QUEUED", "RUNNING"}
+                or result.get("evidence_authenticated") is not True
+            ):
+                raise PermissionError("publication_source_unverified")
+            invocation = SimpleNamespace(
+                run_id=run_id,
+                conversation_binding=(
+                    case_id,
+                    state["context"],
+                    dict(actor),
+                    state["attachments"],
+                    "en",
+                ),
+            )
+        self.conversations.finish(invocation)
+        return {"case_id": case_id, "run_id": run_id, "published": True}
 
     def inspect_case(self, case_id, actor):
         binding = _read_owned(self.storage, self.reload_settings(), case_id, actor)
         if binding["case_id"] != case_id or binding.get("parent_case_id"):
             raise PermissionError("web_case_reference_refused")
         view = self.inspect(case_id, actor)
-        if view["case_id"] != case_id:
+        if type(view) is not dict or view.get("case_id") != case_id:
             raise PermissionError("web_case_reference_refused")
         return {
             **view,
@@ -984,7 +1061,7 @@ class WebInvestigations:
     def inspect(self, run_id, actor, *, latest=True, summary=False):
         if isinstance(run_id, str) and run_id.startswith("web-chat-"):
             return self.conversations.view(run_id, actor, listing=summary)
-        for _ in range(2):
+        for attempt in range(5):
             try:
                 return self._inspect(
                     run_id,
@@ -995,9 +1072,9 @@ class WebInvestigations:
             except ValueError as exc:
                 if str(exc) not in {"assessment_source_changed", "web_status_changed"}:
                     raise
-        return self._inspect(
-            run_id, actor, latest=latest, **({"summary": True} if summary else {})
-        )
+                if attempt == 4:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
 
     def _inspect(self, run_id, actor, *, latest=True, summary=False):
         current = self.reload_settings()
@@ -1251,6 +1328,53 @@ class WebInvestigations:
                 "candidates require independent human verification.",
             ],
         }
+        if authenticated:
+            lifecycle = status.get("login_lifecycle", {})
+            if type(lifecycle) is dict:
+                data["login_lifecycle"] = {
+                    key: lifecycle.get(key)
+                    for key in (
+                        "credentials",
+                        "binding",
+                        "authenticated_session",
+                        "authentication_navigation",
+                    )
+                    if lifecycle.get(key)
+                    in {
+                        "available",
+                        "unavailable",
+                        "matched",
+                        "mismatched",
+                        "selected",
+                        "not_selected",
+                    }
+                }
+            redirects = status.get("redirect_resources", [])
+            if type(redirects) is list and len(redirects) <= 64:
+                data["redirect_resources"] = [
+                    {
+                        key: item.get(key)
+                        for key in (
+                            "relative_url",
+                            "status_code",
+                            "destination",
+                            "outcome",
+                        )
+                        if key in item
+                        and (
+                            key in {"relative_url", "destination"}
+                            and type(item[key]) is str
+                            and len(item[key]) <= 2048
+                            or key == "status_code"
+                            and type(item[key]) is int
+                            and 100 <= item[key] <= 599
+                            or key == "outcome"
+                            and item[key] in {"refused", "followed", "captured"}
+                        )
+                    }
+                    for item in redirects
+                    if type(item) is dict
+                ]
         if authenticated and state is not None and state["schema_version"] == 9:
             record = snapshot.json(run_id, "single_session_access.json")
             execution = record.get("execution", {})
@@ -1429,6 +1553,8 @@ class WebInvestigations:
             completed = 0
             for segment in segments:
                 view = self.inspect(segment, actor, latest=False)
+                if type(view) is not dict:
+                    raise PermissionError("web_case_view_unavailable")
                 for index, step in enumerate(view["steps"]):
                     completed += step["status"] in {
                         "authenticated",
@@ -1594,6 +1720,8 @@ class WebInvestigations:
                     if term not in title.casefold() and term not in key[1].casefold():
                         continue
                 view = self.inspect(key[1], actor, summary=True)
+                if type(view) is not dict:
+                    continue
                 if view["case_id"] != key[1] or view.get("archived"):
                     continue
                 if len(rows) == 10:
@@ -1644,6 +1772,8 @@ class WebInvestigations:
                 if binding["case_id"] != path.name or binding.get("parent_case_id"):
                     continue
                 view = self.inspect(binding["case_id"], actor, summary=True)
+                if type(view) is not dict:
+                    continue
                 if view["case_id"] in seen:
                     continue
                 seen.add(view["case_id"])
@@ -1775,11 +1905,26 @@ class WebInvestigations:
                 else nullcontext()
             ):
                 view = self.inspect(case_id, actor)
+                if type(view) is not dict:
+                    raise PermissionError("web_case_view_unavailable")
                 if action == "beescan_archive" and view["status"] in {
                     "QUEUED",
                     "RUNNING",
                 }:
                     raise PermissionError("case_active")
+                if action == "beescan_delete" and view.get("status") not in {
+                    "READY",
+                    "COMPLETED",
+                    "PARTIAL",
+                    "REFUSED",
+                    "ERROR",
+                    "CANDIDATE",
+                    "NO_MATCH",
+                    "TIMEOUT",
+                    "INCONCLUSIVE",
+                    "MATCH",
+                }:
+                    raise PermissionError("case_state_unavailable")
                 metadata = self.case_metadata(case_id, actor)
                 if "nonce" in payload:
                     token, signature = payload["nonce"].rsplit(".", 1)
@@ -1858,18 +2003,59 @@ class WebInvestigations:
 
         state = self.conversations.read(case_id, actor)
         sessions = state["terminal_sessions"]
-        if (
-            any(
-                execution["id"] in self.conversations.terminal_running
-                for session in sessions.values()
-                for execution in session["executions"]
-            )
-            or case_id in self.conversations.pending_sends
-            or case_id in self.conversations.pending_logins
-            or case_id in self.conversations.login_forms
-            or any(
-                binding[0] == case_id for binding in self.conversations.pending.values()
-            )
+        if case_id in self.conversations.active_logins:
+            raise PermissionError("case_login_active")
+        if any(
+            execution["id"] in self.conversations.terminal_running
+            for session in sessions.values()
+            for execution in session["executions"]
+        ):
+            raise PermissionError("case_not_empty")
+        pending_send = self.conversations.pending_sends.get(case_id)
+        pending_future = (
+            pending_send.get("future") if pending_send is not None else None
+        )
+        pending_done = getattr(pending_future, "done", None)
+        if pending_send is not None and not (callable(pending_done) and pending_done()):
+            raise PermissionError("case_not_empty")
+        pending_login = self.conversations.pending_logins.get(case_id)
+        if pending_login:
+            pending_run = pending_login.get("run_id")
+            pending_active = pending_login.get("continuation_active") is True
+            if type(pending_run) is str:
+                try:
+                    pending_view = self.inspect(pending_run, actor)
+                    pending_status = (
+                        pending_view.get("status")
+                        if type(pending_view) is dict
+                        else None
+                    )
+                    pending_active |= pending_status not in {
+                        "COMPLETED",
+                        "PARTIAL",
+                        "REFUSED",
+                        "ERROR",
+                        "CANDIDATE",
+                        "NO_MATCH",
+                        "TIMEOUT",
+                        "INCONCLUSIVE",
+                        "MATCH",
+                    }
+                except (
+                    OSError,
+                    PermissionError,
+                    RuntimeError,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                ):
+                    pending_active = True
+            if pending_active:
+                raise PermissionError("case_not_empty")
+        state_run_ids = {item["run_id"] for item in state["runs"]}
+        if any(
+            binding[0] == case_id and run_id not in state_run_ids
+            for run_id, binding in self.conversations.pending.items()
         ):
             raise PermissionError("case_not_empty")
         children = self._inventory_child_runs(runs, case_id, actor, settings, state)
@@ -2036,10 +2222,31 @@ class WebInvestigations:
                     "human_intents": intents,
                 }
                 self._publish_delete_manifest(runs, case_id, manifest, settings)
+                self._clear_conversation_transients(case_id, state, set(children))
             finally:
                 os.close(module)
         finally:
             os.close(case)
+
+    def _clear_conversation_transients(self, case_id, state, child_run_ids):
+        conversations = self.conversations
+        conversations.pending_sends.pop(case_id, None)
+        conversations.pending_logins.pop(case_id, None)
+        conversations.login_forms.pop(case_id, None)
+        for kind in ("bearer", "cookie"):
+            conversations.secrets.pop(state["context"].get(kind), None)
+        for run_id in child_run_ids:
+            conversations.running.discard(run_id)
+            binding = conversations.pending.get(run_id)
+            if binding is not None and binding[0] == case_id:
+                conversations.pending.pop(run_id, None)
+        with conversations.idor_result_lock:
+            for key in [
+                item
+                for item in conversations.pending_idor_results
+                if item[0] == case_id
+            ]:
+                conversations.pending_idor_results.pop(key, None)
 
     def _inventory_case_reviews(self, runs, case_id, actor, settings, children):
         from beeagent_module.integrations.beescan.detection_runner import read_regular
@@ -2127,6 +2334,8 @@ class WebInvestigations:
             if child.get("depth", 0) != 0:
                 continue
             view = self.inspect(source_id, actor)
+            if type(view) is not dict:
+                raise PermissionError("web_report_binding_invalid")
             for finding in view.get("findings", []):
                 finding_id = finding.get("finding_id")
                 if type(finding_id) is not str:
@@ -2316,12 +2525,10 @@ class WebInvestigations:
             run_id = run["run_id"]
             if re.fullmatch(r"web-[0-9a-f]{48}", run_id) is None or run_id in children:
                 raise PermissionError("child_run_binding_invalid")
-            if (
-                run_id in self.conversations.running
-                or run_id in self.conversations.pending
-            ):
-                raise PermissionError("child_run_active")
-            owner = _read_owned(self.storage, settings, run_id, actor)
+            try:
+                owner = _read_owned(self.storage, settings, run_id, actor)
+            except FileNotFoundError as error:
+                raise PermissionError("child_run_missing") from error
             if (
                 owner.get("case_id") != run_id
                 or owner.get("parent_case_id") != case_id
@@ -2337,9 +2544,12 @@ class WebInvestigations:
             ):
                 raise PermissionError("child_run_binding_invalid")
             snapshot = AssessmentSnapshot(self.storage)
-            lifecycle = _signed_lifecycle(
-                snapshot.json(run_id, "web_execution.json"), run_id, settings
-            )
+            try:
+                lifecycle = _signed_lifecycle(
+                    snapshot.json(run_id, "web_execution.json"), run_id, settings
+                )
+            except FileNotFoundError as error:
+                raise PermissionError("child_run_evidence_missing") from error
             if lifecycle.get("status") not in {
                 "RUNNING",
                 "COMPLETED",
@@ -2349,22 +2559,20 @@ class WebInvestigations:
                 "TIMEOUT",
             }:
                 raise PermissionError("child_run_active")
+            if lifecycle.get("status") in {"RUNNING", "QUEUED"}:
+                raise PermissionError("child_run_active")
             stages = lifecycle.get("stages", [])
             if (
                 type(stages) is not list
                 or len(stages) > 64
-                or any(
-                    type(stage) is not dict
-                    or stage.get("status")
-                    not in {"COMPLETED", "PARTIAL", "ERROR", "REFUSED", "TIMEOUT"}
-                    for stage in stages
-                )
+                or any(type(stage) is not dict for stage in stages)
             ):
                 raise PermissionError("child_run_active")
             stage_ids = [stage.get("run_id") for stage in stages]
             if len(stage_ids) != len(set(stage_ids)):
                 raise PermissionError("child_run_duplicate")
             descendants = set()
+            terminal_checkpoint_confirmed = False
             try:
                 receipt = snapshot.json(run_id, "web_receipt.json")
             except FileNotFoundError:
@@ -2383,12 +2591,18 @@ class WebInvestigations:
                     ):
                         raise PermissionError("child_run_external_dependency")
                     descendants.add(parts[0])
-                    if (
-                        hashlib.sha256(snapshot.read(parts[0], parts[1])).hexdigest()
-                        != expected
-                    ):
+                    try:
+                        actual = hashlib.sha256(
+                            snapshot.read(parts[0], parts[1])
+                        ).hexdigest()
+                    except FileNotFoundError as error:
+                        raise PermissionError("child_run_evidence_missing") from error
+                    if actual != expected:
                         raise PermissionError("child_run_receipt_invalid")
-                checkpoint, checkpoint_snapshot = load_case(self.storage, run_id)
+                try:
+                    checkpoint, checkpoint_snapshot = load_case(self.storage, run_id)
+                except FileNotFoundError as error:
+                    raise PermissionError("child_run_evidence_missing") from error
                 if (
                     checkpoint.get("pending")
                     or checkpoint.get("status") in {None, "RUNNING", "QUEUED"}
@@ -2396,6 +2610,21 @@ class WebInvestigations:
                 ):
                     raise PermissionError("child_run_receipt_invalid")
                 checkpoint_snapshot.verify()
+                terminal_checkpoint_confirmed = True
+            if (
+                run_id in self.conversations.running
+                or run_id in self.conversations.pending
+            ):
+                raise PermissionError("child_run_active")
+            if any(
+                stage.get("status")
+                not in {"COMPLETED", "PARTIAL", "ERROR", "REFUSED", "TIMEOUT"}
+                and not (
+                    terminal_checkpoint_confirmed and stage.get("status") == "RUNNING"
+                )
+                for stage in stages
+            ):
+                raise PermissionError("child_run_active")
             descendants.discard(run_id)
             for name in os.listdir(runs):
                 if name == run_id or name.startswith(
@@ -2440,10 +2669,13 @@ class WebInvestigations:
                     parts = ref.split("/")
                     if len(parts) != 2 or parts[0] not in descendants | {run_id}:
                         raise PermissionError("child_run_external_dependency")
-                    if (
-                        hashlib.sha256(snapshot.read(parts[0], parts[1])).hexdigest()
-                        != expected
-                    ):
+                    try:
+                        actual = hashlib.sha256(
+                            snapshot.read(parts[0], parts[1])
+                        ).hexdigest()
+                    except FileNotFoundError as error:
+                        raise PermissionError("child_run_evidence_missing") from error
+                    if actual != expected:
                         raise PermissionError("child_run_receipt_invalid")
                     if parts[0] != segment:
                         references.add(parts[0])

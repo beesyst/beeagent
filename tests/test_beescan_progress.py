@@ -460,21 +460,21 @@ def test_logical_case_history_keeps_requests_runs_and_conclusions(
     ]
     model = presentation(first)
     assert any(
-        link["label"] == "Later"
-        for item in model["messages"]
-        for link in item.get("links", [])
+        link["label"] == "Later" for link in model["message_pagination"]["links"]
     )
     assert "Authenticated evidence" not in json.dumps(model)
     conclusions = [item for item in model["messages"] if item.get("kind") == "result"]
-    assert [item["id"] for item in conclusions] == [
-        f"result-web-{number:048x}" for number in range(2)
+    assert conclusions == []
+    latest_page = service.conversations.view(case_id, actor, offset=80)
+    latest_model = presentation(latest_page)
+    latest_results = [
+        item for item in latest_model["messages"] if item.get("kind") == "result"
     ]
-    assert all(
-        item["name"] == "Result"
-        and item["result"]["href"] == f"/beescan/cases/{case_id}?lang=en"
-        and not item["text"]
-        for item in conclusions
-    )
+    assert len(latest_results) == 1
+    assert latest_results[0]["id"] == "result-web-" + f"{27:048x}"
+    assert latest_results[0]["name"] == "Stage result"
+    assert latest_results[0]["result"]["href"] == f"/beescan/cases/{case_id}?lang=en"
+    assert not latest_results[0]["text"]
     block = conversation_tests.workspace(service, {"run_id": case_id}, actor)["layout"]
     assert [item["type"] for item in block] == ["chat_workspace"]
     before = first["message_count"]
@@ -657,6 +657,109 @@ def test_authenticated_comparison_projection_is_bounded_and_redacted(outcome):
         ]
         == []
     )
+
+
+def test_terminal_run_stays_terminal_when_runtime_activity_flag_is_stale():
+    from beeagent_module.integrations.beescan.progress import conversation_run
+    from beeagent_module.interfaces.ui.conversation import execution_card
+
+    view = {
+        "run_id": "web-" + "a" * 48,
+        "status": "PARTIAL",
+        "timeline": [{"kind": "status", "status": "PARTIAL"}],
+    }
+    projection = conversation_run(view, active=True)
+    assert projection["status"] == "PARTIAL"
+    card = execution_card(
+        {
+            "id": "execution-terminal",
+            "kind": "discovery",
+            "status": "PARTIAL",
+            "requests": 8,
+        },
+        "web-" + "b" * 48,
+        view["run_id"],
+        False,
+    )
+    assert card["execution"]["progress"] is None
+
+
+def test_execution_card_keeps_all_confirmed_request_metrics():
+    from beeagent_module.interfaces.ui.conversation import execution_card
+
+    card = execution_card(
+        {
+            "id": "execution-discovery",
+            "kind": "discovery",
+            "status": "COMPLETED",
+            "requests": 3,
+            "request_count_verified": True,
+            "checks": 2,
+        },
+        "web-" + "a" * 48,
+        "web-" + "b" * 48,
+        False,
+    )
+
+    assert [item["label"] for item in card["execution"]["metrics"]] == [
+        "Checks",
+        "HTTP requests",
+    ]
+    assert [item["value"] for item in card["execution"]["metrics"]] == [
+        "2",
+        "3 · verified",
+    ]
+
+
+def test_schema_four_discovery_projects_verified_responses_and_safe_references():
+    from types import SimpleNamespace
+
+    from beeagent_module.integrations.beescan.progress import authenticated_observations
+
+    state = {
+        "schema_version": 4,
+        "discovery": {
+            "entries": [
+                {
+                    "segment_run_id": "web-safe-run",
+                    "surface": {
+                        "relative_url": "/",
+                        "status_code": 200,
+                        "parameter_names": [],
+                        "evidence_refs": ["evidence-root"],
+                        "resources": [
+                            {
+                                "relative_url": "/login?next=%2Fprivate",
+                                "relation": "form",
+                                "evidence_refs": ["evidence-form"],
+                            },
+                            {
+                                "relative_url": "/account",
+                                "relation": "link",
+                                "evidence_refs": ["evidence-account"],
+                            },
+                        ],
+                    },
+                }
+            ]
+        },
+    }
+    projected = authenticated_observations(state, SimpleNamespace())
+
+    assert [
+        (item["endpoint"], item["status"], item.get("status_code"))
+        for item in projected
+    ] == [
+        ("/", "observed", 200),
+        ("/login", "referenced", None),
+        ("/account", "referenced", None),
+    ]
+    assert [item.get("relation") for item in projected] == [
+        "response",
+        "form",
+        "link",
+    ]
+    assert "%2Fprivate" not in json.dumps(projected)
 
 
 def test_inspector_network_link_preserves_case_and_run():

@@ -434,12 +434,15 @@ def resolve_addresses(origin):
             "print(json.dumps(sorted({r[4][0] for r in "
             "socket.getaddrinfo(sys.argv[1],None,0,socket.SOCK_STREAM)})))"
         )
-        code, output = bounded_process(
-            [sys.executable, "-I", "-c", script, hostname],
-            seconds=3,
-            limit=4096,
-            memory_mb=256,
-        )
+        try:
+            code, output = bounded_process(
+                [sys.executable, "-I", "-c", script, hostname],
+                seconds=5,
+                limit=4096,
+                memory_mb=256,
+            )
+        except TimeoutError:
+            raise TimeoutError("dns_resolution_timeout") from None
         if code:
             raise PermissionError("dns_unverified")
         try:

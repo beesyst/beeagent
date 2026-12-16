@@ -92,6 +92,8 @@ class GetLinks(HTMLParser):
         self.invalid_login_form_count = 0
         self.login_form_reasons = set()
         self._login_form = None
+        self.login_form_summaries = []
+        self._login_summary = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
         values = dict(attrs)
@@ -101,6 +103,22 @@ class GetLinks(HTMLParser):
             method = values.get("method") or ""
             action = values.get("action")
             enctype = values.get("enctype") or "application/x-www-form-urlencoded"
+            normalized_method = method.lower() if isinstance(method, str) else ""
+            self._login_summary = {
+                "method": normalized_method
+                if normalized_method in {"get", "post"}
+                else "other"
+                if normalized_method
+                else "missing",
+                "action": action if isinstance(action, str) else "",
+                "input_types": {},
+                "field_names": [],
+                "invalid_names": 0,
+                "disabled_fields": 0,
+                "malformed_attributes": False,
+            }
+            if len(values) != len(attrs):
+                self._login_summary["malformed_attributes"] = True
             if len(values) != len(attrs):
                 self.login_form_reasons.add("form_attributes_invalid")
             elif method.lower() != "post":
@@ -121,39 +139,72 @@ class GetLinks(HTMLParser):
                     "action": values["action"],
                     "fields": [],
                     "valid": True,
+                    "password_count": 0,
+                    "reasons": set(),
                 }
         elif tag == "input" and self._login_form is not None:
             name, kind = values.get("name"), (values.get("type") or "text").lower()
             if kind == "username":
                 kind = "text"
+            if kind == "password":
+                self._login_form["password_count"] += 1
             if kind in {"submit", "reset", "button", "image"}:
                 pass
             elif len(values) != len(attrs):
                 self._login_form["valid"] = False
-                self.login_form_reasons.add("input_attributes_invalid")
+                self._login_form["reasons"].add("input_attributes_invalid")
             elif "disabled" in values:
                 self._login_form["valid"] = False
-                self.login_form_reasons.add("input_disabled")
+                self._login_form["reasons"].add("input_disabled")
             elif not isinstance(name, str) or not re.fullmatch(
                 r"[A-Za-z0-9_.-]{1,128}", name
             ):
                 self._login_form["valid"] = False
-                self.login_form_reasons.add("input_name_invalid")
+                self._login_form["reasons"].add("input_name_invalid")
             elif kind not in {"text", "email", "password", "hidden"}:
                 self._login_form["valid"] = False
-                self.login_form_reasons.add("input_type_unsupported")
+                self._login_form["reasons"].add("input_type_unsupported")
             elif len(self._login_form["fields"]) >= 8:
                 self._login_form["valid"] = False
-                self.login_form_reasons.add("input_limit_exceeded")
+                self._login_form["reasons"].add("input_limit_exceeded")
             else:
                 value = values.get("value") or ""
                 if len(value) > 2048 or any(ord(c) < 32 or ord(c) > 126 for c in value):
                     self._login_form["valid"] = False
-                    self.login_form_reasons.add("input_value_invalid")
+                    self._login_form["reasons"].add("input_value_invalid")
                 else:
                     self._login_form["fields"].append(
                         (kind, name, value if kind == "hidden" else "")
                     )
+        if tag == "input" and self._login_summary is not None:
+            name = values.get("name")
+            kind = (values.get("type") or "text").lower()
+            if kind == "username":
+                kind = "text"
+            if kind not in {
+                "text",
+                "email",
+                "password",
+                "hidden",
+                "submit",
+                "reset",
+                "button",
+                "image",
+                "checkbox",
+                "radio",
+                "file",
+            }:
+                kind = "other"
+            counts = self._login_summary["input_types"]
+            counts[kind] = counts.get(kind, 0) + 1
+            if len(values) != len(attrs):
+                self._login_summary["malformed_attributes"] = True
+            if "disabled" in values:
+                self._login_summary["disabled_fields"] += 1
+            if isinstance(name, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name):
+                self._login_summary["field_names"].append((kind, name))
+            elif kind not in {"submit", "reset", "button", "image"}:
+                self._login_summary["invalid_names"] += 1
         if len(self.links) >= 32:
             return
         href = values.get("href")
@@ -198,7 +249,11 @@ class GetLinks(HTMLParser):
         if tag == "form" and self._login_form is not None:
             form = self._login_form
             fields = form["fields"]
-            if (
+            if form["password_count"]:
+                self.login_form_reasons.update(form["reasons"])
+            if not form["password_count"]:
+                pass
+            elif (
                 form["valid"]
                 and sum(kind in {"text", "email"} for kind, _, _ in fields) == 1
                 and sum(kind == "password" for kind, _, _ in fields) == 1
@@ -209,6 +264,10 @@ class GetLinks(HTMLParser):
                 self.invalid_login_form_count += 1
                 self.login_form_reasons.add("credential_cardinality_invalid")
             self._login_form = None
+        if tag == "form" and self._login_summary is not None:
+            if len(self.login_form_summaries) < 8:
+                self.login_form_summaries.append(self._login_summary)
+            self._login_summary = None
         if tag == "form" and self.form is not None:
             action, fields = self.form
             self.links.append(
@@ -230,11 +289,58 @@ class HTMLObservations(HTMLParser):
         self._definition_label = None
         self._definition_value = None
         self._definition_tag = None
+        self.table_rows = []
+        self.table_row_ids = []
+        self._table_id = None
+        self._table_counter = 0
+        self._table_row_id = None
+        self._table_row = None
+        self._table_cell = None
+        self._anchor = None
+        self.authenticated_session_cues = []
+        self.paragraphs = []
+        self._paragraph = None
+        self._paragraph_size = 0
+        self.headings = []
+        self._heading = None
+        self._heading_tag = None
+        self._heading_size = 0
+        self.containers = []
+        self._container_stack = []
 
     def handle_starttag(self, tag, attrs):
         values = dict(attrs)
         if len(values) != len(attrs):
+            if any(name == "data-beescan-owner-id" for name, _ in attrs):
+                for container in self._container_stack:
+                    container[3] = True
             return
+        if tag == "table":
+            self._table_counter += 1
+            self._table_id = self._table_counter
+        elif tag == "p" and self._paragraph is None and len(self.paragraphs) < 64:
+            self._paragraph = []
+            self._paragraph_size = 0
+        elif (
+            tag in {"h1", "h2", "h3", "h4", "h5", "h6"}
+            and self._heading is None
+            and len(self.headings) < 64
+        ):
+            self._heading = []
+            self._heading_tag = tag
+            self._heading_size = 0
+        if (
+            tag in {"div", "main", "section", "article", "aside"}
+            and len(self._container_stack) < 16
+        ):
+            self._container_stack.append([tag, [], set(), False])
+        elif tag == "tr":
+            self._table_row = []
+            self._table_row_id = self._table_id
+        elif tag in {"th", "td"} and self._table_row is not None:
+            self._table_cell = [tag, []]
+        elif tag == "a" and isinstance(values.get("href"), str):
+            self._anchor = [values["href"], []]
         if tag == "input":
             name, value = values.get("name"), values.get("value")
             if (
@@ -317,14 +423,119 @@ class HTMLObservations(HTMLParser):
         elif tag == "dd" and self._definition_label is not None:
             self._definition_value = []
             self._definition_tag = "dd"
+        if "data-beescan-owner-id" in values:
+            owner_id = values["data-beescan-owner-id"]
+            valid_owner_id = isinstance(owner_id, str) and re.fullmatch(
+                r"[A-Za-z0-9_.-]{1,128}", owner_id
+            )
+            for container in self._container_stack:
+                if valid_owner_id:
+                    container[2].add(owner_id)
+                else:
+                    container[3] = True
 
     def handle_data(self, data):
         if self._definition_tag == "dt" and self._definition_label is not None:
             self._definition_label.append(data)
         elif self._definition_tag == "dd" and self._definition_value is not None:
             self._definition_value.append(data)
+        if self._paragraph is not None:
+            if self._paragraph_size < 512:
+                value = data[: 512 - self._paragraph_size]
+                self._paragraph.append(value)
+                self._paragraph_size += len(value)
+        if self._heading is not None and self._heading_size < 512:
+            value = data[: 512 - self._heading_size]
+            self._heading.append(value)
+            self._heading_size += len(value)
+        for container in self._container_stack:
+            size = sum(len(part) for part in container[1])
+            if size < 2048:
+                container[1].append(" " + data[: 2047 - size])
+        if self._table_cell is not None:
+            self._table_cell[1].append(data)
+        if self._anchor is not None:
+            self._anchor[1].append(data)
 
     def handle_endtag(self, tag):
+        if tag in {"div", "main", "section", "article", "aside"}:
+            for index in range(len(self._container_stack) - 1, -1, -1):
+                if self._container_stack[index][0] == tag:
+                    container_tag, parts, owner_ids, owner_ambiguous = (
+                        self._container_stack.pop(index)
+                    )
+                    text = " ".join("".join(parts).split())
+                    usernames = tuple(
+                        match.group(1)
+                        for match in re.finditer(
+                            r"Your username is:\s*([A-Za-z0-9_.-]{1,128})",
+                            text,
+                            re.IGNORECASE,
+                        )
+                    )
+                    private_fields = set()
+                    for match in re.finditer(
+                        r"Your ([A-Za-z][A-Za-z0-9 _-]{0,63}) is:\s*(.{1,256}?)(?=\s+Your [A-Za-z]|$)",
+                        text,
+                        re.IGNORECASE,
+                    ):
+                        field = re.sub(
+                            r"[ -]+", "_", " ".join(match.group(1).split()).lower()
+                        )
+                        if (
+                            match.group(2).strip()
+                            and field not in {"username", "user_name", "visibility"}
+                            and not re.search(
+                                r"password|token|credential|session|auth|csrf",
+                                field,
+                                re.IGNORECASE,
+                            )
+                        ):
+                            private_fields.add(field)
+                    if len(self.containers) < 64:
+                        self.containers.append(
+                            (
+                                container_tag,
+                                usernames,
+                                tuple(sorted(private_fields)),
+                                tuple(sorted(owner_ids)),
+                                owner_ambiguous,
+                            )
+                        )
+                    break
+        if tag == "p" and self._paragraph is not None:
+            self.paragraphs.append(" ".join("".join(self._paragraph).split()))
+            self._paragraph = None
+            self._paragraph_size = 0
+        elif tag == self._heading_tag and self._heading is not None:
+            self.headings.append((tag, " ".join("".join(self._heading).split())))
+            self._heading = None
+            self._heading_tag = None
+            self._heading_size = 0
+        elif tag in {"th", "td"} and self._table_cell is not None:
+            cell_tag, parts = self._table_cell
+            if self._table_row is not None:
+                self._table_row.append(
+                    (cell_tag, " ".join("".join(parts).split()))
+                )
+            self._table_cell = None
+        elif tag == "tr" and self._table_row is not None:
+            if len(self.table_rows) < 64:
+                self.table_rows.append(self._table_row)
+                self.table_row_ids.append(self._table_row_id)
+            self._table_row = None
+            self._table_row_id = None
+        elif tag == "a" and self._anchor is not None:
+            href, parts = self._anchor
+            label = " ".join("".join(parts).split()).lower()
+            route = urlsplit(href).path.lower().rstrip("/").rsplit("/", 1)[-1]
+            if (
+                route in {"logout", "log-out", "signout", "sign-out"}
+                and label in {"log out", "logout", "sign out", "signout"}
+                and len(self.authenticated_session_cues) < 8
+            ):
+                self.authenticated_session_cues.append(href)
+            self._anchor = None
         if tag == "dt" and self._definition_tag == "dt":
             self._definition_tag = None
         elif tag == "dd" and self._definition_tag == "dd":
@@ -341,6 +552,8 @@ class HTMLObservations(HTMLParser):
             self._definition_label = None
             self._definition_value = None
             self._definition_tag = None
+        elif tag == "table":
+            self._table_id = None
 
 
 def observed_login_forms(body):
@@ -387,8 +600,109 @@ def observed_login_form_result(body):
     return forms, "unsupported_structure"
 
 
-def observe(body, media, origin, path, principal):
+def observed_login_form_diagnostic(
+    body, origin, current, expected_action, expected_fields
+):
+    if type(body) is not str or len(body.encode("utf-8")) > 73728:
+        raise ValueError("invalid_login_source")
+    parser = GetLinks()
+    parser.feed(body)
+    parser.close()
+    expected = sorted(
+        (kind, name)
+        for kind, name, _ in expected_fields
+        if kind in {"text", "email", "password"}
+    )
+    forms = []
+    for item in parser.login_form_summaries:
+        action = urlsplit(urljoin(origin + current, item["action"]))
+        method_matches = item["method"] == "post"
+        same_origin = action.scheme + "://" + action.netloc == origin
+        path_matches = action.path == expected_action
+        counts = item["input_types"]
+        actual = sorted(
+            (kind, name)
+            for kind, name in item["field_names"]
+            if kind in {"text", "email", "password"}
+        )
+        forms.append(
+            {
+                "method": item["method"],
+                "method_matches": method_matches,
+                "action_same_origin": same_origin,
+                "action_path_matches": path_matches,
+                "action_query_present": bool(action.query),
+                "action_fragment_present": bool(action.fragment),
+                "field_structure_matches": actual == expected,
+                "input_types": counts,
+                "unsupported_input_types": sorted(
+                    kind
+                    for kind in counts
+                    if kind
+                    not in {
+                        "text",
+                        "email",
+                        "password",
+                        "hidden",
+                        "submit",
+                        "reset",
+                        "button",
+                        "image",
+                    }
+                ),
+                "invalid_names": item["invalid_names"],
+                "disabled_fields": item["disabled_fields"],
+                "malformed_attributes": item["malformed_attributes"],
+                "password_field_count": counts.get("password", 0),
+                "username_field_count": counts.get("text", 0) + counts.get("email", 0),
+            }
+        )
+    return {
+        "form_count": min(parser.login_form_count, 256),
+        "form_count_truncated": parser.login_form_count > 256,
+        "forms": forms,
+    }
+
+
+LOGIN_FORM_PARSE_RESULTS = frozenset(
+    {
+        "not_recorded",
+        "not_checked",
+        "parse_error",
+        "registered",
+        "ambiguous",
+        "form_absent",
+        "form_attributes_invalid",
+        "form_method_invalid",
+        "form_action_invalid",
+        "form_enctype_invalid",
+        "input_attributes_invalid",
+        "input_disabled",
+        "input_name_invalid",
+        "input_type_unsupported",
+        "input_limit_exceeded",
+        "input_value_invalid",
+        "credential_cardinality_invalid",
+        "unsupported_structure",
+    }
+)
+
+
+def observe(body, media, origin, path, principal, *, diagnostic=None):
     links, objects, identity = [], [], None
+    marker_sources = set()
+    expected_principal_matches = False
+    logout_cue_present = False
+    private_data_observed = False
+    private_field_detected = False
+    private_data_exposure_confirmed = False
+    container_types = []
+    container_private_fields = set()
+    owner_confirmed_container_fields = set()
+    container_observed_private_fields = set()
+    paragraph_private_fields = set()
+    heading_private_fields = set()
+    table_private_fields = set()
     if media in {"text/html", "application/xhtml+xml"}:
         parser = GetLinks()
         parser.feed(body)
@@ -397,18 +711,243 @@ def observe(body, media, origin, path, principal):
         observations = HTMLObservations()
         observations.feed(body)
         observations.close()
-        candidates = {
-            item
-            for item in observations.identities
-            if item == (principal["account_id"], principal["role"])
+        username_table_rows = [
+            (row[1][1], table_id)
+            for row, table_id in zip(
+                observations.table_rows, observations.table_row_ids
+            )
+            if len(row) == 2
+            and row[0][0] == "th"
+            and row[0][1].lower() in {"username", "user name"}
+            and row[1][0] == "td"
+            and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", row[1][1])
+        ]
+        username_rows = [value for value, _ in username_table_rows]
+        paragraph_usernames = [
+            match.group(1)
+            for paragraph in observations.paragraphs
+            if (
+                match := re.fullmatch(
+                    r"Your username is:\s*([A-Za-z0-9_.-]{1,128})",
+                    paragraph,
+                    re.IGNORECASE,
+                )
+            )
+        ]
+        paragraph_accounts = [
+            match.group(1)
+            for paragraph in observations.paragraphs
+            if (
+                match := re.fullmatch(
+                    r"Your username is:\s*([A-Za-z0-9_.-]{1,128})",
+                    paragraph,
+                    re.IGNORECASE,
+                )
+            )
+        ]
+        heading_usernames = [
+            match.group(1)
+            for _, heading in observations.headings
+            if (
+                match := re.fullmatch(
+                    r"Your username is:\s*([A-Za-z0-9_.-]{1,128})",
+                    heading,
+                    re.IGNORECASE,
+                )
+            )
+        ]
+        heading_accounts = heading_usernames
+        marker_sources.update(
+            {"data-beescan-principal-id" for _ in observations.identities}
+        )
+        marker_sources.update({"table[th=username]" for _ in username_rows})
+        marker_sources.update({"p[username]" for _ in paragraph_usernames})
+        marker_sources.update({"heading[username]" for _ in heading_usernames})
+        paragraph_private_fields = set()
+        for paragraph in observations.paragraphs:
+            match = re.fullmatch(
+                r"Your ([A-Za-z][A-Za-z0-9 _-]{0,63}) is:\s*(.{1,256})",
+                paragraph,
+                re.IGNORECASE,
+            )
+            if match is None:
+                continue
+            label = " ".join(match.group(1).split()).lower()
+            field = re.sub(r"[ -]+", "_", label)
+            if (
+                match.group(2).strip()
+                and field not in {"username", "user_name", "visibility"}
+                and not re.search(
+                    r"password|token|credential|session|auth|csrf", field, re.IGNORECASE
+                )
+            ):
+                paragraph_private_fields.add(field)
+        container_types = sorted({tag for tag, _, _, _, _ in observations.containers})
+        container_observed_private_fields = {
+            field for _, _, fields, _, _ in observations.containers for field in fields
         }
-        if len(candidates) == 1:
+        for _, usernames, fields, owner_ids, owner_ambiguous in observations.containers:
+            if (
+                len(usernames) == 1
+                and not owner_ambiguous
+                and owner_ids in {(), (usernames[0],)}
+            ):
+                container_private_fields.update(fields)
+                if usernames[0] == principal["account_id"]:
+                    owner_confirmed_container_fields.update(fields)
+        heading_private_fields = set()
+        for _, heading in observations.headings:
+            match = re.fullmatch(
+                r"Your ([A-Za-z][A-Za-z0-9 _-]{0,63}) is:\s*(.{1,256})",
+                heading,
+                re.IGNORECASE,
+            )
+            if match is None:
+                continue
+            label = " ".join(match.group(1).split()).lower()
+            field = re.sub(r"[ -]+", "_", label)
+            if (
+                match.group(2).strip()
+                and field not in {"username", "user_name", "visibility"}
+                and not re.search(
+                    r"password|token|credential|session|auth|csrf", field, re.IGNORECASE
+                )
+            ):
+                heading_private_fields.add(field)
+        table_private_fields = set()
+        if len({table_id for _, table_id in username_table_rows}) == 1:
+            username_table_id = username_table_rows[0][1]
+            for row, table_id in zip(
+                observations.table_rows, observations.table_row_ids
+            ):
+                if (
+                    table_id != username_table_id
+                    or len(row) != 2
+                    or row[0][0] != "th"
+                    or row[1][0] != "td"
+                ):
+                    continue
+                label = " ".join(row[0][1].split()).lower()
+                field = re.sub(r"[ -]+", "_", label)
+                if (
+                    row[1][1].strip()
+                    and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", field)
+                    and field not in {"username", "user_name", "visibility"}
+                    and not re.search(
+                        r"password|token|credential|session|auth|csrf",
+                        field,
+                        re.IGNORECASE,
+                    )
+                ):
+                    table_private_fields.add(field)
+        private_field_detected = bool(
+            paragraph_private_fields
+            or heading_private_fields
+            or table_private_fields
+            or any(fields for _, _, fields, _, _ in observations.containers)
+        )
+        same_origin_session_cue = any(
+            (parsed := urlsplit(urljoin(origin + path, href))).scheme
+            + "://"
+            + parsed.netloc
+            == origin
+            and parsed.path.lower().rstrip("/").rsplit("/", 1)[-1]
+            in {"logout", "log-out", "signout", "sign-out"}
+            and not parsed.query
+            and not parsed.fragment
+            for href in observations.authenticated_session_cues
+        )
+        logout_cue_present = same_origin_session_cue
+        parsed_path = urlsplit(path)
+        if (
+            same_origin_session_cue
+            and parsed_path.path.startswith("/")
+            and parsed_path.path == path.split("?", 1)[0]
+            and not parsed_path.fragment
+            and len(set((*paragraph_accounts, *heading_accounts, *username_rows))) == 1
+            and (paragraph_accounts or heading_accounts or username_rows)
+            and (
+                paragraph_private_fields
+                or heading_private_fields
+                or table_private_fields
+                or container_private_fields
+            )
+        ):
+            try:
+                query_pairs = parse_qsl(
+                    parsed_path.query,
+                    strict_parsing=True,
+                    keep_blank_values=True,
+                )
+            except ValueError:
+                query_pairs = []
+            if len(query_pairs) == 1:
+                parameter, object_id = query_pairs[0]
+                if (
+                    parameter.lower() in {"id", "user_id", "account_id"}
+                    and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", object_id)
+                    and parsed_path.query == urlencode([(parameter, object_id)])
+                    and object_id
+                    in {*paragraph_accounts, *heading_accounts, *username_rows}
+                ):
+                    objects.append(
+                        {
+                            "url": path,
+                            "object_key": parameter,
+                            "object_selector": "query[" + parameter + "]",
+                            "id": object_id,
+                            "owner": object_id,
+                            "owner_selector": (
+                                "table[th=username]"
+                                if username_rows
+                                else "p[username]"
+                                if paragraph_accounts
+                                else "heading[username]"
+                            ),
+                            "fields": tuple(
+                                sorted(
+                                    paragraph_private_fields
+                                    | heading_private_fields
+                                    | table_private_fields
+                                    | container_private_fields
+                                )[:8]
+                            ),
+                            "visibility": "private",
+                            "type": "account",
+                        }
+                    )
+        identity_markers = [
+            (item[0], item[1], "data-beescan-principal-id")
+            for item in observations.identities
+        ]
+        identity_markers.extend(
+            (value, None, "table[th=username]") for value in username_rows
+        )
+        identity_markers.extend(
+            (value, None, "p[username]") for value in paragraph_usernames
+        )
+        identity_markers.extend(
+            (value, None, "heading[username]") for value in heading_usernames
+        )
+        identity_values = {item[0] for item in identity_markers}
+        if identity_values == {principal["account_id"]} and all(
+            role is None or role == principal["role"] for _, role, _ in identity_markers
+        ):
+            source = next(
+                (
+                    marker
+                    for _, _, marker in identity_markers
+                    if marker != "data-beescan-principal-id"
+                ),
+                "data-beescan-principal-id",
+            )
             identity = (
                 path,
-                "data-beescan-principal-id",
-                "data-beescan-role",
+                source,
+                "identity_marker",
                 principal["account_id"],
             )
+            expected_principal_matches = True
         for (
             object_id,
             owner,
@@ -432,6 +971,10 @@ def observe(body, media, origin, path, principal):
                     "type": object_type,
                 }
             )
+        private_field_detected = private_field_detected or any(
+            item.get("visibility") == "private" and bool(item.get("fields"))
+            for item in objects
+        )
         ordinary = {}
         ambiguous_inputs = set()
         for name, value in observations.inputs:
@@ -445,8 +988,7 @@ def observe(body, media, origin, path, principal):
         object_identity_fields = {
             name: value
             for name, value in ordinary.items()
-            if name.lower()
-            in {"account", "account_id", "principal", "user", "user_id", "username"}
+            if name.lower() in {"account", "account_id", "principal", "user_id"}
         }
         identity_fields = {
             name: value
@@ -457,12 +999,14 @@ def observe(body, media, origin, path, principal):
             identity_name = next(iter(identity_fields))
             ordinary_identity = (
                 path,
-                "input[name=" + identity_name + "]",
-                "",
+                "input[identity-field]",
+                "logout" if same_origin_session_cue else "",
                 principal["account_id"],
             )
             if identity is None:
                 identity = ordinary_identity
+                marker_sources.add(ordinary_identity[1])
+                expected_principal_matches = True
             elif identity != ordinary_identity:
                 raise ValueError("ambiguous_identity_observation")
         definitions = {}
@@ -478,20 +1022,21 @@ def observe(body, media, origin, path, principal):
         definition_identity_fields = {
             label: value
             for label, value in definitions.items()
-            if label
-            in {"account", "account id", "principal", "user", "user id", "username"}
+            if label in {"account", "account id", "principal", "user id"}
             and value == principal["account_id"]
         }
         if len(definition_identity_fields) == 1:
             definition_label = next(iter(definition_identity_fields))
             definition_identity = (
                 path,
-                "dl[dt=" + definition_label + "]",
-                "",
+                "dl[identity-field]",
+                "logout" if same_origin_session_cue else "",
                 principal["account_id"],
             )
             if identity is None:
                 identity = definition_identity
+                marker_sources.add(definition_identity[1])
+                expected_principal_matches = True
             elif identity != definition_identity:
                 raise ValueError("ambiguous_identity_observation")
         private_fields = tuple(
@@ -605,7 +1150,7 @@ def observe(body, media, origin, path, principal):
         visited = 0
 
         def walk(node, prefix="", depth=0):
-            nonlocal identity, visited
+            nonlocal expected_principal_matches, identity, visited
             visited += 1
             if visited > 256 or depth > 4 and type(node) in {list, dict}:
                 raise ValueError("discovery_structure_limit")
@@ -642,6 +1187,8 @@ def observe(body, media, origin, path, principal):
                     if identity is not None and identity != candidate:
                         raise ValueError("ambiguous_identity_observation")
                     identity = candidate
+                    marker_sources.add(prefix + key)
+                    expected_principal_matches = True
             href = node.get("href", node.get("url"))
             if type(href) is str:
                 links.append(href)
@@ -716,6 +1263,120 @@ def observe(body, media, origin, path, principal):
                     )
 
         walk(data)
+    if diagnostic is not None:
+        if type(diagnostic) is not dict:
+            raise TypeError("invalid_observation_diagnostic")
+        private_object_count = sum(
+            item.get("visibility") == "private" and bool(item.get("fields"))
+            for item in objects
+        )
+        owned_private_object_count = sum(
+            item.get("owner") == principal["account_id"]
+            and item.get("visibility") == "private"
+            and bool(item.get("fields"))
+            for item in objects
+        )
+        private_field_detected = private_field_detected or any(
+            item.get("visibility") == "private" and bool(item.get("fields"))
+            for item in objects
+        )
+        request_path = urlsplit(path)
+        try:
+            request_query = (
+                parse_qsl(
+                    request_path.query,
+                    strict_parsing=True,
+                    keep_blank_values=True,
+                )
+                if request_path.query
+                else []
+            )
+            request_query_valid = not ("?" in path and not request_path.query)
+        except ValueError:
+            request_query = []
+            request_query_valid = False
+        account_query = [
+            (name, value)
+            for name, value in request_query
+            if name.lower() in {"id", "user_id", "account_id"}
+        ]
+        request_owner_matches = request_query_valid and (
+            not account_query
+            or len(request_query) == 1
+            and len(account_query) == 1
+            and account_query[0][1] == principal["account_id"]
+            and request_path.query == urlencode(account_query)
+        )
+        private_data_exposure_confirmed = bool(
+            request_owner_matches
+            and (
+                any(
+                    item.get("owner") == principal["account_id"]
+                    and item.get("visibility") == "private"
+                    and bool(item.get("fields"))
+                    for item in objects
+                )
+                or (
+                    expected_principal_matches
+                    and logout_cue_present
+                    and owner_confirmed_container_fields
+                )
+            )
+        )
+        # Compatibility field now reflects owner-confirmed exposure, not mere
+        # presence of private-looking text.
+        private_data_observed = private_data_exposure_confirmed
+        diagnostic.update(
+            identity_observed=identity is not None,
+            identity_matches_principal=(
+                identity is not None and identity[3] == principal["account_id"]
+            ),
+            identity_marker_sources=sorted(marker_sources),
+            expected_principal_matches=expected_principal_matches,
+            logout_cue_present=logout_cue_present,
+            identity_visible_in_response=expected_principal_matches,
+            private_field_detected=private_field_detected,
+            private_data_exposure_confirmed=private_data_exposure_confirmed,
+            private_data_observed=private_data_observed,
+            container_types=container_types[:8]
+            if media in {"text/html", "application/xhtml+xml"}
+            else [],
+            username_marker_present=bool(marker_sources),
+            private_field_present=private_field_detected,
+            discovered_private_fields=sorted(
+                {
+                    *paragraph_private_fields,
+                    *heading_private_fields,
+                    *table_private_fields,
+                    *container_observed_private_fields,
+                }
+            )[:8],
+            private_field_owner_matches=bool(
+                request_owner_matches
+                and (
+                    owner_confirmed_container_fields
+                    or any(
+                        item.get("owner") == principal["account_id"]
+                        and item.get("visibility") == "private"
+                        and bool(item.get("fields"))
+                        for item in objects
+                    )
+                )
+            ),
+            private_object_count=private_object_count,
+            owned_private_object_count=owned_private_object_count,
+            rejection_reason=(
+                "identity_not_observed"
+                if identity is None
+                else "identity_principal_mismatch"
+                if identity[3] != principal["account_id"]
+                else "private_object_not_observed"
+                if not private_object_count
+                else "object_owner_not_confirmed"
+                if not owned_private_object_count
+                else None
+            ),
+        )
     return (
         identity,
         objects[:32],

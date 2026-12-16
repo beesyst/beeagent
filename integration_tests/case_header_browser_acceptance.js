@@ -2,10 +2,11 @@ const fs = require('node:fs');
 const assert = require('node:assert/strict');
 const crypto = require('node:crypto');
 const { chromium } = require(process.argv[2]);
-const [caseA, caseB, output, storage, base, deleteCase, deleteUpload] = process.argv.slice(3);
+const [caseA, caseB, output, storage, base, deleteCase, deleteUpload, expiredNewCaseNonce] = process.argv.slice(3);
+const liveRunNames = () => fs.readdirSync(`${storage}/runs`).filter(name => !name.startsWith('.delete-') && !name.startsWith('.delete-pending-'));
 
 (async () => {
-  const browser = await chromium.launch({ executablePath: process.env.BEEAGENT_BROWSER_EXECUTABLE, headless: true, args: ['--no-sandbox'] });
+  const browser = await chromium.launch({ executablePath: process.env.BEEAGENT_BROWSER_EXECUTABLE || '/usr/bin/google-chrome', headless: true, chromiumSandbox: true });
   const page = await browser.newPage();
   const externalRequests = [];
   await page.route('**/*', route => {
@@ -102,9 +103,9 @@ const [caseA, caseB, output, storage, base, deleteCase, deleteUpload] = process.
     events.push({ label: 'graph_isolation', stage, ...graph });
   }
   page.on('pageerror', error => errors.push(error.message));
-  page.on('response', response => {
+  page.on('response', async response => {
     const url = new URL(response.url());
-    if (url.pathname === '/beescan' || url.pathname === '/api/beescan/status' || url.pathname === '/api/actions/execute') events.push({ label: 'response', stage, path: url.pathname, case_id: url.searchParams.get('run_id'), canvas: url.searchParams.get('canvas'), status: response.status() });
+    if (url.pathname === '/beescan' || url.pathname === '/api/beescan/status' || url.pathname === '/api/actions/execute') events.push({ label: 'response', stage, path: url.pathname, case_id: url.searchParams.get('run_id'), canvas: url.searchParams.get('canvas'), status: response.status(), error: response.status() >= 400 && url.pathname === '/api/actions/execute' ? await response.text() : undefined });
     if (response.status() >= 400) failures.push({ path: url.pathname, status: response.status() });
   });
   page.on('requestfinished', request => {
@@ -360,7 +361,8 @@ const [caseA, caseB, output, storage, base, deleteCase, deleteUpload] = process.
     assert.equal(await page.locator('[data-workspace-case-header], [data-chat-composer], [data-managed-terminal]').count(), 0);
     await page.screenshot({ path: output + '.bootstrap-failure.png' });
     await page.unroute('**/api/actions/execute?*');
-    await page.getByRole('button', { name: 'Повторить', exact: true }).click();
+    assert.equal(await page.getByRole('button', { name: 'Повторить', exact: true }).isDisabled(), true);
+    await page.reload();
     await page.waitForURL(url => /^web-chat-[a-f0-9]{48}$/.test(url.searchParams.get('run_id')));
     const retryUrl = new URL(page.url());
     assert.notEqual(retryUrl.searchParams.get('run_id'), bootstrapId);
@@ -425,24 +427,78 @@ const [caseA, caseB, output, storage, base, deleteCase, deleteUpload] = process.
     await page.waitForURL('**/*run_id=' + caseA + '*');
     assert.equal(await page.locator('[data-canvas-workspace]').getAttribute('data-workspace-case-id'), caseA);
     await verifyGraph(caseA, caseB);
+    stage = 'stale_target_modal';
+    const targetDocuments = documents;
+    const targetAction = await page.locator('[data-beeui-chat]').evaluate(node => JSON.parse(node.getAttribute('data-composer')).menu.items.find(item => item.id === 'target').action);
+    await page.locator('[data-chat-menu="target"]').evaluate(node => node.click());
+    const targetDialog = page.getByRole('dialog').filter({ has: page.locator('input[name="value"]') });
+    await targetDialog.waitFor();
+    await targetDialog.locator('input[name="value"]').fill('https://fresh.example');
+    const concurrentTarget = await page.evaluate(async action => {
+      const csrf = await (await fetch('/auth/csrf')).json();
+      const response = await fetch('/api/actions/execute?lang=ru', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf.data.csrf_token }, body: JSON.stringify({ action_id: action.action_id, payload: { ...action.args, value: 'https://previous.example' } }) });
+      return response.json();
+    }, targetAction);
+    assert.equal(concurrentTarget.ok, true);
+    await targetDialog.locator('button[type="submit"]').click();
+    await targetDialog.waitFor({ state: 'hidden' });
+    await page.waitForFunction(() => document.querySelector('[data-chip-id="target"]')?.textContent.includes('https://fresh.example'));
+    assert.equal(documents, targetDocuments);
+    stage = 'result_modal';
+    await page.waitForTimeout(1000);
+    const resultDetails = await page.evaluate(async id => {
+      const href = '/beescan/cases/' + id + '?lang=ru';
+      const started = performance.now();
+      const response = await fetch(href, { credentials: 'same-origin', redirect: 'manual' });
+      const markup = await response.text();
+      const parsed = new DOMParser().parseFromString(markup, 'text/html');
+      const workspace = document.querySelector('[data-beeui-chat]');
+      const card = workspace.querySelector('[data-chat-result-template]').content.firstElementChild.cloneNode(true);
+      card.setAttribute('href', href);
+      card.querySelector('[data-execution-name]').textContent = 'Result';
+      workspace.append(card);
+      return { status: response.status, redirected: response.redirected, type: response.headers.get('content-type'), bytes: new TextEncoder().encode(markup).length, elapsed: performance.now() - started, detail: !!parsed.querySelector('.beeui-detail-sections, .page-body') };
+    }, caseA);
+    assert.equal(resultDetails.status, 200);
+    assert.match(resultDetails.type, /^text\/html/);
+    assert(resultDetails.bytes > 0 && resultDetails.detail);
+    events.push({ label: 'result_response', stage, ...resultDetails });
+    const resultCard = page.locator('[data-beeui-chat] > .beeui-result-card').last();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await resultCard.click();
+      const resultDialog = page.locator('.modal.show').filter({ hasText: 'Result' });
+      await resultDialog.locator('.modal-body .beeui-detail-sections, .modal-body .page-body').first().waitFor();
+      await resultDialog.locator('[data-bs-dismiss="modal"]').first().click();
+      await resultDialog.waitFor({ state: 'hidden' });
+    }
+    assert.equal(documents, targetDocuments);
+    await resultCard.evaluate(node => node.remove());
+    const clearedTarget = await page.evaluate(async id => {
+      const projection = await (await fetch('/api/beescan/status?run_id=' + id + '&lang=ru&canvas=controls')).json();
+      const action = projection.data.presentation.canvas_composer.menu.items.find(item => item.id === 'target').action;
+      const csrf = await (await fetch('/auth/csrf')).json();
+      const response = await fetch('/api/actions/execute?lang=ru', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrf.data.csrf_token }, body: JSON.stringify({ action_id: action.action_id, payload: { ...action.args, value: '' } }) });
+      return response.json();
+    }, caseA);
+    assert.equal(clearedTarget.ok, true);
+    await page.reload();
     stage = 'existing_case_delayed_response';
     const documentsBeforeSend = documents;
     await snapshot('before_send');
     const staleNonce = await page.locator('[data-workspace-case-title]').evaluate(node => JSON.parse(node.getAttribute('data-workspace-title-rename')).args.nonce);
-    let releaseResponse, responseHeld, responseSettled, intercepted = false;
-    const held = new Promise(resolve => { responseHeld = resolve; });
+    let releaseResponse, controlsIntercepted = false;
     const gate = new Promise(resolve => { releaseResponse = resolve; });
-    const settled = new Promise(resolve => { responseSettled = resolve; });
-    let controlsHeldResolve, controlsSettledResolve, controlsIntercepted = false;
+    let controlsHeldResolve, controlsSettledResolve;
     const controlsHeld = new Promise(resolve => { controlsHeldResolve = resolve; });
     const controlsSettled = new Promise(resolve => { controlsSettledResolve = resolve; });
     await page.route('**/api/beescan/status?*', async (route, request) => {
       const url = new URL(request.url());
       if (!controlsIntercepted && url.searchParams.get('run_id') === caseA && url.searchParams.get('canvas') === 'controls') {
-        controlsIntercepted = true;
         const response = await route.fetch();
         const envelope = await response.json();
         const header = envelope.data?.presentation?.canvas_header;
+        if (header?.title !== 'Анализ HTTP') return route.fulfill({ response });
+        controlsIntercepted = true;
         events.push({ label: 'controls_held', stage, case_id: header?.case_id || null, title: header?.title || null, version: header?.version || null, action_digest: header?.rename?.args?.nonce ? digest(header.rename.args.nonce) : null, status: response.status() });
         controlsHeldResolve();
         await gate;
@@ -450,35 +506,16 @@ const [caseA, caseB, output, storage, base, deleteCase, deleteUpload] = process.
         controlsSettledResolve();
       } else await route.continue();
     });
-    await page.route('**/beescan?*', async (route, request) => {
-      if (!intercepted && request.resourceType() === 'fetch' && new URL(request.url()).searchParams.get('run_id') === caseA && await page.locator('[data-workspace-case-title]').getAttribute('aria-busy') === 'true') {
-        intercepted = true;
-        const response = await route.fetch();
-        const markup = await response.text();
-        const html = await page.evaluate(source => {
-          const root = new DOMParser().parseFromString(source, 'text/html').querySelector('[data-workspace-case-title]');
-          let nonce = null;
-          try { nonce = JSON.parse(root?.getAttribute('data-workspace-title-rename')).args.nonce; } catch (_) {}
-          return { title: root?.textContent.trim() || null, nonce };
-        }, markup);
-        await snapshot('html_held', html.title, html.nonce ? digest(html.nonce) : null);
-        responseHeld();
-        await gate;
-        await route.fulfill({ response });
-        responseSettled();
-      } else await route.continue();
-    });
     await page.locator('[data-chat-composer] textarea[name="message"]').fill('Проверь заголовки HTTP');
     await page.locator('[data-chat-composer] button[type="submit"]').click();
-    await Promise.race([Promise.all([held, controlsHeld]), page.waitForTimeout(15000).then(() => { throw new Error('Delayed Case responses were not requested'); })]);
+    await Promise.race([controlsHeld, page.waitForTimeout(15000).then(() => { throw new Error('Updated Case header response was not requested'); })]);
     assert.equal(await page.locator('[data-workspace-case-title]').getAttribute('aria-busy'), 'true');
     assert(await page.locator('[data-workspace-case-title]').isDisabled());
     await page.screenshot({ path: output + '.delayed.png' });
     await snapshot('before_release');
     releaseResponse();
-    await Promise.all([settled, controlsSettled]);
+    await controlsSettled;
     await snapshot('after_release');
-    await page.unroute('**/beescan?*');
     await page.unroute('**/api/beescan/status?*');
     try {
       await page.waitForFunction(() => document.querySelector('[data-workspace-case-title]')?.textContent.trim() === 'Анализ HTTP', null, { timeout: 15000 });
@@ -622,10 +659,43 @@ const [caseA, caseB, output, storage, base, deleteCase, deleteUpload] = process.
     page.on('request', request => {
       if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/actions/execute' && request.postDataJSON().action_id === 'beescan_conversation_create') createPosts += 1;
     });
+    const staleAge = await page.locator('[data-workspace-new-case]').evaluate((button, nonce) => {
+      const action = JSON.parse(button.getAttribute('data-workspace-new-case'));
+      action.args.nonce = nonce;
+      button.setAttribute('data-workspace-new-case', JSON.stringify(action));
+      return Math.floor(Date.now() / 1000) - Number(nonce.split('.')[0]);
+    }, expiredNewCaseNonce);
+    assert(staleAge > 600, `new Case HTML action fixture must be expired: ${staleAge}`);
+    events.push({ label: 'expired_new_case_action', age_seconds: staleAge });
     await page.locator('[data-workspace-new-case]').evaluate(button => { button.click(); button.click(); });
     await page.waitForFunction(id => document.querySelector('[data-canvas-workspace]')?.dataset.workspaceCaseId !== id, duplicateId);
     await verifyHeader('Noname');
     assert.equal(createPosts, 1);
+    events.push({ label: 'expired_new_case_created', create_posts: createPosts });
+    const runsBeforeAmbiguousPost = liveRunNames();
+    let ambiguousCreatePosts = 0;
+    await page.route('**/api/actions/execute?*', async route => {
+      if (route.request().postDataJSON().action_id !== 'beescan_conversation_create') return route.continue();
+      ambiguousCreatePosts += 1;
+      const response = await route.fetch();
+      assert.equal(response.status(), 200);
+      await route.abort('failed');
+    });
+    const lostCreateResponse = page.waitForEvent('requestfailed', request =>
+      request.method() === 'POST' && new URL(request.url()).pathname === '/api/actions/execute'
+    );
+    await page.locator('[data-workspace-new-case]').click();
+    await lostCreateResponse;
+    await page.locator('[data-workspace-case-error]').filter({ hasText: 'Проверьте список кейсов, прежде чем повторять.' }).waitFor();
+    assert.equal(await page.locator('[data-workspace-new-case]').isDisabled(), true);
+    assert.equal(ambiguousCreatePosts, 1);
+    assert.equal(liveRunNames().length, runsBeforeAmbiguousPost.length + 1);
+    await page.locator('[data-workspace-new-case]').evaluate(button => button.click());
+    await page.waitForTimeout(100);
+    assert.equal(ambiguousCreatePosts, 1);
+    assert.equal(liveRunNames().length, runsBeforeAmbiguousPost.length + 1);
+    events.push({ label: 'ambiguous_create_response', accepted_cases: 1, repeated_posts: ambiguousCreatePosts, button_disabled: true });
+    await page.unroute('**/api/actions/execute?*');
     await page.goBack();
     await verifyHeader('Кейс A новый');
     await page.goForward();
@@ -657,17 +727,32 @@ const [caseA, caseB, output, storage, base, deleteCase, deleteUpload] = process.
     assert.deepEqual(fs.readFileSync(`${storage}/runs/${currentId}/module-beescan/web_owner.json`), neighborBefore);
     assert.equal((await page.request.get(base + '/beescan?run_id=' + duplicateId)).status(), 403);
     stage = 'delete_active_case';
+    const runsBeforeActiveDelete = liveRunNames().length;
     await page.getByRole('button', { name: 'Действия кейса', exact: true }).click();
     await page.locator('[data-workspace-case-menu] > [data-workspace-delete]').click();
     deleteDialog = page.getByRole('dialog');
     assert((await deleteDialog.innerText()).includes('Удалить „Noname“? Это действие нельзя отменить.'));
     assert(!(await deleteDialog.innerText()).includes(currentId));
+    const deleteNavigation = page.waitForNavigation({ waitUntil: 'load' });
     await deleteDialog.getByRole('button', { name: 'Удалить', exact: true }).click();
-    await page.waitForURL(url => url.searchParams.has('run_id') && url.searchParams.get('run_id') !== currentId);
+    await deleteNavigation;
+    assert.equal(new URL(page.url()).searchParams.get('run_id'), null);
     assert(!fs.existsSync(`${storage}/runs/${currentId}`));
     assert.equal((await page.request.get(base + '/beescan?run_id=' + currentId)).status(), 403);
+    assert.equal(liveRunNames().length, runsBeforeActiveDelete - 1);
+    assert.equal(await page.locator('[data-workspace-case-header], [data-chat-composer]').count(), 0);
+    await page.waitForTimeout(100);
+    await page.reload();
+    assert.equal(new URL(page.url()).searchParams.get('run_id'), null);
+    assert.equal(liveRunNames().length, runsBeforeActiveDelete - 1);
+    await page.goBack();
+    assert.notEqual(new URL(page.url()).searchParams.get('run_id'), currentId);
+    await page.goForward();
+    assert.equal(new URL(page.url()).searchParams.get('run_id'), null);
+    assert.equal(await page.locator('[data-workspace-case-header], [data-chat-composer]').count(), 0);
     assert(fs.existsSync(`${storage}/runs/${caseA}`));
     assert.deepEqual(snapshotTree(`${storage}/runs/${caseB}`), otherBefore);
+    await page.goto(base + '/beescan?lang=ru&run_id=' + caseB);
     stage = 'delete_nonempty_case';
     await openCases();
     await findCase(caseA);
@@ -685,21 +770,23 @@ const [caseA, caseB, output, storage, base, deleteCase, deleteUpload] = process.
     await attachmentRow.getByRole('button', { name: /Действия:/ }).click();
     await page.locator('.beeui-workspace-row-overlay').getByRole('button', { name: 'Удалить', exact: true }).click();
     deleteDialog = page.getByRole('dialog');
+    const ownerPath = `${storage}/runs/${deleteCase}/module-beescan/web_owner.json`;
+    const ownerRecord = fs.readFileSync(ownerPath);
+    fs.unlinkSync(ownerPath);
+    await deleteDialog.getByRole('button', { name: 'Удалить', exact: true }).click();
+    await page.waitForFunction(() => document.querySelector('.beeui-action-message')?.textContent.includes('невозможно подтвердить принадлежность'));
+    assert(events.some(event => event.label === 'response' && event.path === '/api/actions/execute' && event.status === 409 && event.error?.includes('ownership_unconfirmed')));
+    fs.writeFileSync(ownerPath, ownerRecord, { mode: 0o600 });
     await deleteDialog.getByRole('button', { name: 'Удалить', exact: true }).click();
     await deleteDialog.waitFor({ state: 'hidden' });
     assert(!fs.existsSync(`${storage}/runs/${deleteCase}`));
     assert(!fs.existsSync(`${storage}/attachments/${deleteUpload}`));
     assert.equal((await page.request.get(base + '/beescan?run_id=' + deleteCase)).status(), 403);
-    stage = 'delete_terminal_history_and_child';
     await openCases();
-    await findCase(caseB);
-    const terminalRow = page.locator('[data-workspace-case-item="' + caseB + '"]');
-    await terminalRow.getByRole('button', { name: /Действия:/ }).click();
-    await page.locator('.beeui-workspace-row-overlay').getByRole('button', { name: 'Удалить', exact: true }).click();
-    deleteDialog = page.getByRole('dialog');
-    await deleteDialog.getByRole('button', { name: 'Удалить', exact: true }).click();
-    await deleteDialog.waitFor({ state: 'hidden' });
-    assert(!fs.existsSync(`${storage}/runs/${caseB}`));
+    assert.equal(await page.locator('[data-workspace-case-item="' + deleteCase + '"]').count(), 0);
+    await page.reload();
+    await openCases();
+    assert.equal(await page.locator('[data-workspace-case-item="' + deleteCase + '"]').count(), 0);
     await page.evaluate(() => localStorage.setItem('beeui-theme', 'dark'));
     const english = new URL(page.url());
     english.searchParams.set('lang', 'en');
@@ -739,6 +826,18 @@ const [caseA, caseB, output, storage, base, deleteCase, deleteUpload] = process.
       await touchPage.getByRole('button', { name: 'Cases', exact: true }).tap();
       await touchPage.getByRole('searchbox', { name: 'Search Cases' }).waitFor();
     } finally { await touchContext.close(); }
+    stage = 'delete_terminal_history_and_child';
+    await page.goto(base + '/beescan?lang=ru&run_id=' + caseB);
+    await openCases();
+    await findCase(caseB);
+    const terminalRow = page.locator('[data-workspace-case-item="' + caseB + '"]');
+    await terminalRow.getByRole('button', { name: /Действия:/ }).click();
+    await page.locator('.beeui-workspace-row-overlay').getByRole('button', { name: 'Удалить', exact: true }).click();
+    deleteDialog = page.getByRole('dialog');
+    assert((await deleteDialog.innerText()).includes('Удалить „Кейс B“? Это действие нельзя отменить.'));
+    await deleteDialog.getByRole('button', { name: 'Удалить', exact: true }).click();
+    await deleteDialog.waitFor({ state: 'hidden' });
+    assert(!fs.existsSync(`${storage}/runs/${caseB}`));
     assert.deepEqual(errors, []);
     assert.deepEqual(externalRequests, []);
     stage = 'complete';

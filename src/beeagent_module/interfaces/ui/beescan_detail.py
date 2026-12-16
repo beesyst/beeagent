@@ -1,7 +1,7 @@
 from datetime import datetime
-from urllib.parse import urlencode
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
-from beeagent_module.integrations.beescan.case_state import digest
+from beeagent_module.integrations.beescan.case_state import digest, load_case
 from beeagent_module.integrations.beescan.progress import _REASONS, _identifier
 from beeagent_module.interfaces.ui.conversation import (
     case_href,
@@ -80,70 +80,670 @@ def _graph(host, view, actor, locale, findings, *, include_terminal=False):
     if state["revision"] != view["revision"]:
         raise ValueError("web_status_changed")
     runs = state["runs"]
-    root_id = None
     nodes = []
     edges = []
-    incomplete = len(runs) > 25
-    run_groups = {}
+    incomplete = False
     entries = []
     audit_rows = []
 
-    def attach(parent, node, relationship):
-        nonlocal incomplete
-        if len(nodes) >= 150:
-            incomplete = True
-            return False
-        nodes.append(node)
-        if parent:
-            edges.append(
+    entity_ids = {}
+    entity_evidence = {}
+    source_views = {}
+    resource_evidence = {}
+    resource_nodes_by_path = {}
+    resource_nodes_by_response = {}
+    resource_origins = {}
+    seen_edges = set()
+    node_limit = 4096
+    resource_exact_urls = set()
+    graph_resource_urls = set()
+    static_resource_urls = set()
+    resource_group_ids = set()
+    resource_observation_count = 0
+
+    def resource_identity(origin, relative_url):
+        parsed = urlsplit(relative_url)
+        parameter_names = tuple(
+            sorted(
                 {
-                    "id": "contains:" + node["id"],
-                    "source": parent,
-                    "target": node["id"],
-                    "label": relationship,
+                    name
+                    for name, _ in parse_qsl(
+                        parsed.query, keep_blank_values=True, strict_parsing=False
+                    )
                 }
             )
-        return True
-
-    if state["context"].get("target"):
-        attach(
-            root_id,
-            {
-                "id": "target:" + digest([case_id, state["context"]["target"]]),
-                "kind": "observation",
-                "label": "Цель сохранена" if ru else "Target bound",
-            },
-            "Контекст кейса" if ru else "Case context",
         )
-    for message in state["messages"][-50:]:
-        if (
-            message.get("sender") == "operator"
-            and message.get("type") == "investigation_request"
-        ):
-            attach(
-                root_id,
-                {
-                    "id": "task:" + digest([case_id, message["id"]]),
-                    "kind": "action",
-                    "label": "Задача принята" if ru else "Task accepted",
-                },
-                "Задача кейса" if ru else "Case task",
+        path = parsed.path or "/"
+        identity = [origin, path, parameter_names]
+        label = path + (" · ?" + ", ".join(parameter_names) if parameter_names else "")
+        return identity, label, path
+
+    def static_resource(path):
+        return path.lower().endswith(
+            (
+                ".avif",
+                ".bmp",
+                ".css",
+                ".eot",
+                ".gif",
+                ".ico",
+                ".jpeg",
+                ".jpg",
+                ".js",
+                ".map",
+                ".png",
+                ".svg",
+                ".ttf",
+                ".webp",
+                ".woff",
+                ".woff2",
             )
-        diagnostic = message.get("diagnostic")
-        if type(diagnostic) is dict and diagnostic.get("stage") == "authorization":
-            attach(
-                root_id,
+        )
+
+    def graph_resource(path, relation=None):
+        parsed = urlsplit(path)
+        normalized = parsed.path.casefold()
+        if (
+            normalized in {"/robots.txt", "/sitemap.xml"}
+            or normalized.startswith("/sitemap-")
+            and normalized.endswith((".xml", ".xml.gz"))
+        ):
+            return False
+        if relation in {
+            "authentication",
+            "backup",
+            "comment",
+            "form",
+            "metadata",
+        }:
+            return True
+        if parsed.path == "/":
+            return True
+        path_parts = {
+            part
+            for segment in normalized.strip("/").replace("_", "-").split("/")
+            for part in segment.split("-")
+        }
+        if path_parts.intersection(
+            {
+                "account",
+                "admin",
+                "api",
+                "auth",
+                "login",
+                "profile",
+                "security",
+                "session",
+                "user",
+            }
+        ):
+            return True
+        try:
+            parameters = {
+                name.casefold()
+                for name, _ in parse_qsl(
+                    parsed.query,
+                    keep_blank_values=True,
+                    strict_parsing=True,
+                )
+            }
+        except ValueError:
+            return False
+        return bool(
+            parameters.intersection(
                 {
-                    "id": "preflight:" + digest([case_id, message["id"]]),
-                    "kind": "action",
-                    "label": (
-                        "Проверка разрешения: " if ru else "Authority preflight: "
+                    "account",
+                    "account_id",
+                    "id",
+                    "owner",
+                    "owner_id",
+                    "sub",
+                    "user",
+                    "user_id",
+                    "userid",
+                }
+            )
+        )
+
+    def add_entity(identity, entity_type, label, evidence_refs, href):
+        nonlocal incomplete
+        node_id = "entity:" + digest([case_id, entity_type, identity])
+        if node_id not in entity_ids:
+            if len(nodes) >= node_limit:
+                incomplete = True
+                return None
+            entity_ids[node_id] = len(nodes)
+            entity_evidence[node_id] = set()
+            nodes.append(
+                {
+                    "id": node_id,
+                    "kind": "entity",
+                    "entity_type": entity_type,
+                    "label": label[:160],
+                    "evidence_count": 0,
+                    "href": href,
+                }
+            )
+        refs = entity_evidence[node_id]
+        valid_refs = [ref for ref in evidence_refs if isinstance(ref, str)]
+        if len(valid_refs) != len(evidence_refs):
+            incomplete = True
+        refs.update(valid_refs)
+        nodes[entity_ids[node_id]]["evidence_count"] = min(len(refs), 128)
+        nodes[entity_ids[node_id]]["evidence_count_truncated"] = len(refs) > 128
+        return node_id
+
+    entity_sources = []
+    if view.get("evidence_authenticated") is True:
+        entity_sources.append((view.get("run_id", case_id), view))
+    elif view.get("conversation"):
+        for run in runs[-25:]:
+            try:
+                child = host.inspect(run["run_id"], actor, latest=False)
+            except OSError, ValueError, RuntimeError, KeyError, TypeError:
+                incomplete = True
+                continue
+            if (
+                child.get("evidence_authenticated") is True
+                and (
+                    view.get("conversation") is True or child.get("case_id") == case_id
+                )
+                and child.get("run_id") == run["run_id"]
+            ):
+                source_views[run["run_id"]] = child
+                entity_sources.append((run["run_id"], child))
+            else:
+                incomplete = True
+    for source_run_id, child in entity_sources:
+        if child.get("evidence_authenticated") is True:
+            source_views[source_run_id] = child
+
+    if entity_sources and hasattr(host, "storage"):
+        for source_run_id, _ in entity_sources:
+            try:
+                case_data, _ = load_case(host.storage, source_run_id)
+            except FileNotFoundError, ValueError:
+                incomplete = True
+                continue
+            resource_origins[source_run_id] = case_data.get("origin")
+            schema_version = case_data.get("schema_version")
+            if schema_version == 2:
+                case_entries = case_data.get("entries", [])
+            elif schema_version in {4, 7}:
+                discovery = case_data.get("discovery")
+                case_entries = (
+                    discovery.get("entries") if type(discovery) is dict else None
+                )
+                if type(case_entries) is not list:
+                    incomplete = True
+                    continue
+            else:
+                continue
+            href = case_href(case_id, locale) + "&tab=network"
+            responses = {}
+            resources = []
+            source_resources = resource_evidence.setdefault(source_run_id, {})
+            origin = urlsplit(case_data["origin"])
+            evidence_refs = [
+                ref
+                for entry in case_entries
+                for ref in entry["surface"]["evidence_refs"]
+            ]
+            if evidence_refs and origin.hostname:
+                host_name = origin.hostname
+                service_label = origin.scheme + "://" + origin.netloc
+                host_node = add_entity(
+                    [case_data["origin"], host_name],
+                    "host",
+                    host_name,
+                    evidence_refs,
+                    href,
+                )
+                service_node = add_entity(
+                    [case_data["origin"]],
+                    "service",
+                    service_label,
+                    evidence_refs,
+                    href,
+                )
+            else:
+                host_node = service_node = None
+                incomplete = True
+            for source, target, relation, label in (
+                (host_node, service_node, "service", "Service"),
+            ):
+                edge_key = (source, target, relation)
+                if source and target and edge_key not in seen_edges:
+                    seen_edges.add(edge_key)
+                    edges.append(
+                        {
+                            "id": "relation:" + digest([case_id, *edge_key]),
+                            "source": source,
+                            "target": target,
+                            "relation": relation,
+                            "label": label,
+                        }
                     )
-                    + str(diagnostic.get("reason_code", "unavailable"))[:100],
-                },
-                "Проверка разрешения" if ru else "Authority preflight",
+            for entry in case_entries:
+                surface = entry["surface"]
+                relative_url = surface["relative_url"]
+                resource_observation_count += 1
+                resource_exact_urls.add((case_data["origin"], relative_url))
+                identity, label, path = resource_identity(
+                    case_data["origin"], relative_url
+                )
+                if static_resource(path):
+                    static_resource_urls.add((case_data["origin"], relative_url))
+                    responses[surface["response_id"]] = None
+                    resources.extend(surface["resources"])
+                    continue
+                if not graph_resource(relative_url):
+                    responses[surface["response_id"]] = None
+                    resources.extend(surface["resources"])
+                    continue
+                graph_resource_urls.add((case_data["origin"], relative_url))
+                resource_group_ids.add(
+                    "entity:" + digest([case_id, "resource", identity])
+                )
+                surface_node = add_entity(
+                    identity,
+                    "resource",
+                    label,
+                    surface["evidence_refs"],
+                    href,
+                )
+                responses[surface["response_id"]] = surface_node
+                if surface_node is not None:
+                    resource_nodes_by_response[
+                        (source_run_id, surface["response_id"])
+                    ] = surface_node
+                    source_resources.setdefault(surface_node, set()).update(
+                        surface["evidence_refs"]
+                    )
+                    resource_nodes_by_path.setdefault(
+                        (case_data["origin"], path), set()
+                    ).add(surface_node)
+                    surface_edge = (service_node, surface_node, "resource")
+                    if (
+                        service_node is not None
+                        and surface_edge not in seen_edges
+                        and len(edges) < 300
+                    ):
+                        seen_edges.add(surface_edge)
+                        edges.append(
+                            {
+                                "id": "relation:" + digest([case_id, *surface_edge]),
+                                "source": service_node,
+                                "target": surface_node,
+                                "relation": "resource",
+                                "label": "Ресурс" if ru else "Resource",
+                                "secondary": True,
+                            }
+                        )
+                    elif len(edges) >= 300:
+                        incomplete = True
+                resources.extend(surface["resources"])
+            relation_labels = {
+                "link": ("links_to", "Ссылка на" if ru else "Links to"),
+                "authentication": (
+                    "authentication",
+                    "Аутентификация" if ru else "Authentication",
+                ),
+                "resource": ("resource", "Ресурс" if ru else "Resource"),
+                "comment": ("comment", "Комментарий" if ru else "Comment"),
+                "metadata": ("metadata", "Метаданные" if ru else "Metadata"),
+                "form": ("form", "Форма" if ru else "Form"),
+                "robots": ("robots", "Robots"),
+                "sitemap": ("sitemap", "Карта сайта" if ru else "Sitemap"),
+                "standard": (
+                    "resource",
+                    "Стандартный ресурс" if ru else "Standard resource",
+                ),
+                "backup": (
+                    "resource",
+                    "Резервный ресурс" if ru else "Backup resource",
+                ),
+            }
+            for resource in resources:
+                source = responses.get(resource["source_response_id"])
+                relative_url = resource["relative_url"]
+                resource_observation_count += 1
+                resource_exact_urls.add((case_data["origin"], relative_url))
+                identity, label, path = resource_identity(
+                    case_data["origin"], relative_url
+                )
+                if static_resource(path):
+                    static_resource_urls.add((case_data["origin"], relative_url))
+                    continue
+                if not graph_resource(relative_url, resource["relation"]):
+                    continue
+                graph_resource_urls.add((case_data["origin"], relative_url))
+                resource_group_ids.add(
+                    "entity:" + digest([case_id, "resource", identity])
+                )
+                target = add_entity(
+                    identity,
+                    "resource",
+                    label,
+                    resource["evidence_refs"],
+                    href,
+                )
+                if source is None or target is None or source == target:
+                    continue
+                source_resources.setdefault(target, set()).update(
+                    resource["evidence_refs"]
+                )
+                resource_nodes_by_path.setdefault(
+                    (case_data["origin"], path), set()
+                ).add(target)
+                relation, label = relation_labels[resource["relation"]]
+                edge_key = (source, target, relation)
+                if edge_key in seen_edges:
+                    continue
+                if len(edges) >= 300:
+                    incomplete = True
+                    break
+                seen_edges.add(edge_key)
+                edges.append(
+                    {
+                        "id": "relation:" + digest([case_id, *edge_key]),
+                        "source": source,
+                        "target": target,
+                        "relation": relation,
+                        "label": label,
+                        "secondary": relation
+                        not in {"links_to", "authentication", "resource", "form"},
+                    }
+                )
+
+    allowed_dispositions = {"candidate", "verified", "rejected", "inconclusive"}
+    run_ids = {run["run_id"] for run in runs}
+    finding_sources = {}
+    if type(findings) is list and len(findings) > 128:
+        incomplete = True
+    for finding in findings[:128] if type(findings) is list else []:
+        if type(finding) is not dict:
+            incomplete = True
+            continue
+        finding_id = finding.get("finding_id")
+        source_run_id = finding.get("run_id") or (
+            view.get("run_id") if view.get("evidence_authenticated") is True else None
+        )
+        if not _identifier(finding_id) or not _identifier(source_run_id):
+            incomplete = True
+            continue
+        if view.get("conversation") and source_run_id not in run_ids:
+            incomplete = True
+            continue
+        child = source_views.get(source_run_id)
+        if child is None:
+            try:
+                child = host.inspect(source_run_id, actor, latest=False)
+            except OSError, ValueError, RuntimeError, KeyError, TypeError:
+                incomplete = True
+                continue
+        if (
+            child.get("evidence_authenticated") is not True
+            or (
+                view.get("conversation") is not True and child.get("case_id") != case_id
+            )
+            or child.get("run_id") != source_run_id
+        ):
+            incomplete = True
+            continue
+        child_findings = child.get("findings")
+        if type(child_findings) is not list:
+            incomplete = True
+            continue
+        source_finding = next(
+            (
+                item
+                for item in child_findings
+                if type(item) is dict and item.get("finding_id") == finding_id
+            ),
+            None,
+        )
+        if (
+            source_finding is None
+            or source_finding.get("status") != "candidate"
+            or type(source_finding.get("title")) is not str
+        ):
+            incomplete = True
+            continue
+        source_refs = child.get("evidence_refs")
+        finding_refs = finding.get("evidence_refs", source_refs)
+        if (
+            type(source_refs) is not list
+            or not source_refs
+            or any(not _identifier(ref) for ref in source_refs)
+            or type(finding_refs) is not list
+            or not finding_refs
+            or any(not _identifier(ref) for ref in finding_refs)
+            or set(finding_refs) - set(source_refs)
+        ):
+            incomplete = True
+            continue
+        try:
+            snapshot = None
+            source_status = {}
+            authenticated_status = None
+            if any(ref.startswith("sse-") for ref in finding_refs):
+                from beeagent_module.integrations.beescan.review_source import (
+                    AssessmentSnapshot,
+                )
+
+                snapshot = AssessmentSnapshot(host.storage)
+                source_status = snapshot.json(
+                    source_run_id, "investigation_status.json"
+                )
+                authenticated_status = host.inspect(source_run_id, actor, latest=False)
+            access_records = source_status.get("access", [])
+            if (
+                source_status.get("run_id") != source_run_id
+                or source_status.get("status") != child.get("status")
+                or source_status.get("evidence_refs") != source_refs
+                or type(access_records) is not list
+                or snapshot is not None
+                and (
+                    type(authenticated_status) is not dict
+                    or authenticated_status.get("evidence_authenticated") is not True
+                    or authenticated_status.get("status") != child.get("status")
+                    or authenticated_status.get("evidence_refs") != source_refs
+                )
+            ):
+                access_records = []
+            for access in access_records:
+                if type(access) is not dict:
+                    continue
+                refs = access.get("evidence_refs") if type(access) is dict else None
+                source = access.get("source") if type(access) is dict else None
+                own = source.get("own") if type(source) is dict else None
+                foreign = source.get("foreign") if type(source) is dict else None
+                own_response_id = own.get("response_id") if type(own) is dict else None
+                own_source_ref = own.get("source_ref") if type(own) is dict else None
+                foreign_provenance_ref = (
+                    foreign.get("provenance_ref") if type(foreign) is dict else None
+                )
+                if (
+                    access.get("kind") != "single_session"
+                    or access.get("pending") is not False
+                    or access.get("reason") != "owner_only_foreign_disclosure"
+                    or type(refs) is not list
+                    or not refs
+                    or len(refs) != len(set(refs))
+                    or set(refs) - set(finding_refs)
+                    or type(own) is not dict
+                    or type(foreign) is not dict
+                    or own.get("case_id") != source_run_id
+                    or foreign.get("case_id") != source_run_id
+                    or not _identifier(own_response_id)
+                    or not _identifier(own_source_ref)
+                    or foreign.get("provenance_kind") != "authenticated_http"
+                    or not _identifier(foreign_provenance_ref)
+                ):
+                    continue
+                access_run_id = access.get("run_id")
+                if not _identifier(access_run_id):
+                    continue
+                from beeagent_module.integrations.beescan.access_control import (
+                    load_single_session_case,
+                )
+
+                access_state, access_snapshot = load_case(host.storage, access_run_id)
+                access_state, access_snapshot = load_single_session_case(
+                    access_state, access_snapshot, access_run_id
+                )
+                access_record = access_snapshot.json(
+                    access_run_id, "single_session_access.json"
+                )
+                access_result = access_snapshot.json(
+                    access_run_id, "investigation_result.json"
+                )
+                intent = access_record.get("intent")
+                source_digests = access_record.get("source_sha256")
+                if (
+                    access_state.get("parent_case_id") != source_run_id
+                    or access_state.get("status") != "CANDIDATE"
+                    or access_state.get("reason") != access.get("reason")
+                    or access_state.get("evidence_refs") != refs
+                    or source_digests != access.get("source_digests")
+                    or type(intent) is not dict
+                    or intent.get("case_id") != source_run_id
+                    or intent.get("own_path")
+                    != urlsplit(own.get("relative_url", "")).path
+                    or intent.get("foreign_path") != foreign.get("endpoint_path")
+                    or intent.get("principal_id") != own.get("principal_id")
+                    or own.get("principal_id") != foreign.get("principal_id")
+                    or own.get("session_id") != foreign.get("session_id")
+                    or access_result.get("status") != "CANDIDATE"
+                    or access_result.get("evidence_refs") != refs
+                    or not any(
+                        type(item) is dict
+                        and item.get("finding_id") == finding_id
+                        and item.get("status") == "candidate"
+                        for item in access_result.get("findings", [])
+                    )
+                ):
+                    continue
+                access_snapshot.verify()
+                own_path = urlsplit(own.get("relative_url", "")).path
+                foreign_path = urlsplit(foreign.get("endpoint_path", "")).path
+                origin = resource_origins.get(source_run_id)
+                resource_node = resource_nodes_by_response.get(
+                    (source_run_id, own_response_id)
+                )
+                if (
+                    type(origin) is not str
+                    or not own_path.startswith("/")
+                    or own_path != foreign_path
+                    or resource_node
+                    not in resource_nodes_by_path.get((origin, own_path), set())
+                ):
+                    continue
+                entity_evidence[resource_node].update(refs)
+                resource_index = entity_ids[resource_node]
+                resource_refs = entity_evidence[resource_node]
+                nodes[resource_index]["evidence_count"] = min(len(resource_refs), 128)
+                nodes[resource_index]["evidence_count_truncated"] = (
+                    len(resource_refs) > 128
+                )
+                resource_evidence.setdefault(source_run_id, {}).setdefault(
+                    resource_node, set()
+                ).update(refs)
+            if snapshot is not None:
+                snapshot.verify()
+        except OSError, ValueError, RuntimeError, KeyError, TypeError:
+            incomplete = True
+        reviews = child.get("finding_reviews", {})
+        if type(reviews) is not dict:
+            incomplete = True
+            continue
+        disposition = reviews.get(finding_id, "candidate")
+        if (
+            type(disposition) is not str
+            or disposition not in allowed_dispositions
+            or finding.get("review_disposition", disposition) != disposition
+        ):
+            incomplete = True
+            continue
+        previous = finding_sources.get(finding_id)
+        if previous is None:
+            finding_sources[finding_id] = {
+                "source_run_id": source_run_id,
+                "title": source_finding.get("title", "Finding"),
+                "disposition": disposition,
+                "evidence_refs": set(finding_refs),
+                "evidence_by_run": {source_run_id: set(finding_refs)},
+            }
+        elif previous["disposition"] != disposition:
+            previous["invalid"] = True
+            incomplete = True
+        else:
+            previous["evidence_refs"].update(finding_refs)
+            previous["evidence_by_run"].setdefault(source_run_id, set()).update(
+                finding.get("evidence_refs", [])
             )
 
+    for finding_id, finding in finding_sources.items():
+        if finding.get("invalid"):
+            continue
+        finding_node = add_entity(
+            finding_id,
+            "finding",
+            finding["title"],
+            finding["evidence_refs"],
+            case_href(case_id, locale) + "&tab=results",
+        )
+        if finding_node is not None:
+            finding_data = nodes[entity_ids[finding_node]]
+            finding_data["status"] = finding["disposition"]
+            finding_data["finding_id"] = finding_id
+            source_run_id = next(iter(finding["evidence_by_run"]))
+            inspector_id = "execution-" + source_run_id
+            nodes[entity_ids[finding_node]]["inspector_id"] = inspector_id
+            nodes[entity_ids[finding_node]]["inspector_href"] = (
+                "/api/beescan/execution?"
+                + urlencode(
+                    {
+                        "case_id": case_id,
+                        "run_id": source_run_id,
+                        "execution_id": "execution-" + source_run_id,
+                        "lang": locale,
+                    }
+                )
+            )
+            linked = False
+            for source_run_id, finding_refs in finding["evidence_by_run"].items():
+                for resource_node, refs in resource_evidence.get(
+                    source_run_id, {}
+                ).items():
+                    if not finding_refs.intersection(refs):
+                        continue
+                    edge_key = (resource_node, finding_node, "supports")
+                    if edge_key in seen_edges or len(edges) >= 300:
+                        incomplete |= len(edges) >= 300
+                        continue
+                    seen_edges.add(edge_key)
+                    edges.append(
+                        {
+                            "id": "relation:" + digest([case_id, *edge_key]),
+                            "source": resource_node,
+                            "target": finding_node,
+                            "relation": "supports",
+                            "label": "Подтверждает" if ru else "Supports",
+                            "secondary": True,
+                        }
+                    )
+                    linked = True
+            nodes[entity_ids[finding_node]]["provenance_note"] = (
+                "Кандидат контроля доступа; связь подтверждена подписанными HTTP-данными и общими Evidence refs. Изучите Evidence; новую проверку подтвердите явно."
+                if ru and linked
+                else "Potential access-control issue. Linked by signed own/foreign HTTP evidence and shared response refs. Inspect Evidence; explicitly approve any new check."
+                if linked
+                else "Кандидат контроля доступа; связь с ресурсом не подтверждена. Изучите Evidence; новую проверку подтвердите явно."
+                if ru
+                else "Potential access-control issue; resource link unconfirmed. Inspect signed Evidence; explicitly approve any new check."
+            )
     for run in runs[-25:]:
         run_id = run["run_id"]
         try:
@@ -151,89 +751,16 @@ def _graph(host, view, actor, locale, findings, *, include_terminal=False):
         except FileNotFoundError:
             incomplete = True
             continue
-        group = "run:" + run_id
-        href = case_href(case_id, locale)
-        if not attach(
-            root_id,
-            {
-                "id": group,
-                "kind": "group",
-                "label": "Запуск" if ru else "Run",
-                "href": href,
-            },
-            "Запуск кейса" if ru else "Case run",
-        ):
-            break
-        run_groups[run_id] = group
         incomplete |= not executions
-        execution_nodes = {}
         for record in executions:
             log = _execution_log(record, case_id, run_id)
             if log is not None:
                 entries.append(log)
-            card = execution_card(record, case_id, run_id, ru)
-            node_id = f"execution:{run_id}:{card['id']}"
-            if not attach(
-                group,
-                {
-                    "id": node_id,
-                    "kind": "execution",
-                    "label": card["name"],
-                    "status": card["status"],
-                    "outcome": card["execution"]["outcome"] or None,
-                    "inspector_id": card["id"],
-                    "inspector_href": card["execution"]["inspector_href"],
-                },
-                "Исполнение запуска" if ru else "Run execution",
-            ):
-                break
-            execution_nodes[record["run_id"]] = node_id
-            if _identifier(record.get("action_id")):
-                attach(
-                    node_id,
-                    {
-                        "id": "action:" + digest([node_id, record["action_id"]]),
-                        "kind": "action",
-                        "label": record["action_id"],
-                    },
-                    "Записанное действие" if ru else "Recorded action",
-                )
-            if artifact := record.get("artifact"):
-                attach(
-                    node_id,
-                    {
-                        "id": "evidence:" + digest([node_id, artifact]),
-                        "kind": "evidence",
-                        "label": ("Шаги исследования" if ru else "Investigation steps")
-                        if artifact == "investigation_steps.json"
-                        else artifact,
-                        "href": href,
-                    },
-                    "Артефакт исполнения" if ru else "Execution artifact",
-                )
 
         if any(record.get("artifact") for record in executions):
             child = host.inspect(run_id, actor, latest=False)
             if child.get("evidence_authenticated") is not True:
                 raise PermissionError("execution_source_not_authenticated")
-            for index, observation in enumerate(child["observations"]):
-                parent = execution_nodes.get(observation["run_id"])
-                if parent is None:
-                    incomplete = True
-                    continue
-                if not attach(
-                    parent,
-                    {
-                        "id": "observation:" + digest([parent, index]),
-                        "kind": "observation",
-                        "label": "Записанное наблюдение"
-                        if ru
-                        else "Recorded observation",
-                        "outcome": status_label(observation["status"], ru),
-                    },
-                    "Наблюдение исполнения" if ru else "Execution observation",
-                ):
-                    break
             coverage = child.get("coverage", {})
             stop_reason = child.get("stop_reason")
             audit_rows.append(
@@ -261,26 +788,39 @@ def _graph(host, view, actor, locale, findings, *, include_terminal=False):
             )
 
     summary = view["summary"]
-    incomplete |= not summary.get("findings_complete", False)
-    for finding in findings:
-        run_id = finding["run_id"]
-        if run_id not in run_groups:
-            incomplete = True
-            continue
-        if not attach(
-            run_groups[run_id],
-            {
-                "id": "finding:" + digest([run_id, finding["finding_id"]]),
-                "kind": "finding",
-                "label": finding["title"][:160],
-                "href": case_href(case_id, locale),
-            },
-            "Запись находки" if ru else "Finding record",
-        ):
-            break
+    if runs:
+        incomplete |= not summary.get("findings_complete", False)
     entries.sort(
         key=lambda item: datetime.fromisoformat(item["timestamp"]), reverse=True
     )
+    priority = {"verified": 0, "candidate": 1, "inconclusive": 2, "rejected": 3}
+    nodes.sort(
+        key=lambda node: (
+            priority.get(node.get("status"), 4)
+            if node["entity_type"] == "finding"
+            else 5
+            if node["entity_type"] in {"host", "service", "domain"}
+            else 6,
+            node["entity_type"],
+            node["label"].casefold(),
+            node["id"],
+        )
+    )
+    total_nodes = len(nodes)
+    nodes = nodes[:25]
+    visible_node_ids = {node["id"] for node in nodes}
+    edges = [
+        edge
+        for edge in edges
+        if edge["source"] in visible_node_ids and edge["target"] in visible_node_ids
+    ]
+    edges.sort(key=lambda edge: (edge.get("secondary", False), edge["id"]))
+    visible_resources = sum(node["entity_type"] == "resource" for node in nodes)
+    visible_findings = sum(node["entity_type"] == "finding" for node in nodes)
+    non_static_resource_count = len(graph_resource_urls - static_resource_urls)
+    resource_group_count = len(resource_group_ids)
+    grouped_resource_count = max(0, non_static_resource_count - resource_group_count)
+    resource_href = case_href(case_id, locale) + "&tab=network"
     return (
         {
             "kind": "investigation_graph",
@@ -289,6 +829,24 @@ def _graph(host, view, actor, locale, findings, *, include_terminal=False):
             "state": "incomplete" if incomplete else "ready",
             "nodes": nodes,
             "edges": edges,
+            "counts": {
+                "node_count": total_nodes,
+                "visible_node_count": len(nodes),
+                "resource_observation_count": resource_observation_count,
+                "resource_group_count": resource_group_count,
+                "visible_resource_count": visible_resources,
+                "static_resource_count": len(static_resource_urls),
+                "grouped_resource_count": grouped_resource_count,
+                "hidden_resource_count": max(
+                    0, resource_group_count - visible_resources
+                ),
+                "finding_count": sum(
+                    not finding.get("invalid") for finding in finding_sources.values()
+                ),
+                "visible_finding_count": visible_findings,
+                "observation_count": len(resource_exact_urls),
+                "resource_href": resource_href,
+            },
         },
         {
             "kind": "technical_logs",
@@ -419,7 +977,7 @@ def workspace_research(host, case_id, actor, locale, query, *, embedded=False):
 
     if tab == "network" and case_id.startswith("web-chat-"):
         state = host.conversations.read(case_id, actor)
-        view = {"revision": state["revision"], "context": state["context"]}
+        view = host.conversations.view(case_id, actor, listing=True)
     else:
         view = host.inspect_case(case_id, actor)
         if not view.get("conversation"):
@@ -463,7 +1021,7 @@ def workspace_research(host, case_id, actor, locale, query, *, embedded=False):
     if (
         status_filter
         and re.fullmatch(r"[1-5][0-9]{2}", status_filter) is None
-        or tool_filter not in {"", "ZAP", "Discovery"}
+        or tool_filter not in {"", "ZAP", "Discovery", "IDOR verifier"}
         or method_filter
         not in {
             "",
@@ -485,7 +1043,12 @@ def workspace_research(host, case_id, actor, locale, query, *, embedded=False):
         or len(search) > 128
     ):
         raise ValueError("invalid_network_filter")
+    if (execution_filter and not exchange_filter) or (
+        exchange_filter and not (run_filter and execution_filter)
+    ):
+        raise PermissionError("network_observation_not_found")
     rows = []
+    network_record_counts = {}
     details = None
     statuses = set()
     target = view.get("context", {}).get("target", "")
@@ -497,8 +1060,14 @@ def workspace_research(host, case_id, actor, locale, query, *, embedded=False):
             if len(rows) >= 200:
                 break
             card = execution_card(record, case_id, run["run_id"], ru)
-            for exchange in record.get("http_records", []):
+            exchanges = record.get("http_records", [])
+            network_record_counts[run["run_id"]] = network_record_counts.get(
+                run["run_id"], 0
+            ) + len(exchanges)
+            for exchange in exchanges:
                 statuses.add(exchange["status_code"])
+                exchange_id = exchange.get("request_sha256")
+                evidence_ref = exchange.get("evidence_ref")
                 searchable = " ".join(
                     (
                         host_name,
@@ -509,7 +1078,8 @@ def workspace_research(host, case_id, actor, locale, query, *, embedded=False):
                         str(exchange["status_code"]),
                         record["run_id"],
                         run["run_id"],
-                        exchange["request_sha256"],
+                        exchange_id if type(exchange_id) is str else "",
+                        evidence_ref if type(evidence_ref) is str else "",
                     )
                 ).casefold()
                 if (
@@ -526,34 +1096,45 @@ def workspace_research(host, case_id, actor, locale, query, *, embedded=False):
                     and search.casefold() not in searchable
                 ):
                     continue
-                href = "/beescan?" + urlencode(
-                    {
-                        **network_route,
-                        "execution_run": run["run_id"],
-                        "execution_id": record["id"],
-                        "exchange": exchange["request_sha256"],
+                row = {
+                    "time": _observation_time(exchange.get("observed_at"), locale),
+                    "tool": card["name"],
+                    "method": exchange.get("method", unavailable),
+                    "path": exchange.get("path", unavailable),
+                    "status": str(exchange["status_code"]),
+                    "duration": str(exchange["duration_ms"]) + " ms"
+                    if exchange.get("duration_ms") is not None
+                    else "—",
+                    "execution": record["run_id"][:16],
+                    "evidence": evidence_ref
+                    if type(evidence_ref) is str
+                    else exchange_id[:12]
+                    if type(exchange_id) is str
+                    else unavailable,
+                }
+                if type(exchange_id) is str and re.fullmatch(
+                    r"[0-9a-f]{64}", exchange_id
+                ):
+                    row["details"] = {
+                        "label": "Подробнее" if ru else "Details",
+                        "href": "/beescan?"
+                        + urlencode(
+                            {
+                                **network_route,
+                                "execution_run": run["run_id"],
+                                "execution_id": record["id"],
+                                "exchange": exchange_id,
+                            }
+                        ),
                     }
-                )
-                rows.append(
-                    {
-                        "time": _observation_time(exchange.get("observed_at"), locale),
-                        "tool": card["name"],
-                        "method": exchange.get("method", unavailable),
-                        "path": exchange.get("path", unavailable),
-                        "status": str(exchange["status_code"]),
-                        "duration": str(exchange["duration_ms"]) + " ms"
-                        if exchange.get("duration_ms") is not None
-                        else "—",
-                        "execution": record["run_id"][:16],
-                        "evidence": exchange["request_sha256"][:12],
-                        "details": {
-                            "label": "Подробнее" if ru else "Details",
-                            "href": href,
-                        },
+                elif type(evidence_ref) is str:
+                    row["details"] = {
+                        "label": "Инспектор" if ru else "Inspector",
+                        "href": card["execution"]["inspector_href"],
                     }
-                )
+                rows.append(row)
                 if (
-                    exchange_filter == exchange["request_sha256"]
+                    exchange_filter == exchange_id
                     and run_filter == run["run_id"]
                     and (not execution_filter or execution_filter == record["id"])
                 ):
@@ -607,6 +1188,10 @@ def workspace_research(host, case_id, actor, locale, query, *, embedded=False):
                         "options": [
                             {"value": "ZAP", "label": "ZAP"},
                             {"value": "Discovery", "label": "Discovery"},
+                            {
+                                "value": "IDOR verifier",
+                                "label": "IDOR verifier",
+                            },
                         ],
                     },
                     {
@@ -664,6 +1249,235 @@ def workspace_research(host, case_id, actor, locale, query, *, embedded=False):
             "rows": rows,
         }
     ]
+    total_requests = view.get("summary", {}).get("request_count")
+    layout.append(
+        {
+            "type": "state_grid",
+            "width": 12,
+            "id": "beescan-request-accounting",
+            "title": "Учёт запросов" if ru else "Request accounting",
+            "description": (
+                "Число запросов Case подтверждается сводкой Run. Network содержит "
+                "только отдельные сохранённые HTTP-наблюдения."
+                if ru
+                else "The Case request total comes from Run summaries. Network shows "
+                "only separately saved HTTP observations."
+            ),
+            "items": [
+                {
+                    "label": "Подтверждённые запросы Case"
+                    if ru
+                    else "Verified requests in Case",
+                    "value": str(total_requests)
+                    if type(total_requests) is int
+                    else "Точность не подтверждена"
+                    if ru
+                    else "Accuracy unverified",
+                },
+                {
+                    "label": "Загруженные HTTP-наблюдения Network"
+                    if ru
+                    else "HTTP observations loaded in Network",
+                    "value": str(sum(network_record_counts.values())),
+                },
+            ],
+        }
+    )
+    login_attempt_rows = []
+    login_counts = []
+    unlisted_login_attempt_count = 0
+    for message in state["messages"][-100:]:
+        diagnostic_pointer = (message.get("diagnostic") or {}).get(
+            "login_session_artifact"
+        )
+        if message.get("type") != "login_outcome" or diagnostic_pointer is None:
+            continue
+        try:
+            diagnostic = host.conversations.login_session_diagnostic(
+                case_id, actor, state, diagnostic_pointer
+            )
+        except OSError, PermissionError, ValueError, KeyError, TypeError:
+            continue
+        if (
+            type(diagnostic) is not dict
+            or diagnostic.get("diagnostic_verified") is not True
+        ):
+            continue
+        rows_before_diagnostic = len(login_attempt_rows)
+        source_run = diagnostic.get("source_run_id")
+        run_label = source_run[:16] if type(source_run) is str else unavailable
+        if (
+            diagnostic.get("request_count_verified") is True
+            and type(diagnostic.get("request_count")) is int
+        ):
+            login_counts.append(diagnostic["request_count"])
+        refresh = diagnostic.get("login_form_refresh")
+        if (
+            type(refresh) is dict
+            and refresh.get("method") == "GET"
+            and type(refresh.get("request_path")) is str
+            and refresh["request_path"].startswith("/")
+            and "?" not in refresh["request_path"]
+            and "#" not in refresh["request_path"]
+            and refresh.get("status_code") == 200
+            and refresh.get("cookie_sent") is False
+            and refresh.get("authentication_sent") is False
+        ):
+            login_attempt_rows.append(
+                {
+                    "attempt": "Login form refresh"
+                    if not ru
+                    else "Обновление формы Login",
+                    "method": "GET",
+                    "path": refresh["request_path"],
+                    "status": "200",
+                    "source_run": run_label,
+                    "evidence": diagnostic_pointer.get("artifact", unavailable),
+                }
+            )
+        post_path = diagnostic.get("login_source_path")
+        post_status = diagnostic.get("login_post_status_code")
+        if (
+            type(post_path) is str
+            and post_path.startswith("/")
+            and "?" not in post_path
+            and "#" not in post_path
+            and type(post_status) is int
+            and 100 <= post_status <= 599
+        ):
+            login_attempt_rows.append(
+                {
+                    "attempt": "Login submission" if not ru else "Отправка Login",
+                    "method": "POST",
+                    "path": post_path,
+                    "status": str(post_status),
+                    "source_run": run_label,
+                    "evidence": diagnostic_pointer.get("artifact", unavailable),
+                }
+            )
+        observation = diagnostic.get("anonymous_request")
+        path = observation.get("request_path") if type(observation) is dict else None
+        status_code = (
+            observation.get("status_code") if type(observation) is dict else None
+        )
+        if (
+            type(path) is str
+            and path.startswith("/")
+            and "?" not in path
+            and "#" not in path
+            and type(status_code) is int
+            and 100 <= status_code <= 599
+        ):
+            login_attempt_rows.append(
+                {
+                    "attempt": "Anonymous identity check"
+                    if not ru
+                    else "Анонимная проверка identity",
+                    "method": "GET",
+                    "path": path,
+                    "status": str(status_code),
+                    "source_run": run_label,
+                    "evidence": diagnostic_pointer.get("artifact", unavailable),
+                }
+            )
+        observation = diagnostic.get("authenticated_request")
+        path = observation.get("request_path") if type(observation) is dict else None
+        status_code = (
+            observation.get("status_code") if type(observation) is dict else None
+        )
+        if (
+            type(path) is str
+            and path.startswith("/")
+            and "?" not in path
+            and "#" not in path
+            and type(status_code) is int
+            and 100 <= status_code <= 599
+        ):
+            login_attempt_rows.append(
+                {
+                    "attempt": "Authenticated identity check"
+                    if not ru
+                    else "Аутентифицированная проверка identity",
+                    "method": "GET",
+                    "path": path,
+                    "status": str(status_code),
+                    "source_run": run_label,
+                    "evidence": diagnostic_pointer.get("artifact", unavailable),
+                }
+            )
+        if (
+            diagnostic.get("request_count_verified") is True
+            and type(diagnostic.get("request_count")) is int
+        ):
+            unlisted_login_attempt_count += max(
+                diagnostic["request_count"]
+                - (len(login_attempt_rows) - rows_before_diagnostic),
+                0,
+            )
+    if login_attempt_rows:
+        verified_count_text = (
+            "; ".join(str(value) for value in login_counts)
+            if login_counts
+            else unavailable
+        )
+        details_coverage = (
+            f"{len(login_attempt_rows)} попытки имеют сохранённые путь, метод и статус. "
+            if ru
+            else f"{len(login_attempt_rows)} attempts have saved method, path, and status details. "
+        )
+        if unlisted_login_attempt_count:
+            if ru:
+                details_coverage += (
+                    f"Ещё {unlisted_login_attempt_count} подтверждённая попытка учтена, "
+                    "но её путь и статус не сохранены. "
+                    if unlisted_login_attempt_count == 1
+                    else f"Ещё {unlisted_login_attempt_count} подтверждённые попытки учтены, "
+                    "но их путь и статус не сохранены. "
+                )
+            else:
+                details_coverage += (
+                    f"{unlisted_login_attempt_count} additional confirmed attempt is counted, "
+                    "but its path and status were not saved. "
+                    if unlisted_login_attempt_count == 1
+                    else f"{unlisted_login_attempt_count} additional confirmed attempts are counted, "
+                    "but their path and status were not saved. "
+                )
+        layout.append(
+            {
+                "type": "data_table",
+                "width": 12,
+                "id": "beescan-login-attempts",
+                "title": "Попытки Login" if ru else "Login attempts",
+                "description": (
+                    "Подписанная диагностика подтверждает число попыток: "
+                    + verified_count_text
+                    + ". "
+                    + details_coverage
+                    + "Путь, метод и статус взяты из подписанной Login-диагностики; тело и учётные данные не сохранены здесь. Ответ 302 сам по себе не подтверждает Login."
+                    if ru
+                    else "The signed diagnostic confirms this attempt count: "
+                    + verified_count_text
+                    + ". "
+                    + details_coverage
+                    + "Method, path, and status come from the signed Login diagnostic; request bodies and credentials are not exposed here. HTTP 302 alone does not confirm Login."
+                ),
+                "columns": [
+                    {"key": "attempt", "label": "Попытка" if ru else "Attempt"},
+                    {"key": "method", "label": "Метод" if ru else "Method"},
+                    {"key": "path", "label": "Путь" if ru else "Path"},
+                    {"key": "status", "label": "HTTP"},
+                    {
+                        "key": "source_run",
+                        "label": "Исходный Run" if ru else "Source Run",
+                    },
+                    {
+                        "key": "evidence",
+                        "label": "Доказательство" if ru else "Evidence",
+                    },
+                ],
+                "rows": login_attempt_rows[:96],
+            }
+        )
     if exchange_filter:
         if details is None:
             raise PermissionError("network_observation_not_found")
@@ -813,6 +1627,12 @@ def _workspace_overview(view, case_id, locale):
     runs_available = isinstance(runs, list)
     if not runs_available:
         runs = []
+    run_count = view.get("run_count")
+    if type(run_count) is not int or run_count < 0:
+        run_count = len(runs) if runs_available else unavailable
+    runs_complete = runs_available and (
+        "run_count" not in view or len(runs) == run_count
+    )
     dispositions = {
         item["finding_id"]: item.get("review_disposition")
         or view.get("finding_reviews", {}).get(item["finding_id"], "candidate")
@@ -822,12 +1642,12 @@ def _workspace_overview(view, case_id, locale):
     values = [
         ("Status", status_label(view["status"], ru)),
         ("HTTP requests", summary.get("request_count")),
-        ("Runs", len(runs) if runs_available else unavailable),
+        ("Runs", run_count),
         ("Executions", summary.get("execution_count")),
         (
             "Partial runs",
             sum(item.get("status") == "PARTIAL" for item in runs)
-            if runs_available
+            if runs_complete
             else unavailable,
         ),
         ("Failed operations", summary.get("execution_errors")),
@@ -835,9 +1655,36 @@ def _workspace_overview(view, case_id, locale):
     if complete:
         values.extend(
             [
-                ("High", sum(item.get("severity") == "high" for item in findings)),
-                ("Medium", sum(item.get("severity") == "medium" for item in findings)),
-                ("Low", sum(item.get("severity") == "low" for item in findings)),
+                (
+                    "High",
+                    sum(
+                        item.get("severity") == "high"
+                        and dispositions.get(item["finding_id"]) == "verified"
+                        for item in findings
+                        if type(item) is dict
+                        and isinstance(item.get("finding_id"), str)
+                    ),
+                ),
+                (
+                    "Medium",
+                    sum(
+                        item.get("severity") == "medium"
+                        and dispositions.get(item["finding_id"]) == "verified"
+                        for item in findings
+                        if type(item) is dict
+                        and isinstance(item.get("finding_id"), str)
+                    ),
+                ),
+                (
+                    "Low",
+                    sum(
+                        item.get("severity") == "low"
+                        and dispositions.get(item["finding_id"]) == "verified"
+                        for item in findings
+                        if type(item) is dict
+                        and isinstance(item.get("finding_id"), str)
+                    ),
+                ),
                 (
                     "Candidates",
                     sum(value == "candidate" for value in dispositions.values()),
@@ -913,6 +1760,7 @@ def _case_findings(view, case_id, locale, severity=None):
         visible_findings.append(finding)
         finding_links.append(
             {
+                "finding_id": finding["finding_id"],
                 "label": f"{finding['title']} · {finding.get('severity', unavailable)} · {disposition}",
                 "href": case_href(case_id, locale),
             }
@@ -920,7 +1768,29 @@ def _case_findings(view, case_id, locale, severity=None):
     return visible_findings, finding_links, complete_findings
 
 
-def _canvas_chat(host, case_id, actor, locale, query):
+def _finding_links_with_provenance(links, graph):
+    nodes = {
+        node.get("finding_id"): node
+        for node in graph.get("nodes", [])
+        if node.get("entity_type") == "finding"
+    }
+    result = []
+    for link in links:
+        node = nodes.get(link.get("finding_id"))
+        item = {key: value for key, value in link.items() if key != "finding_id"}
+        if node:
+            if node.get("inspector_href"):
+                item["href"] = node["inspector_href"]
+            note = node.get("provenance_note")
+            if type(note) is str:
+                item["label"] += " · " + note
+        result.append(item)
+    for node in nodes.values():
+        node.pop("finding_id", None)
+    return result
+
+
+def _canvas_chat(host, case_id, actor, locale, query, *, view_data=None):
     href = "/beescan?" + urlencode({"lang": locale})
 
     chat_query = {"lang": locale}
@@ -929,8 +1799,110 @@ def _canvas_chat(host, case_id, actor, locale, query):
     if "message_page" in query:
         chat_query["message_page"] = query["message_page"]
 
-    chat = conversation_workspace(host, chat_query, actor, history_limit=0)["layout"][0]
+    chat = conversation_workspace(
+        host, chat_query, actor, history_limit=0, view_data=view_data
+    )["layout"][0]
     composer = chat["composer"]
+    hint_state = "empty"
+    if case_id:
+        messages = chat.get("messages", [])
+        latest_login = next(
+            (item for item in reversed(messages) if item.get("name") == "Login"),
+            None,
+        )
+        login_menu_available = any(
+            item.get("id") == "login" and not item.get("action", {}).get("disabled")
+            for item in (composer.get("menu") or {}).get("items", [])
+            if isinstance(item, dict)
+        )
+        finding_items = [
+            item
+            for section in (chat.get("context") or {}).get("sections", [])
+            if section.get("id") == "findings"
+            for item in section.get("items", [])
+        ]
+        if latest_login and latest_login.get("status") != (
+            "Подтверждён" if locale == "ru" else "Confirmed"
+        ):
+            hint_state = "login_refused"
+        elif login_menu_available:
+            hint_state = "login_required"
+        elif finding_items:
+            hint_state = "finding_available"
+        elif chat.get("state") == "PARTIAL":
+            hint_state = "partial"
+        elif latest_login and latest_login.get("status") == (
+            "Подтверждён" if locale == "ru" else "Confirmed"
+        ):
+            hint_state = "authenticated"
+        elif any(
+            item.get("kind") in {"execution", "result"}
+            or item.get("name") == "Discovery"
+            for item in messages
+        ):
+            hint_state = "discovery"
+    hint_labels = {
+        "empty": (
+            "Начать разведку" if locale == "ru" else "Start Discovery",
+            "Провести разведку в утверждённой области этого кейса."
+            if locale == "ru"
+            else "Run Discovery within this Case's approved Scope.",
+        ),
+        "discovery": (
+            "Проверить разведку" if locale == "ru" else "Review Discovery",
+            "Проверьте последние доказательства Discovery этого кейса."
+            if locale == "ru"
+            else "Review the latest Discovery evidence for this Case.",
+        ),
+        "login_required": (
+            "Проверить требование входа"
+            if locale == "ru"
+            else "Review Login requirement",
+            "Проверьте обнаруженную форму Login и разрешение этого кейса."
+            if locale == "ru"
+            else "Review the observed Login form and this Case's authorization.",
+        ),
+        "login_refused": (
+            "Проверить отказ Login" if locale == "ru" else "Review Login refusal",
+            "Проверьте подписанную диагностику; не повторяйте Login автоматически."
+            if locale == "ru"
+            else "Review the signed diagnostic; do not repeat Login automatically.",
+        ),
+        "authenticated": (
+            "Продолжить проверку" if locale == "ru" else "Continue assessment",
+            "Продолжайте разрешённую проверку по подтверждённым данным сессии."
+            if locale == "ru"
+            else "Continue the authorized assessment using confirmed session evidence.",
+        ),
+        "partial": (
+            "Проверить неполные данные"
+            if locale == "ru"
+            else "Review incomplete evidence",
+            "Проверьте неполные доказательства и недостающую разрешённую проверку."
+            if locale == "ru"
+            else "Review incomplete evidence and identify the missing authorized check.",
+        ),
+        "finding_available": (
+            "Проверить находку" if locale == "ru" else "Review finding",
+            "Сверьте находку с независимыми доказательствами этого кейса."
+            if locale == "ru"
+            else "Review the finding against this Case's independent evidence.",
+        ),
+    }
+    hint_label, hint_message = hint_labels[hint_state]
+    composer["hint_state"] = hint_state
+    composer["hints"] = [
+        {"kind": "chat", "label": hint_label, "message": hint_message},
+        {
+            "kind": "panel",
+            "label": ("Показать результаты" if locale == "ru" else "Show Results")
+            if hint_state in {"partial", "finding_available", "authenticated"}
+            else ("Открыть сеть" if locale == "ru" else "Open Network"),
+            "panel": "results"
+            if hint_state in {"partial", "finding_available", "authenticated"}
+            else "network",
+        },
+    ]
 
     def canvas_action(action):
         if action is None:
@@ -1164,6 +2136,7 @@ def _canvas_workspace(host, case_id, actor, locale, query):
                 }
             ]
             projection, _, _ = _graph(host, view, actor, locale, findings)
+            finding_links = _finding_links_with_provenance(finding_links, projection)
             graph.update(projection)
             graph_tools = [
                 {
@@ -1340,6 +2313,7 @@ def case_detail(host, case_id, actor, locale, severity, tab="overview"):
     )
     if conversation:
         graph, logs, audit_rows = _graph(host, view, actor, locale, visible_findings)
+        finding_links = _finding_links_with_provenance(finding_links, graph)
     else:
         graph = {
             "kind": "investigation_graph",
