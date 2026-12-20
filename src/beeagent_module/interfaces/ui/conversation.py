@@ -37,7 +37,7 @@ _STATUS_TONES = {
     "RUNNING": "blue",
     "COMPLETED": "green",
     "MATCH": "green",
-    "NO_MATCH": "green",
+    "NO_MATCH": "secondary",
     "PARTIAL": "yellow",
     "CANDIDATE": "yellow",
     "INCONCLUSIVE": "yellow",
@@ -504,7 +504,13 @@ def presentation(view, locale="en", actor_role="viewer"):
             ):
                 continue
             outcome = (
-                {
+                (
+                    "Несанкционированный доступ не подтверждён"
+                    if ru
+                    else "Unauthorized access was not confirmed"
+                )
+                if terminal and run_authenticated and run["status"] == "NO_MATCH"
+                else {
                     "verified": (
                         "Есть подтверждённая находка",
                         "Contains a verified finding",
@@ -688,6 +694,32 @@ def presentation(view, locale="en", actor_role="viewer"):
                     and guidance["status"] == "access_required_login_form_observed"
                 ):
                     summary_message["menu_action"] = "access"
+            if (
+                is_latest_investigation
+                and not access_guidance_only
+                and terminal
+                and run_authenticated
+                and run["status"] == "NO_MATCH"
+            ):
+                if summary_message is None:
+                    summary_message = {
+                        "id": "no-match-next-step-" + message["source"],
+                        "sender": "host",
+                        "name": "Следующий шаг" if ru else "Next step",
+                        "status": "",
+                        "text": "",
+                        "timestamp": message.get("timestamp", ""),
+                    }
+                next_step = (
+                    "Если проверялся не тот объект, добавьте разрешённый источник с идентификатором владельца и повторите сравнительную проверку."
+                    if ru
+                    else "If this was not the intended object, add an authorized source that identifies its owner and repeat the comparative check."
+                )
+                summary_message["text"] = (
+                    summary_message["text"] + "\n\n" + next_step
+                    if summary_message["text"]
+                    else next_step
+                )
             if summary_message is not None:
                 messages.append(summary_message)
         elif message.get("type") == "login_outcome":

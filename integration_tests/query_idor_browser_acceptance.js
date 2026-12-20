@@ -61,6 +61,11 @@ const base = 'http://127.0.0.1:18768';
       const graphProjection = graphEnvelope.data?.presentation?.canvas_graph;
       const network = await page.request.get(base + '/api/beescan/status?run_id=' + encodeURIComponent(caseId) + '&canvas=network');
       const networkEnvelope = await network.json();
+      const networkRows = networkEnvelope.data?.presentation?.network?.rows ?? [];
+      const redirectRow = networkRows.find(row => row.status === '302');
+      const redirectInspector = redirectRow?.details?.href
+        ? await page.request.get(new URL(redirectRow.details.href, base).toString())
+        : null;
       const stateResponse = await page.request.get(base + '/api/beescan/query-id-or-state');
       const state = await stateResponse.json();
       return {
@@ -75,7 +80,9 @@ const base = 'http://127.0.0.1:18768';
         graphEdges: graphProjection?.edges?.length ?? 0,
         findingSupportEdges: graphProjection?.edges?.filter(edge => edge.relation === 'supports').length ?? 0,
         networkOk: network.ok() && networkEnvelope.ok,
-        networkRows: networkEnvelope.data?.presentation?.network?.rows?.length ?? 0,
+        networkRows: networkRows.length,
+        networkStatusPaths: networkRows.map(row => ({ path: row.path, status: row.status, evidence: row.evidence })),
+        redirectInspectorStatus: redirectInspector?.status() ?? null,
       };
     };
     const readHistoryPage = async () => page.locator('[data-chat-messages] [data-message-id]').evaluateAll(nodes =>

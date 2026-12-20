@@ -791,6 +791,7 @@ def test_general_redirect_response_preserves_bounded_location(status):
     parsed = read_investigation_response(
         Stream(
             raw_response(
+                b"",
                 status=status,
                 headers=b"Location: /next?item=value\r\n",
             )
@@ -801,18 +802,131 @@ def test_general_redirect_response_preserves_bounded_location(status):
     assert parsed == {
         "status_code": int(status[:3]),
         "redirect_location": "/next?item=value",
+        "content_type": "text/html",
+        "body": "",
         "complete": True,
     }
 
 
 def test_general_redirect_response_preserves_missing_location():
     assert read_investigation_response(
-        Stream(raw_response(status=b"302 Found")), limit=1024, general=True
+        Stream(raw_response(b"", status=b"302 Found")), limit=1024, general=True
     ) == {
         "status_code": 302,
         "redirect_location": None,
+        "content_type": "text/html",
+        "body": "",
         "complete": True,
     }
+
+
+def test_general_redirect_response_preserves_bounded_html_body():
+    body = b"<p>carlos</p><p>Your API Key is: synthetic-private-carlos</p>"
+    parsed = read_investigation_response(
+        Stream(
+            raw_response(
+                body,
+                status=b"302 Found",
+                headers=b"Location: /account?id=carlos\r\n",
+            )
+        ),
+        limit=1024,
+        general=True,
+    )
+    assert parsed == {
+        "status_code": 302,
+        "redirect_location": "/account?id=carlos",
+        "content_type": "text/html",
+        "body": body.decode(),
+        "complete": True,
+    }
+
+
+def test_general_empty_redirect_response_is_complete():
+    assert read_investigation_response(
+        Stream(
+            raw_response(
+                b"",
+                status=b"302 Found",
+                content_type=b"text/html",
+                headers=b"Location: /login\r\n",
+            )
+        ),
+        limit=1024,
+        general=True,
+    ) == {
+        "status_code": 302,
+        "redirect_location": "/login",
+        "content_type": "text/html",
+        "body": "",
+        "complete": True,
+    }
+
+
+def test_general_empty_redirect_without_content_type_is_compatible():
+    assert read_investigation_response(
+        Stream(
+            raw_response(
+                b"",
+                status=b"302 Found",
+                content_type=None,
+                headers=b"Location: /login\r\n",
+            )
+        ),
+        limit=1024,
+        general=True,
+    ) == {
+        "status_code": 302,
+        "redirect_location": "/login",
+        "content_type": "",
+        "body": "",
+        "complete": True,
+    }
+
+
+@pytest.mark.parametrize(
+    "headers,body,match",
+    [
+        (
+            b"Location: /next\r\nTransfer-Encoding: chunked\r\n",
+            b"",
+            "unsupported_response_encoding",
+        ),
+        (
+            b"Location: /next\r\nContent-Type: text/html\r\nContent-Length: 8\r\n",
+            b"short",
+            "incomplete_response_body",
+        ),
+        (
+            b"Location: /next\r\nContent-Type: text/html\r\nContent-Length: 99\r\n",
+            b"",
+            "response_length_exceeds_limit",
+        ),
+        (
+            b"Location: /next\r\nContent-Type: image/png\r\nContent-Length: 1\r\n",
+            b"x",
+            "unsupported_response_type",
+        ),
+        (
+            b"Location: /next\r\nContent-Type: text/html\r\nContent-Length: nope\r\n",
+            b"",
+            "invalid_response_length",
+        ),
+    ],
+)
+def test_general_redirect_response_rejects_unverifiable_body(headers, body, match):
+    with pytest.raises(ValueError, match=match):
+        read_investigation_response(
+            Stream(b"HTTP/1.1 302 Found\r\n" + headers + b"\r\n" + body),
+            limit=32,
+            general=True,
+        )
+
+
+def test_general_redirect_response_requires_length_framing():
+    raw = b"HTTP/1.1 302 Found\r\nContent-Type: text/html\r\nLocation: /next\r\n\r\n"
+    with pytest.raises(ValueError, match="^response_length_missing$"):
+        read_investigation_response(Stream(raw), limit=32, general=True)
 
 
 def test_seven_digit_content_length_is_bounded_before_body_read():

@@ -13,6 +13,7 @@ RESPONSE_FAILURES = frozenset(
         "incomplete_response_header",
         "invalid_response_status",
         "redirect_refused",
+        "unsupported_redirect_status",
         "invalid_response_header",
         "duplicate_response_header",
         "unsupported_response_encoding",
@@ -661,12 +662,9 @@ def read_investigation_response(stream, *, limit, general=False):
             if name in headers:
                 raise ValueError("duplicate_response_header")
             headers[name] = value.strip()
-    if 300 <= status < 400:
-        return {
-            "status_code": status,
-            "redirect_location": headers.get("location"),
-            "complete": True,
-        }
+    redirect = status in {301, 302, 303, 307, 308}
+    if 300 <= status < 400 and not redirect:
+        raise ValueError("unsupported_redirect_status")
     if "transfer-encoding" in headers or "content-encoding" in headers:
         raise ValueError("unsupported_response_encoding")
     length = headers.get("content-length", "")
@@ -677,20 +675,24 @@ def read_investigation_response(stream, *, limit, general=False):
     normalized_length = length.lstrip("0") or "0"
     content_type = headers.get("content-type", "").lower()
     untyped_error = status == 500 and "content-type" not in headers
+    empty_redirect_untyped = (
+        redirect and "content-type" not in headers and normalized_length == "0"
+    )
     media_pattern = (
         r"(?:text/html|text/plain|application/xhtml\+xml|text/xml|application/xml|application/json|application/javascript|text/javascript)"
         if general
         else r"(?:text/html|text/plain|application/xhtml\+xml)"
     )
     if (
-        not untyped_error
+        not empty_redirect_untyped
+        and not untyped_error
         and re.fullmatch(
             media_pattern + r"(?:; *charset=(?:utf-8|us-ascii))?",
             content_type,
         )
         is None
     ):
-        if general and not untyped_error:
+        if general and not untyped_error and not redirect:
             return {
                 "status_code": status,
                 "skip_reason": "unsupported_response_type",
@@ -736,12 +738,15 @@ def read_investigation_response(stream, *, limit, general=False):
             content_type = "text/plain"
         else:
             raise ValueError("unsupported_response_type")
-    return {
+    result = {
         "status_code": status,
         "content_type": content_type.split(";", 1)[0],
         "body": text,
         "complete": True,
     }
+    if redirect:
+        result["redirect_location"] = headers.get("location")
+    return result
 
 
 if __name__ == "__main__":

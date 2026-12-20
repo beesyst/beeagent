@@ -19,7 +19,12 @@ if not shutil.which("node") or not shutil.which("uv"):
 if not module.is_dir():
     sys.exit("playwright-core is not installed; run npm ci")
 check = subprocess.run(
-    ["node", "-e", "if (!require(process.argv[1]).chromium) process.exit(1)", str(module)],
+    [
+        "node",
+        "-e",
+        "if (!require(process.argv[1]).chromium) process.exit(1)",
+        str(module),
+    ],
     check=False,
 )
 if check.returncode:
@@ -82,7 +87,9 @@ if browser is None:
             "No trusted sandbox-enabled Chromium is installed; use a dedicated browser test runtime"
         )
     if not browser_works(bundled_browser):
-        sys.exit("Neither installed Chrome nor the matching Playwright Chromium can launch")
+        sys.exit(
+            "Neither installed Chrome nor the matching Playwright Chromium can launch"
+        )
     browser = bundled_browser
 
 os.environ["BEEAGENT_PLAYWRIGHT_MODULE"] = str(module)
@@ -91,24 +98,46 @@ os.environ["BEEAGENT_BROWSER_EXECUTABLE"] = browser
 with tempfile.TemporaryDirectory(prefix="bs22-browser-gate-") as directory:
     report = Path(directory) / "junit.xml"
     command = [
-        "uv", "run", "--no-sync", "python", "-m", "pytest", "-q", "-s",
-        "integration_tests/test_beescan_web_lab.py::test_query_idor_login_and_single_session_verification_e2e[vulnerable-CANDIDATE-True-access-multifamily]",
-        "integration_tests/test_beescan_web_lab.py::test_login_case_isolation_browser_e2e[access-multifamily]",
-        "--junitxml", str(report),
+        "uv",
+        "run",
+        "--no-sync",
+        "python",
+        "-m",
+        "pytest",
+        "-q",
+        "-s",
+        "integration_tests/test_beescan_web_lab.py::test_query_idor_login_and_single_session_verification_e2e["
+        "vulnerable-CANDIDATE-True-access-multifamily]",
+        "integration_tests/test_beescan_web_lab.py::test_query_idor_login_and_single_session_verification_e2e["
+        "vulnerable_redirect_body-CANDIDATE-True-access-multifamily]",
+        "integration_tests/test_beescan_web_lab.py::test_login_case_isolation_browser_e2e["
+        "access-multifamily]",
+        "--junitxml",
+        str(report),
     ]
-    result = subprocess.run(command, cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    result = subprocess.run(
+        command, cwd=root, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT
+    )
     print(result.stdout, end="")
     if result.returncode:
         sys.exit(result.returncode)
     suite = ET.parse(report).getroot()
     cases = suite.findall(".//testcase")
-    if len(cases) != 2 or any(case.find("skipped") is not None or case.find("failure") is not None or case.find("error") is not None for case in cases):
-        sys.exit("Browser acceptance did not execute both focused passing tests")
+    if len(cases) != 3 or any(
+        case.find("skipped") is not None
+        or case.find("failure") is not None
+        or case.find("error") is not None
+        for case in cases
+    ):
+        sys.exit("Browser acceptance did not execute all focused passing tests")
     matches = re.findall(r'"browser_evidence":\s*"([^"\n]+)"', result.stdout)
-    if len(matches) != 1:
-        sys.exit("Browser evidence path missing or ambiguous")
+    lab3_matches = re.findall(r'"browser_lab3_evidence":\s*"([^"\n]+)"', result.stdout)
+    if len(matches) != 1 or len(lab3_matches) != 1:
+        sys.exit("Browser evidence for standard and Lab 3 IDOR checks is missing")
     source = Path(matches[0])
+    lab3_source = Path(lab3_matches[0])
     evidence = json.loads(source.read_text())
+    lab3_evidence = json.loads(lab3_source.read_text())
     polling = evidence["polling"]
     expected_identities = {
         "case_a": {
@@ -132,7 +161,12 @@ with tempfile.TemporaryDirectory(prefix="bs22-browser-gate-") as directory:
         or evidence["stale_response"] != "fulfilled"
         or evidence["exceptions"]
         or not evidence["egress"]
-        or not all(item["state"] == "closed" and item["cleanup_verified"] is True and item["enforcement_verified"] is True for item in evidence["egress"])
+        or not all(
+            item["state"] == "closed"
+            and item["cleanup_verified"] is True
+            and item["enforcement_verified"] is True
+            for item in evidence["egress"]
+        )
         or polling["open_after"]["graph"] != polling["open_before"]["graph"]
         or polling["open_after"]["controls"] != polling["open_before"]["controls"]
         or polling["open_after"]["network"] <= polling["open_before"]["network"]
@@ -146,15 +180,24 @@ with tempfile.TemporaryDirectory(prefix="bs22-browser-gate-") as directory:
         or evidence["initial_nodes"] != 0
         or evidence["initial_edges"] != 0
         or evidence["case_a_view"]["nodes"] <= evidence["initial_nodes"]
-        or not all(item.startswith("entity:") for item in evidence["case_a_view"]["node_ids"])
-        or not all(item.startswith("entity:") for item in evidence["case_b_view"]["node_ids"])
-        or len(set(evidence["case_a_view"]["node_ids"])) != len(evidence["case_a_view"]["node_ids"])
+        or not all(
+            item.startswith("entity:") for item in evidence["case_a_view"]["node_ids"]
+        )
+        or not all(
+            item.startswith("entity:") for item in evidence["case_b_view"]["node_ids"]
+        )
+        or len(set(evidence["case_a_view"]["node_ids"]))
+        != len(evidence["case_a_view"]["node_ids"])
         or evidence["case_a_view"]["labels"].count("/account") != 1
         or evidence["inspector"]["response_status"] != 200
         or evidence["inspector"]["request_count"] < 1
-        or evidence["graph_interactions"]["target_requests_before"] != evidence["graph_interactions"]["target_requests_after"]
+        or evidence["graph_interactions"]["target_requests_before"]
+        != evidence["graph_interactions"]["target_requests_after"]
         or not evidence["graph_interactions"]["no_execution_post"]
-        or evidence["readonly_target_requests"]["before"] != evidence["readonly_target_requests"]["after"]
+        or evidence["readonly_target_requests"]["before"]
+        != evidence["readonly_target_requests"]["after"]
+        or lab3_evidence.get("redirect_body_status") != 302
+        or not 0 < lab3_evidence.get("complete_flow_seconds", 0) < 120
         or evidence["viewport_checks"]["desktop_compact"]["viewport"] != 1440
         or evidence["viewport_checks"]["mobile_compact"]["viewport"] != 390
         or evidence["viewport_checks"]["mobile_expanded"]["viewport"] != 390
@@ -170,7 +213,9 @@ with tempfile.TemporaryDirectory(prefix="bs22-browser-gate-") as directory:
     ]
     for browser_test in beeui_tests:
         if not browser_test.is_file():
-            sys.exit(f"Required BeeUI browser regression is unavailable: {browser_test}")
+            sys.exit(
+                f"Required BeeUI browser regression is unavailable: {browser_test}"
+            )
         result = subprocess.run(
             ["node", str(browser_test)],
             cwd=browser_test.parents[1],
@@ -183,8 +228,10 @@ with tempfile.TemporaryDirectory(prefix="bs22-browser-gate-") as directory:
         if result.returncode:
             sys.exit(result.returncode)
     summary = {
-        "case_a": evidence["case_a"], "case_b": evidence["case_b"],
-        "run_a": evidence["run_a"], "run_b": evidence["run_b"],
+        "case_a": evidence["case_a"],
+        "case_b": evidence["case_b"],
+        "run_a": evidence["run_a"],
+        "run_b": evidence["run_b"],
         "login_post_delta": evidence["login_post_delta"],
         "initial_nodes": evidence["initial_nodes"],
         "case_a_nodes": evidence["case_a_view"]["nodes"],
@@ -192,9 +239,12 @@ with tempfile.TemporaryDirectory(prefix="bs22-browser-gate-") as directory:
         "case_a_network_rows": len(evidence["case_a_view"]["rows"]),
         "case_b_network_rows": len(evidence["case_b_view"]["rows"]),
         "identities": evidence["identities"],
-        "transitions": evidence["transitions"], "polling": polling,
+        "transitions": evidence["transitions"],
+        "polling": polling,
         "stale_response": evidence["stale_response"],
-        "elapsed_ms": evidence["elapsed_ms"], "exceptions": evidence["exceptions"],
+        "elapsed_ms": evidence["elapsed_ms"],
+        "exceptions": evidence["exceptions"],
+        "lab3_complete_flow_seconds": lab3_evidence["complete_flow_seconds"],
         "egress": evidence["egress"],
         "browser_executable": browser,
         "browser_tests": [str(path) for path in beeui_tests],

@@ -840,10 +840,18 @@ def execute_single_session_access(
                     ),
                 )
             complete = capture.get("complete") is True and "skip_reason" not in capture
-            denied = (
-                capture.get("status_code") in {401, 403, 404}
-                or 300 <= capture.get("status_code", 0) < 400
-            )
+            denied = capture.get("status_code") in {401, 403, 404}
+            if (
+                slot == "foreign"
+                and capture.get("status_code") in {301, 302, 303, 307, 308}
+                and capture.get("content_type")
+                in {"text/html", "application/xhtml+xml"}
+            ):
+                from beeagent_module.integrations.beescan.access_discovery import (
+                    observed_login_forms,
+                )
+
+                denied = bool(observed_login_forms(body))
             if slot == "identity":
                 identity_confirmed = (
                     complete

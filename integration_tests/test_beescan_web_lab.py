@@ -2229,6 +2229,7 @@ def access_application(monkeypatch):
             self.query_many_product_links = False
             self.query_unsupported_anonymous = False
             self.query_fixed = False
+            self.query_redirect_body = False
             self.query_unmarked_identity = False
             self.query_expired = False
             self.query_account_gets = 0
@@ -2373,6 +2374,23 @@ def access_application(monkeypatch):
                         {},
                     )
                 if path == "/my-account?id=carlos":
+                    if self.query_redirect_body:
+                        return (
+                            302,
+                            '<main><article data-beescan-object-id="carlos" '
+                            'data-beescan-owner-id="carlos" '
+                            'data-beescan-visibility="private" '
+                            'data-beescan-type="account" '
+                            'data-beescan-href="/my-account?id=carlos" '
+                            'data-beescan-private-fields="api_key">'
+                            '<span data-beescan-field-object-id="carlos" '
+                            'data-beescan-field="api_key" '
+                            'data-beescan-value="PORTSWIGGER-KEY-CANARY-CARLOS">'
+                            "</span><p>Your API Key is: "
+                            "PORTSWIGGER-KEY-CANARY-CARLOS</p></article></main>",
+                            "text/html",
+                            {"Location": "/login"},
+                        )
                     if self.query_fixed:
                         return 403, "Forbidden", "text/html", {}
                     return (
@@ -4963,6 +4981,12 @@ def test_russian_task_preserves_pending_access_and_starts_run(managed_lab, monke
             "vulnerable_expiry", "CANDIDATE", True, id="vulnerable_one_time_expiry"
         ),
         pytest.param(
+            "vulnerable_redirect_body",
+            "CANDIDATE",
+            True,
+            id="vulnerable_redirect_body",
+        ),
+        pytest.param(
             "vulnerable_unsupported_anonymous",
             "CANDIDATE",
             True,
@@ -4998,13 +5022,18 @@ def test_query_idor_login_and_single_session_verification_e2e(
     import uvicorn
 
     _, root, _, egress_sessions, probe = managed_lab
-    candidate_flow = scenario in {"vulnerable", "vulnerable_expiry"}
+    candidate_flow = scenario in {
+        "vulnerable",
+        "vulnerable_expiry",
+        "vulnerable_redirect_body",
+    }
     access_application.query_idor = True
     access_application.query_many_product_links = candidate_flow
     access_application.query_unsupported_anonymous = (
         scenario == "vulnerable_unsupported_anonymous"
     )
     access_application.query_fixed = scenario == "fixed"
+    access_application.query_redirect_body = scenario == "vulnerable_redirect_body"
     access_application.query_unmarked_identity = scenario == "unmarked_identity"
     access_application.query_expired = scenario == "expired"
     access_application.query_expire_after = 3 if scenario == "expired" else None
@@ -5273,6 +5302,7 @@ def test_query_idor_login_and_single_session_verification_e2e(
             "Assess the account page under single-session authorization by authenticated "
             "principal wiener."
         )
+    automatic_flow_started = time.monotonic()
     sent = execute(
         client,
         headers,
@@ -5405,7 +5435,12 @@ def test_query_idor_login_and_single_session_verification_e2e(
         )
         assert continued.json()["ok"], continued.text
     state, run_id, snapshot = wait_for_terminal_run()
-    if scenario in {"vulnerable", "vulnerable_expiry", "fixed"}:
+    if scenario in {
+        "vulnerable",
+        "vulnerable_expiry",
+        "vulnerable_redirect_body",
+        "fixed",
+    }:
         login_pointer = next(
             item["diagnostic"]["login_session_artifact"]
             for item in state["messages"]
@@ -5442,9 +5477,11 @@ def test_query_idor_login_and_single_session_verification_e2e(
         "capture_worker": capture_worker_exits,
         "signing_key_present": signing_key_presence,
     }
-    if scenario in {"vulnerable", "vulnerable_expiry"} or (
-        scenario == "vulnerable_unsupported_anonymous" and explicit_initial_idor_url
-    ):
+    if scenario in {
+        "vulnerable",
+        "vulnerable_expiry",
+        "vulnerable_redirect_body",
+    } or (scenario == "vulnerable_unsupported_anonymous" and explicit_initial_idor_url):
         assert observed_api_key == [True], observed_api_key
         assert len(stage_attempts) == 1, stage_attempts
         assert stage_attempts[0]["parent_run_id"] == run_id
@@ -5499,7 +5536,12 @@ def test_query_idor_login_and_single_session_verification_e2e(
     run_snapshot = AssessmentSnapshot(storage)
     run_snapshot.verify()
     status_artifact = run_snapshot.json(run_id, "investigation_status.json")
-    if scenario in {"vulnerable", "vulnerable_expiry", "fixed"}:
+    if scenario in {
+        "vulnerable",
+        "vulnerable_expiry",
+        "vulnerable_redirect_body",
+        "fixed",
+    }:
         from beeagent_module.integrations.beescan.case_state import load_case
         from beeagent_module.integrations.beescan.executions import records_for_run
 
@@ -5529,6 +5571,13 @@ def test_query_idor_login_and_single_session_verification_e2e(
         )
         assert network.status_code == 200, network.text
         network_rows = network.json()["data"]["presentation"]["canvas_network"]["rows"]
+        if scenario == "vulnerable_redirect_body":
+            assert any(
+                row["path"] == "/my-account"
+                and row["status"] == "302"
+                and row["evidence"]
+                for row in network_rows
+            )
         own_network_rows = [
             row for row in network_rows if row["execution"] == run_id[:16]
         ]
@@ -5554,9 +5603,11 @@ def test_query_idor_login_and_single_session_verification_e2e(
     result_view = service.inspect(run_id, actor)
     if scenario == "verification_authority_missing":
         assert result_view["reason"] == "authorization_refused"
-    if scenario in {"vulnerable", "vulnerable_expiry"} or (
-        scenario == "vulnerable_unsupported_anonymous" and explicit_initial_idor_url
-    ):
+    if scenario in {
+        "vulnerable",
+        "vulnerable_expiry",
+        "vulnerable_redirect_body",
+    } or (scenario == "vulnerable_unsupported_anonymous" and explicit_initial_idor_url):
         from beeagent_module.integrations.beescan.access_control import select_profile
         from beeagent_module.integrations.beescan.case_state import load_case
 
@@ -5697,7 +5748,7 @@ def test_query_idor_login_and_single_session_verification_e2e(
         and session.evidence["enforcement_verified"]
         for session in egress_sessions
     )
-    if scenario == "vulnerable":
+    if scenario in {"vulnerable", "vulnerable_redirect_body"}:
         history_state = service.conversations.read(case_id, actor)
         history_padding = (1 - (len(history_state["sequence"]) + 110)) % 8
         for index in range(history_padding):
@@ -5883,6 +5934,14 @@ def test_query_idor_login_and_single_session_verification_e2e(
                 browser_evidence = json.loads(result_path.read_text())
                 assert browser_evidence["before"]["workspaceCase"] == case_id
                 assert browser_evidence["after"]["sessionStates"]["cookie"]
+                if scenario == "vulnerable_redirect_body":
+                    assert any(
+                        item["path"] == "/my-account"
+                        and item["status"] == "302"
+                        and item["evidence"]
+                        for item in browser_evidence["before"]["networkStatusPaths"]
+                    )
+                    assert browser_evidence["before"]["redirectInspectorStatus"] == 200
                 assert (
                     client.get("/api/beescan/query-id-or-state").json()["status"]
                     == "CANDIDATE"
@@ -5895,6 +5954,23 @@ def test_query_idor_login_and_single_session_verification_e2e(
                 assert b"PORTSWIGGER-KEY-CANARY-CARLOS" not in persisted_after_reveal
                 assert "PORTSWIGGER-KEY-CANARY-WIENER" not in caplog.text
                 assert "PORTSWIGGER-KEY-CANARY-CARLOS" not in caplog.text
+                if scenario == "vulnerable_redirect_body":
+                    child_record = json.loads(
+                        next(storage.rglob("single_session_access.json")).read_text()
+                    )
+                    redirect_statuses = [
+                        item["status_code"]
+                        for item in child_record["http_records"]
+                        if item["path"] == "/my-account"
+                    ]
+                    assert redirect_statuses.count(302) == 1
+                    browser_evidence["redirect_body_status"] = 302
+                    browser_evidence["complete_flow_seconds"] = round(
+                        time.monotonic() - automatic_flow_started, 3
+                    )
+                    assert browser_evidence["complete_flow_seconds"] < 120
+                    result_path.write_text(json.dumps(browser_evidence))
+                    print(json.dumps({"browser_lab3_evidence": str(result_path)}))
             finally:
                 server.should_exit = True
                 thread.join(timeout=10)

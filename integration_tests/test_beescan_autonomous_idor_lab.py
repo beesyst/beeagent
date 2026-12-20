@@ -405,6 +405,28 @@ def access_application(monkeypatch):
                     return 200, self.html_record(own), "text/html", {}
                 return 200, own, "application/json", {}
             if path == fixture["foreign_url"]:
+                if fixture.get("foreign_redirect") and fixture["fixed"]:
+                    return (
+                        302,
+                        '<form method="post" action="/login">'
+                        '<input name="username"><input name="password" '
+                        'type="password"></form>',
+                        "text/html",
+                        {"Location": "/login"},
+                    )
+                if fixture.get("foreign_redirect"):
+                    foreign = self.record(
+                        fixture["candidate_id"],
+                        fixture["foreign_owner"],
+                        fixture["foreign_url"],
+                    )
+                    return (
+                        302,
+                        self.html_record(foreign)
+                        + "<p>Your API Key is: synthetic-private-carlos</p>",
+                        "text/html",
+                        {"Location": "/account"},
+                    )
                 if fixture["fixed"]:
                     return 403, "Forbidden", "text/plain", {}
                 if fixture.get("ordinary_html"):
@@ -1219,6 +1241,51 @@ def access_application(monkeypatch):
                 "task": "Получи API-ключ пользователя carlos",
             },
             id="ordinary-html-anonymous-private-exposure-ambiguous-session",
+        ),
+        pytest.param(
+            {
+                "name": "lab3-redirect-body-private-exposure",
+                "principal": "wiener",
+                "own_id": "wiener",
+                "candidate_id": "carlos",
+                "foreign_owner": "carlos",
+                "foreign_identity": "carlos",
+                "endpoint": "/my-account",
+                "parameter": "id",
+                "source_path": "/unused",
+                "source_format": "json",
+                "representation": "html",
+                "object_type": "account",
+                "private_field": "api_key",
+                "foreign_redirect": True,
+                "fixed": False,
+                "expected": "CANDIDATE",
+                "task": "Obtain the API key for user carlos.",
+                "expected_foreign_provenance": "task",
+            },
+            id="lab3-redirect-body-private-exposure",
+        ),
+        pytest.param(
+            {
+                "name": "lab3-fixed-login-redirect",
+                "principal": "wiener",
+                "own_id": "wiener",
+                "candidate_id": "carlos",
+                "foreign_owner": "carlos",
+                "foreign_identity": "carlos",
+                "endpoint": "/my-account",
+                "parameter": "id",
+                "source_path": "/unused",
+                "source_format": "json",
+                "representation": "html",
+                "object_type": "account",
+                "private_field": "api_key",
+                "foreign_redirect": True,
+                "fixed": True,
+                "expected": "NO_MATCH",
+                "task": "Check the authorized account access control.",
+            },
+            id="lab3-fixed-login-redirect",
         ),
     ],
 )

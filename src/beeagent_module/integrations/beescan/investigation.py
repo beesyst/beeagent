@@ -1776,6 +1776,14 @@ def execute_investigation(
             "redirect_location": captured["redirect_location"],
             "evidence_refs": [evidence_ref],
         }
+        if captured.get("body"):
+            source_facts.update(
+                content_type=captured["content_type"],
+                body_bytes=len(captured["body"].encode("utf-8")),
+                body_sha256=hashlib.sha256(
+                    captured["body"].encode("utf-8")
+                ).hexdigest(),
+            )
         record = {
             "schema_version": 1,
             "parent_run_id": run_id,
@@ -1941,18 +1949,22 @@ def execute_investigation(
                 if captured["redirect_location"] is not None:
                     redacted_query_redirects.add(selected.relative_url)
                 captured["redirect_location"] = None
+        redirect_capture_keys = {
+            "origin",
+            "connected_ip",
+            "port",
+            "method",
+            "relative_url",
+            "request_count",
+            "status_code",
+            "redirect_location",
+            "complete",
+        }
         if general and (
-            set(captured)
-            == {
-                "origin",
-                "connected_ip",
-                "port",
-                "method",
-                "relative_url",
-                "request_count",
-                "status_code",
-                "redirect_location",
-                "complete",
+            frozenset(captured)
+            in {
+                frozenset(redirect_capture_keys),
+                frozenset(redirect_capture_keys | {"content_type", "body"}),
             }
             and all(
                 captured[key] == value
@@ -1967,6 +1979,27 @@ def execute_investigation(
                 }.items()
             )
             and captured["status_code"] in {301, 302, 303, 307, 308}
+            and (
+                "body" not in captured
+                or type(captured["body"]) is str
+                and type(captured.get("content_type")) is str
+                and (
+                    captured["content_type"]
+                    in {
+                        "text/html",
+                        "application/xhtml+xml",
+                        "text/plain",
+                        "text/xml",
+                        "application/xml",
+                        "application/json",
+                        "application/javascript",
+                        "text/javascript",
+                    }
+                    or captured["content_type"] == ""
+                    and captured["body"] == ""
+                )
+                and len(captured["body"].encode("utf-8")) <= config["body_bytes_max"]
+            )
             and (
                 captured["redirect_location"] is None
                 or type(captured["redirect_location"]) is str

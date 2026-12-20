@@ -15,6 +15,12 @@ from beeagent_module.interfaces.ui.conversation import presentation, workspace
 from tests.test_beescan_web import web_settings
 
 
+def test_no_match_is_not_presented_as_a_success():
+    from beeagent_module.interfaces.ui.conversation import _STATUS_TONES
+
+    assert _STATUS_TONES["NO_MATCH"] == "secondary"
+
+
 def test_graph_does_not_treat_operator_question_as_execution(monkeypatch):
     from types import SimpleNamespace
 
