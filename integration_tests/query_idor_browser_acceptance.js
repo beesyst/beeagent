@@ -12,6 +12,34 @@ const base = 'http://127.0.0.1:18768';
   let releasePageTabRequest;
   try {
     const page = await browser.newPage();
+    await page.addInitScript(() => {
+      const nativeFetch = window.fetch.bind(window);
+      window.__beeuiLostChatResponse = { active: false, posts: 0, started: false, outcome: null };
+      window.__releaseBeeuiLostChatResponse = null;
+      window.fetch = async (input, init) => {
+        const requestUrl = new URL(typeof input === 'string' ? input : input.url, location.href);
+        const requestMethod = init?.method || (input instanceof Request ? input.method : 'GET');
+        const state = window.__beeuiLostChatResponse;
+        if (!state.active || requestUrl.pathname !== '/api/actions/execute' || requestMethod !== 'POST') {
+          return nativeFetch(input, init);
+        }
+        state.posts += 1;
+        state.started = true;
+        await new Promise(resolve => { window.__releaseBeeuiLostChatResponse = resolve; });
+        const savedResponse = await nativeFetch(input, init);
+        const savedEnvelope = await savedResponse.clone().json().catch(() => ({}));
+        state.outcome = {
+          httpStatus: savedResponse.status,
+          accepted: savedEnvelope.ok === true,
+          errorCode: savedEnvelope.error?.code || null,
+        };
+        if (!state.lose) return savedResponse;
+        return new Response(JSON.stringify({ ok: false, error: { code: 'upstream_response_lost' } }), {
+          status: 502,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      };
+    });
     await page.goto(base + '/beescan?run_id=' + encodeURIComponent(caseId));
     if (page.url().includes('/auth/login')) {
       await page.getByLabel('Username').fill('alice');
@@ -120,36 +148,37 @@ const base = 'http://127.0.0.1:18768';
     const verifyOptimisticChat = async (message, visibleText, secret, loseResponse = false) => {
       const input = page.locator('[data-chat-composer] textarea[name="message"]');
       await input.fill(message);
-      let release;
-      let markHit;
       let posts = 0;
-      const blocked = new Promise(resolve => { release = resolve; });
-      const requestStarted = new Promise(resolve => { markHit = resolve; });
+      let lostResponseOutcome = null;
       const priorMessageIds = await page.locator('[data-chat-messages] [data-message-id]')
         .evaluateAll(nodes => nodes.map(node => node.dataset.messageId));
-      const actionResponsePromise = page.waitForResponse(response =>
+      const actionResponsePromise = loseResponse ? null : page.waitForResponse(response =>
         new URL(response.url()).pathname === '/api/actions/execute'
       );
-      await page.route('**/api/actions/execute*', async route => {
-        posts += 1;
-        markHit();
-        await blocked;
-        if (loseResponse) {
-          const savedResponse = await route.fetch();
-          assert(savedResponse.ok(), 'The controlled POST did not save before response loss');
-          await route.fulfill({
-            status: 502,
-            contentType: 'application/json',
-            body: JSON.stringify({ ok: false, error: { code: 'upstream_response_lost' } }),
-          });
-        } else {
-          await route.continue();
-        }
-      });
+      actionResponsePromise?.catch(() => {});
+      await page.evaluate(lose => {
+        window.__beeuiLostChatResponse = {
+          active: true,
+          lose,
+          posts: 0,
+          started: false,
+          outcome: null,
+        };
+      }, loseResponse);
       await page.locator('[data-chat-composer] button[type="submit"]').click();
       await Promise.race([
-        requestStarted,
-        page.waitForTimeout(10000).then(() => { throw new Error('Action request not observed: ' + requestPaths.slice(-12).join(', ')); }),
+        page.waitForFunction(() => window.__beeuiLostChatResponse?.started),
+        page.waitForTimeout(10000).then(async () => {
+          const chat = await page.evaluate(() => ({
+            state: window.__beeuiLostChatResponse,
+            inputLength: document.querySelector('[data-chat-composer] textarea[name="message"]')?.value.length,
+            inputValid: document.querySelector('[data-chat-composer] textarea[name="message"]')?.checkValidity(),
+            formValid: document.querySelector('[data-chat-composer]')?.checkValidity(),
+            submitDisabled: document.querySelector('[data-chat-composer] button[type="submit"]')?.disabled,
+            notice: document.querySelector('[data-chat-notice]')?.textContent,
+          }));
+          throw new Error('Action request not observed: ' + requestPaths.slice(-12).join(', ') + ' ' + JSON.stringify(chat));
+        }),
       ]);
       const pending = page.locator('[data-chat-messages] [data-chat-pending]');
       await pending.waitFor({ state: 'visible' });
@@ -161,7 +190,7 @@ const base = 'http://127.0.0.1:18768';
         assert(body.includes(message), JSON.stringify({ body }));
       }
       assert(await pending.locator('.chat-bubble-send-status').isVisible());
-      release();
+      await page.evaluate(() => window.__releaseBeeuiLostChatResponse?.());
       if (secret) {
         const actionResponse = await actionResponsePromise;
         const actionEnvelope = await actionResponse.json();
@@ -178,7 +207,8 @@ const base = 'http://127.0.0.1:18768';
             const state = await response.json();
             return state.chat_diagnostics.operator_prefixes.includes(prefix);
           }, visibleText);
-          await page.unroute('**/api/actions/execute*');
+          posts = await page.evaluate(() => window.__beeuiLostChatResponse.posts);
+          await page.evaluate(() => { window.__beeuiLostChatResponse.active = false; });
           assert.equal(await input.inputValue(), '');
           assert.equal(await page.locator('[data-chat-messages] [data-message-id]').filter({ hasText: secret }).count(), 0);
           assert(!(await page.content()).includes(secret), 'Secret appeared in the page DOM after submission');
@@ -191,7 +221,8 @@ const base = 'http://127.0.0.1:18768';
           !document.querySelector('[data-chat-composer] button[type="submit"]')?.disabled
         );
         await page.waitForTimeout(1500);
-        await page.unroute('**/api/actions/execute*');
+        posts = await page.evaluate(() => window.__beeuiLostChatResponse.posts);
+        await page.evaluate(() => { window.__beeuiLostChatResponse.active = false; });
         const draft = await input.inputValue();
         const rejectionState = await page.evaluate(() => {
           const chat = document.querySelector('[data-beeui-chat]');
@@ -209,6 +240,16 @@ const base = 'http://127.0.0.1:18768';
         assert.equal(posts, 1, 'Rejected secret message was POSTed more than once');
         await input.fill('');
         return;
+      }
+      if (loseResponse) {
+        await page.waitForFunction(() => window.__beeuiLostChatResponse?.outcome);
+        lostResponseOutcome = await page.evaluate(() => window.__beeuiLostChatResponse);
+        assert.equal(lostResponseOutcome.outcome.httpStatus, 200);
+        assert.equal(lostResponseOutcome.posts, 1);
+      } else {
+        await actionResponsePromise;
+        posts = await page.evaluate(() => window.__beeuiLostChatResponse.posts);
+        await page.evaluate(() => { window.__beeuiLostChatResponse.active = false; });
       }
       try {
         await page.waitForFunction(value =>
@@ -234,18 +275,37 @@ const base = 'http://127.0.0.1:18768';
       await page.waitForFunction(() =>
         document.querySelectorAll('[data-chat-messages] [data-chat-pending]').length === 0
       );
-      await page.unroute('**/api/actions/execute*');
+      await page.evaluate(() => { window.__beeuiLostChatResponse.active = false; });
       const acceptedOperatorCount = await page.locator('[data-chat-messages] [data-message-id]')
         .evaluateAll((nodes, previousIds) => nodes.filter(node =>
           !previousIds.includes(node.dataset.messageId) && node.classList.contains('chat-bubble-me')
         ).length, priorMessageIds);
       assert(acceptedOperatorCount <= 1, 'An accepted message must not be duplicated across the visible history page');
       if (loseResponse) {
-        assert.equal(posts, 1, 'Unknown POST outcome caused a second POST');
-        assert.match(await page.locator('[data-chat-notice]').innerText(), /saved|сохранено/i);
+        assert.equal(lostResponseOutcome.posts, 1, 'Unknown POST outcome caused a second POST');
+        assert.equal(lostResponseOutcome.outcome?.accepted, true, JSON.stringify(lostResponseOutcome));
+        await page.evaluate(() => { window.__beeuiLostChatResponse.active = false; });
       }
     };
     const before = await inspect();
+    if (process.env.BEEAGENT_BROWSER_LOST_RESPONSE_ONLY === '1') {
+      assert.equal(before.workspaceCase, caseId);
+      const marker = 'Browser UX lost response reconciliation marker.';
+      await verifyOptimisticChat(marker, marker, null, true);
+      const after = await inspect();
+      assert.equal(after.workspaceCase, caseId);
+      assert.equal(new URL(page.url()).searchParams.get('run_id'), caseId);
+      assert.equal(new URL(page.url()).searchParams.has('message_page'), false);
+      assert.equal(await page.locator('[data-chat-composer] textarea[name="message"]').inputValue(), '');
+      const response = await page.request.get(base + '/api/beescan/status?run_id=' + encodeURIComponent(caseId));
+      const envelope = await response.json();
+      const saved = (envelope.data?.presentation?.messages || []).filter(message =>
+        message.sender === 'operator' && message.text === marker
+      );
+      assert.equal(saved.length, 1, 'Saved Chat history must contain one accepted message');
+      fs.writeFileSync(resultPath, JSON.stringify({ before, after, lostResponse: 'reconciled_once' }));
+      return;
+    }
     assert.equal(before.workspaceCase, caseId, JSON.stringify(before));
     assert(before.messageCount >= 100, JSON.stringify(before));
     assert(before.sessionStates.cookie, JSON.stringify(before));
@@ -261,10 +321,15 @@ const base = 'http://127.0.0.1:18768';
         visible: Boolean(nav && !nav.hidden && nav.getAttribute('aria-hidden') !== 'true'),
         messageCount: document.querySelectorAll('[data-chat-messages] > [data-message-id]').length,
         earlier: nav && Array.from(nav.querySelectorAll('a')).some(link => /Earlier|Раньше/.test(link.textContent)),
+        earlierLinkCount: nav ? Array.from(nav.querySelectorAll('a[href]')).filter(link => new URL(link.href).searchParams.has('message_page')).length : 0,
         noScrollOverflow: Boolean(scroll && scroll.scrollHeight <= scroll.clientHeight),
       };
     });
-    assert.deepEqual(lastPageEvidence, { visible: true, messageCount: 1, earlier: true, noScrollOverflow: true }, JSON.stringify(lastPageEvidence));
+    assert.equal(lastPageEvidence.visible, false, JSON.stringify(lastPageEvidence));
+    assert.equal(lastPageEvidence.messageCount, 1, JSON.stringify(lastPageEvidence));
+    assert.equal(lastPageEvidence.earlier, false, JSON.stringify(lastPageEvidence));
+    assert(lastPageEvidence.earlierLinkCount > 0, JSON.stringify(lastPageEvidence));
+    assert.equal(lastPageEvidence.noScrollOverflow, true, JSON.stringify(lastPageEvidence));
     const collected = await collectHistory();
     const history = collected.all;
     const checkpoints = history
@@ -304,8 +369,7 @@ const base = 'http://127.0.0.1:18768';
     await verifyOptimisticChat(
       'Browser UX check after a long history; discuss resource identifiers without values.',
       'Browser UX response.',
-      null,
-      true
+      null
     );
     assert.equal(caseSyncRace.injectedConflicts, 1);
     assert(caseSyncRace.controlsReads >= 2, JSON.stringify(caseSyncRace));
@@ -345,13 +409,6 @@ const base = 'http://127.0.0.1:18768';
       'TOKEN-SECRET-CANARY-491'
     );
     const historyNav = page.locator('[data-chat-history-pagination]');
-    const latestHref = await historyNav.locator('a').evaluateAll(links => {
-      const link = links.find(item => !new URL(item.href).searchParams.has('message_page'));
-      return link?.getAttribute('href') || null;
-    });
-    if (latestHref) {
-      await clickHistoryLink(historyNav.locator(`a[href="${latestHref}"]`));
-    }
     const latestPageState = await (await page.request.get(base + '/api/beescan/query-id-or-state')).json();
     await page.waitForFunction(expectedIds => {
       const currentIds = Array.from(document.querySelectorAll('[data-chat-messages] [data-message-id]'))
@@ -361,6 +418,9 @@ const base = 'http://127.0.0.1:18768';
         expectedIds.every((id, index) => currentIds[currentIds.length - expectedIds.length + index] === id);
     }, latestPageState.latest_page.messages.map(message => message.id));
     const scroll = page.locator('.beeui-chat-messages');
+    const olderPage = historyNav.locator('a[href*="message_page="]').first();
+    if (await olderPage.count()) await clickHistoryLink(olderPage);
+    assert.notEqual(await currentHistoryPage(), null, 'The history race requires an older message page');
     let holdPageTabRequest = true;
     let resolvePageTabRequestSettled;
     const pageTabRequestGate = new Promise(resolve => { releasePageTabRequest = resolve; });
@@ -521,7 +581,7 @@ const base = 'http://127.0.0.1:18768';
     await page.goto(base + '/beescan?run_id=' + encodeURIComponent(caseId) + '&tab=investigation&message_page=' + encodeURIComponent(String(revealState.reveal_page)));
     await page.waitForSelector('[data-chat-messages]');
     const reveal = page.locator('[data-chat-message-action]').filter({ hasText: /Reveal API key once|Получить API key один раз/ });
-    assert.equal(await reveal.count(), 1, 'Protected one-time result action is unavailable');
+    assert.equal(await reveal.count(), 1, 'Protected one-time result action is unavailable: ' + JSON.stringify(await page.locator('[data-chat-message-action]').evaluateAll(nodes => nodes.map(node => /expired|ист[её]к/i.test(node.innerText) ? 'expired' : /used|использовано/i.test(node.innerText) ? 'used' : /reveal|получить/i.test(node.innerText) ? 'available' : 'other'))));
     const revealAction = JSON.parse(await reveal.getAttribute('data-chat-action'));
     assert.equal(revealAction.result_field, 'api_key');
     let revealRequest;
@@ -541,10 +601,14 @@ const base = 'http://127.0.0.1:18768';
     const oneTimeEnvelope = await oneTime.json();
     assert.equal(oneTimeEnvelope.ok, true);
     assert.equal(oneTimeEnvelope.data?.api_key, 'PORTSWIGGER-KEY-CANARY-CARLOS');
-    assert((await page.locator('dialog.beeui-one-time-result output').innerText()).includes('PORTSWIGGER-KEY-CANARY-CARLOS'));
-    assert((await page.locator('dialog.beeui-one-time-result p').innerText()).match(/not saved|не сохраняется/i));
-    assert.equal(await reveal.isDisabled(), true, 'One-time reveal action remained enabled after success');
-    assert.match(await reveal.innerText(), /used|использовано/i);
+    const revealOutputs = page.locator('section.beeui-one-time-result output');
+    assert.equal(await revealOutputs.count(), 2);
+    assert((await revealOutputs.allInnerTexts()).every(value => value.includes('PORTSWIGGER-KEY-CANARY-CARLOS')));
+    assert((await page.locator('section.beeui-one-time-result p').filter({ hasText: /not saved|не сохраняется/i }).innerText()).match(/not saved|не сохраняется/i));
+    const usedReveal = page.locator('[data-chat-message-action]').filter({ hasText: /One-time API key reveal used|Одноразовая выдача API key использована|API key displayed once · used|API key показан один раз · использовано/ });
+    assert.equal(await usedReveal.count(), 1, 'Used one-time reveal state was not projected');
+    assert.equal(await usedReveal.isDisabled(), true, 'One-time reveal action remained enabled after success');
+    assert.match(await usedReveal.innerText(), /used|использовано/i);
     await page.waitForFunction(async () => {
       const chat = document.querySelector('[data-chat-composer]');
       if (!chat) return false;
@@ -564,14 +628,20 @@ const base = 'http://127.0.0.1:18768';
     assert.notEqual(replay.status(), 200, 'One-time result replay succeeded');
     assert(!JSON.stringify(await replay.json()).includes('PORTSWIGGER-KEY-CANARY-CARLOS'));
     assert.equal(replay.headers()['cache-control'], 'no-store');
-    await page.locator('dialog.beeui-one-time-result button').click();
-    await page.locator('dialog.beeui-one-time-result').waitFor({ state: 'detached' });
-    assert.equal(await page.locator('dialog.beeui-one-time-result').count(), 0);
-    assert.equal(await page.locator('dialog.beeui-one-time-result output').count(), 0);
+    await page.locator('section.beeui-one-time-result button').last().click();
+    await page.locator('section.beeui-one-time-result').waitFor({ state: 'detached' });
+    assert.equal(await page.locator('section.beeui-one-time-result').count(), 0);
+    assert.equal(await page.locator('section.beeui-one-time-result output').count(), 0);
     await page.reload();
     assert(!(await page.content()).includes('PORTSWIGGER-KEY-CANARY-CARLOS'));
     await page.goto(base + '/beescan?run_id=' + encodeURIComponent(caseId));
     await page.waitForSelector('[data-canvas-workspace]');
+    await verifyOptimisticChat(
+      'Browser UX check after a lost Chat response; confirm saved history without resending.',
+      'Browser UX response.',
+      null,
+      true
+    );
     const after = await inspect();
     assert(!(await page.content()).includes('PORTSWIGGER-KEY-CANARY-CARLOS'));
     assert.equal(after.workspaceCase, caseId, JSON.stringify(after));

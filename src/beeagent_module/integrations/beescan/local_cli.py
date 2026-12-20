@@ -49,10 +49,18 @@ class _LocalRun:
     operator: _LocalOperator
     policy: InvestigationPolicy
 
-    def verify(self, policy):
+    def verify(self, policy, *, resolve=False, on_resolution=None):
         self.operator.verify()
         if policy != self.policy:
             raise PermissionError("local_binding_changed")
+        if resolve:
+            from beeagent_module.integrations.beescan.http_runner import (
+                verify_resolution,
+            )
+
+            verify_resolution(self.policy.transport, on_resolution=on_resolution)
+            return True
+        return False
 
     def provenance(self):
         transport = self.policy.transport

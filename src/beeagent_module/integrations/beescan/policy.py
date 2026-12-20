@@ -120,7 +120,7 @@ def check_target_exclusions(settings, target, *, addresses=()):
                 raise PermissionError("target_excluded")
 
 
-def check_web_target(settings, target, *, connected_ip=None):
+def check_web_target(settings, target, *, connected_ip=None, on_resolution=None):
     from beescan.domain.locators import canonical_locator
     from beescan.domain.models import TargetKind
 
@@ -141,7 +141,11 @@ def check_web_target(settings, target, *, connected_ip=None):
             (".localhost", ".local", ".internal", ".home.arpa")
         ):
             raise PermissionError("internal_destination_denied")
-        addresses = resolve_addresses(origin)
+        addresses = (
+            resolve_addresses(origin)
+            if on_resolution is None
+            else resolve_addresses(origin, on_resolution=on_resolution)
+        )
     if not addresses or len(addresses) > 16:
         raise PermissionError("dns_unverified")
     check_target_exclusions(settings, origin, addresses=addresses)

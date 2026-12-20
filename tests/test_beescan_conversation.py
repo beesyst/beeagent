@@ -143,7 +143,19 @@ def test_graph_projects_authenticated_resources_with_stable_identity(
                         "relation": "link",
                         "source_response_id": "response-root",
                         "evidence_refs": ["evidence-account-link"],
-                    }
+                    },
+                    {
+                        "relative_url": "/post?postId=opaque-post-value",
+                        "relation": "link",
+                        "source_response_id": "response-root",
+                        "evidence_refs": ["evidence-post-link"],
+                    },
+                    {
+                        "relative_url": "/author?authorId=opaque-author-value",
+                        "relation": "link",
+                        "source_response_id": "response-root",
+                        "evidence_refs": ["evidence-author-link"],
+                    },
                 ],
             }
         }
@@ -167,6 +179,12 @@ def test_graph_projects_authenticated_resources_with_stable_identity(
         "runs": [{"run_id": "run-1"}],
         "messages": [],
     }
+    authenticated_refs = [
+        "evidence-root",
+        "evidence-account-link",
+        "evidence-post-link",
+        "evidence-author-link",
+    ]
     host = SimpleNamespace(
         storage="storage",
         conversations=SimpleNamespace(read=lambda case_id, actor: state),
@@ -174,7 +192,7 @@ def test_graph_projects_authenticated_resources_with_stable_identity(
             "case_id": "source-case-1",
             "run_id": run_id,
             "evidence_authenticated": True,
-            "evidence_refs": ["evidence-root", "evidence-account-link"],
+            "evidence_refs": authenticated_refs,
             "findings": [],
             "finding_reviews": {},
         },
@@ -195,6 +213,20 @@ def test_graph_projects_authenticated_resources_with_stable_identity(
     assert account_node["entity_type"] == "resource"
     assert account_node["evidence_count"] == 1
     assert any(edge["relation"] == "links_to" for edge in first["edges"])
+    assert {node["label"] for node in first["nodes"]} >= {
+        "/post · ?postId",
+        "/author · ?authorId",
+    }
+    assert all(
+        "opaque-" not in node["label"]
+        for node in first["nodes"]
+        if node["entity_type"] == "resource"
+    )
+    authenticated_refs.remove("evidence-post-link")
+    unauthorized = beescan_detail._graph(host, view, actor, "en", [])[0]
+    assert unauthorized["state"] == "incomplete"
+    assert not any(node["label"] == "/post · ?postId" for node in unauthorized["nodes"])
+    authenticated_refs.append("evidence-post-link")
 
     entries.append(
         {
@@ -346,7 +378,7 @@ def test_graph_caps_noise_groups_query_values_and_keeps_findings_visible(
     reloaded = beescan_detail._graph(host, view, {"user_id": "alice"}, "en", findings)[
         0
     ]
-    assert first["state"] == "ready"
+    assert first["state"] == ("incomplete" if observation_count > 300 else "ready")
     assert len(first["nodes"]) <= 25
     assert first["nodes"] == reloaded["nodes"]
     assert len({node["id"] for node in first["nodes"]}) == len(first["nodes"])
@@ -357,19 +389,23 @@ def test_graph_caps_noise_groups_query_values_and_keeps_findings_visible(
         node["label"].startswith(("/page-", "/section-", "/robots.txt", "/sitemap.xml"))
         for node in first["nodes"]
     )
-    item_node = next(
+    item_nodes = [
         node
         for node in first["nodes"]
         if node["entity_type"] == "resource" and node["label"] == "/item · ?id"
-    )
-    assert item_node["evidence_count"] == min(observation_count, 128)
-    assert item_node["evidence_count_truncated"] is (observation_count > 128)
+    ]
+    assert item_nodes
+    assert len({node["id"] for node in item_nodes}) == len(item_nodes)
+    assert len({node["presentation_group_key"] for node in item_nodes}) == 1
+    assert all(node["evidence_count"] == 1 for node in item_nodes)
     assert first["counts"]["resource_observation_count"] == observation_count + 44
     assert first["counts"]["resource_group_count"] == 2
     assert first["counts"]["static_resource_count"] == 1
     assert first["counts"]["grouped_resource_count"] == observation_count - 1
     assert first["counts"]["visible_node_count"] == len(first["nodes"])
-    assert first["counts"]["visible_resource_count"] == 2
+    assert first["counts"]["visible_resource_count"] == sum(
+        node["entity_type"] == "resource" for node in first["nodes"]
+    )
     assert first["counts"]["hidden_resource_count"] == 0
     assert any(edge.get("secondary") is True for edge in first["edges"])
 
@@ -847,7 +883,8 @@ def test_canvas_overview_and_results_status_are_authorized_and_revision_bound(
         ]
     }
     assert empty_values["Runs"] == 0
-    assert empty_values["HTTP requests"] == 0
+    assert empty_values["Confirmed HTTP requests"] == 0
+    assert empty_values["Request count accuracy"] == "Exact"
     assert empty_values["Executions"] == 0
     assert "No findings" in empty_results.text
     assert asyncio.run(read("results", "web-chat-" + "f" * 48)).status_code == 403
@@ -862,6 +899,10 @@ def test_canvas_overview_and_results_status_are_authorized_and_revision_bound(
             | {
                 "runs": [{"status": "COMPLETED"}, {"status": "PARTIAL"}],
                 "request_count": 5,
+                "request_count_confirmed": 5,
+                "request_count_exact": False,
+                "request_count_incomplete": 2,
+                "request_count_incomplete_exact": True,
                 "execution_count": 3,
                 "execution_errors": 1,
                 "findings_complete": True,
@@ -888,7 +929,9 @@ def test_canvas_overview_and_results_status_are_authorized_and_revision_bound(
     }
     assert values["Runs"] == 2
     assert values["High"] == 1
-    assert values["HTTP requests"] == 5
+    assert values["Confirmed HTTP requests"] == 5
+    assert values["Request count accuracy"] == "Partial"
+    assert values["Incomplete Run request count"] == 2
     assert "Confirmed fixture finding" in current_results.text
 
     monkeypatch.setattr(
@@ -1242,6 +1285,83 @@ def test_finish_marks_confirmed_session_without_own_source(conversation, monkeyp
     )
 
 
+@pytest.mark.parametrize("authenticated", [True, False])
+def test_finish_explains_step_budget_only_when_authenticated(
+    conversation, monkeypatch, authenticated
+):
+    from types import SimpleNamespace
+
+    from beeagent_module.integrations.beescan.review_source import AssessmentSnapshot
+
+    service, actor, case_id, _ = conversation
+    state = service.conversations.read(case_id, actor)
+    run_id = "run-step-budget"
+    service.conversations.append(
+        state,
+        "run",
+        {"run_id": run_id, "context_revision": state["context_revision"]},
+        "run-step-budget",
+        actor,
+    )
+    monkeypatch.setattr(
+        service,
+        "inspect",
+        lambda *args, **kwargs: {
+            "status": "PARTIAL",
+            "reason": "insufficient_evidence",
+            "request_count": 8,
+            "request_count_exact": True,
+            "evidence_authenticated": True,
+            "evidence_refs": [],
+            "timeline": [],
+            "redirect_resources": [],
+        },
+    )
+    monkeypatch.setattr(service.conversations, "owned", lambda *args: None)
+    original_snapshot_json = AssessmentSnapshot.json
+
+    def snapshot_json(self, requested_run_id, name):
+        if name != "investigation_status.json":
+            return original_snapshot_json(self, requested_run_id, name)
+        return {
+            "decisions": [{"reason": "step_budget_exhausted"}],
+            "single_session_discovery": [
+                {
+                    "authenticated_session_confirmed": authenticated,
+                    "author_link_status": "unconfirmed",
+                    "author_link_count": 0,
+                }
+                for _ in range(8)
+            ],
+            "access": [],
+        }
+
+    monkeypatch.setattr(AssessmentSnapshot, "json", snapshot_json)
+    invocation = SimpleNamespace(
+        run_id=run_id,
+        conversation_binding=(case_id, state["context"], actor, None, "ru"),
+    )
+
+    service.conversations.finish(invocation)
+
+    final_state = service.conversations.read(case_id, actor)
+    message = final_state["messages"][-1]
+    assert len(final_state["runs"]) == 1
+    budget_copy = "Исследование остановлено по лимиту шагов"
+    if authenticated:
+        assert "Авторизация подтверждена. Проверено 8 ресурсов." in message["text"]
+        assert budget_copy in message["text"]
+        assert "более глубоком режиме" in message["text"]
+        assert message["diagnostic"]["outcome_details"]["step_budget_exhausted"]
+        assert (
+            message["diagnostic"]["outcome_details"]["authenticated_resources_checked"]
+            == 8
+        )
+    else:
+        assert budget_copy not in message["text"]
+        assert message["diagnostic"]["outcome_details"]["step_budget_exhausted"]
+
+
 def test_presentation_renders_terminal_investigation_summary_text():
     view = {
         "case_id": "web-chat-safe",
@@ -1569,6 +1689,24 @@ def test_corrupt_conversation_head_fails_closed_inside_and_outside_lock(conversa
     with service.conversations.lock(case_id, actor, wait=True):
         with pytest.raises(PermissionError, match="conversation_head_changed"):
             service.conversations.read(case_id, actor)
+
+
+def test_read_retries_transient_owned_asset_publication(conversation, monkeypatch):
+    service, actor, case_id, _ = conversation
+    original = service.conversations._read
+    attempts = []
+
+    def transient_publication(case_id, actor):
+        attempts.append(case_id in service.conversations.locked_cases.get())
+        if len(attempts) <= 3:
+            raise PermissionError("invalid_owned_asset")
+        return original(case_id, actor)
+
+    monkeypatch.setattr(service.conversations, "_read", transient_publication)
+    state = service.conversations.read(case_id, actor)
+
+    assert state["case_id"] == case_id
+    assert attempts == [False, False, False, True]
 
 
 def test_read_retries_when_head_advances_after_record_snapshot(
@@ -4385,7 +4523,8 @@ def test_canvas_status_controls_and_graph_follow_confirmed_actions(
         for item in overview_data["presentation"]["canvas_overview"]["items"]
     }
     assert overview_values["Runs"] == 0
-    assert overview_values["HTTP requests"] == 0
+    assert overview_values["Confirmed HTTP requests"] == 0
+    assert overview_values["Request count accuracy"] == "Exact"
     assert overview_values["Executions"] == 0
     assert overview_values["Failed operations"] == 0
     assert overview_values["Verified"] == 0
@@ -4457,6 +4596,10 @@ def test_canvas_status_controls_and_graph_follow_confirmed_actions(
             | {
                 "runs": [{"status": "COMPLETED"}, {"status": "PARTIAL"}],
                 "request_count": 5,
+                "request_count_confirmed": 5,
+                "request_count_exact": False,
+                "request_count_incomplete": 2,
+                "request_count_incomplete_exact": True,
                 "execution_count": 3,
                 "execution_errors": 1,
                 "findings_complete": True,
@@ -4479,7 +4622,9 @@ def test_canvas_status_controls_and_graph_follow_confirmed_actions(
         ]["items"]
     }
     assert refreshed_values["Runs"] == 2
-    assert refreshed_values["HTTP requests"] == 5
+    assert refreshed_values["Confirmed HTTP requests"] == 5
+    assert refreshed_values["Request count accuracy"] == "Partial"
+    assert refreshed_values["Incomplete Run request count"] == 2
     assert refreshed_values["High"] == 1
     assert refreshed_values["Partial runs"] == 1
     assert refreshed_results.status_code == 200
@@ -6662,6 +6807,44 @@ def test_parent_keeps_polling_until_host_completion(conversation, monkeypatch):
     assert child not in service.conversations.running
 
 
+def test_completed_login_continuation_clears_parent_processing(
+    conversation, monkeypatch
+):
+    service, actor, case_id, _ = conversation
+    child = "web-" + "b" * 48
+    state = service.conversations.read(case_id, actor)
+    service.conversations.append(
+        state, "run", {"run_id": child, "context_revision": 0}, "login-run", actor
+    )
+    monkeypatch.setattr(
+        service, "inspect", lambda *args, **kwargs: {"status": "PARTIAL"}
+    )
+    service.conversations.append(
+        service.conversations.read(case_id, actor),
+        "message",
+        {
+            "id": "login-continuation-complete",
+            "sender": "host",
+            "text": "",
+            "timestamp": "2026-12-14T00:00:00+00:00",
+            "type": "login_outcome",
+            "source": "web-" + "c" * 48,
+            "diagnostic": {
+                "login_outcome": {
+                    "status": "login_confirmed_continuing",
+                    "run_id": child,
+                }
+            },
+        },
+        "login-continuation-complete",
+        actor,
+    )
+    view = service.conversations.view(case_id, actor)
+    assert view["status"] == "PARTIAL"
+    assert view["processing"] is False
+    assert presentation(view)["complete"] is True
+
+
 def test_russian_evidence_review_phrase_uses_saved_evidence_without_classification(
     conversation, monkeypatch
 ):
@@ -6791,6 +6974,7 @@ def test_terminal_investigation_summary_does_not_repeat_task(
     final_message = service.conversations.read(case_id, actor)["messages"][-1]
     assert task not in final_message["text"]
     assert "Итог исследования" in final_message["text"]
+    assert f"Продолжить: Case {case_id}, Run {run_id}" in final_message["text"]
     assert "Статус проверки: CANDIDATE" in final_message["text"]
     assert "HTTP Evidence" not in final_message["text"]
     assert "Evidence references" not in final_message["text"]
@@ -6819,6 +7003,79 @@ def test_terminal_investigation_summary_does_not_repeat_task(
             "reason_code": "api_key_not_observed",
         }
         assert "actions" not in final_message
+
+
+def test_partial_author_links_explain_that_foreign_verification_did_not_run(
+    conversation, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from beeagent_module.integrations.beescan.review_source import AssessmentSnapshot
+
+    service, actor, case_id, _ = conversation
+    state = service.conversations.read(case_id, actor)
+    run_id = "web-" + "e" * 48
+    service.conversations.append(
+        state,
+        "run",
+        {"run_id": run_id, "context_revision": 0},
+        "partial-author-links-run",
+        actor,
+    )
+    result = {
+        "run_id": run_id,
+        "status": "PARTIAL",
+        "reason": "insufficient_evidence",
+        "stop_reason": "insufficient_evidence",
+        "evidence_authenticated": True,
+        "request_count": 2,
+        "request_count_exact": True,
+        "evidence_refs": ["source-response-one"],
+        "findings": [],
+        "observations": [{"endpoint": "/blogs", "relation": "resource"}],
+        "timeline": [],
+        "intake": {"task": "Investigate author links"},
+    }
+    monkeypatch.setattr(service, "inspect", lambda *args, **kwargs: result)
+    monkeypatch.setattr(service.conversations, "owned", lambda *args, **kwargs: None)
+    original_json = AssessmentSnapshot.json
+
+    def read_status_or_artifact(snapshot, requested_run, name):
+        if requested_run == run_id and name == "investigation_status.json":
+            return {
+                "single_session_discovery": [
+                    {
+                        "author_link_count": 2,
+                        "author_link_status": "observed",
+                        "authenticated_session_confirmed": True,
+                    }
+                ],
+                "access": [],
+            }
+        return original_json(snapshot, requested_run, name)
+
+    monkeypatch.setattr(
+        AssessmentSnapshot,
+        "json",
+        read_status_or_artifact,
+    )
+
+    service.conversations.finish(
+        SimpleNamespace(
+            conversation_binding=(case_id, {}, actor, None, "en"),
+            run_id=run_id,
+        )
+    )
+
+    final_message = service.conversations.read(case_id, actor)["messages"][-1]
+    assert "Authentication: confirmed" in final_message["text"]
+    assert "An author link was found" in final_message["text"]
+    assert "not enough evidence to check another account" in final_message["text"]
+    assert "Continue by inspecting other publications" in final_message["text"]
+    details = final_message["diagnostic"]["outcome_details"]
+    assert details["source_link_status"] == "observed"
+    assert details["source_link_count"] == 2
+    assert details["foreign_verification_started"] is False
 
 
 def test_secret_redaction_preserves_api_key_outcome_words(conversation):
@@ -7092,7 +7349,9 @@ def test_summary_initial_polling_match_and_no_untrusted_findings(
         render_chat_workspace(model, "col-12")["context"]
         == presentation(view)["context"]
     )
-    assert "999" not in json.dumps(model["context"])
+    serialized_context = json.dumps(model["context"])
+    assert '"value": "999"' not in serialized_context
+    assert '"detail": "999"' not in serialized_context
     assert "CANDIDATE: 1" not in json.dumps(model["context"])
     data.update(
         status="CANDIDATE",
@@ -7327,10 +7586,13 @@ def test_explicit_task_identifiers_ignore_incidental_account_wording():
         "and submit it as the solution. You can log in to your own account using "
         "the following credentials: wiener:peter"
     )
-    assert investigation._explicit_task_identifiers(incidental, principal) == {"carlos"}
-    assert investigation._explicit_task_identifiers(
-        "Read the account using the API key for account carlos.", principal
-    ) == {"carlos"}
+    assert investigation._explicit_task_identifiers(incidental, principal) == set()
+    assert (
+        investigation._explicit_task_identifiers(
+            "Read the account using the API key for account carlos.", principal
+        )
+        == set()
+    )
     assert investigation._explicit_task_identifiers(
         "Obtain the API key for user ID carlos.", principal
     ) == {"carlos"}
@@ -7343,9 +7605,12 @@ def test_explicit_task_identifiers_ignore_incidental_account_wording():
         )
         == set()
     )
-    assert investigation._explicit_task_identifiers(
-        "Obtain the API key for the user carlos and for the user dave.", principal
-    ) == {"carlos", "dave"}
+    assert (
+        investigation._explicit_task_identifiers(
+            "Obtain the API key for the user carlos and for the user dave.", principal
+        )
+        == set()
+    )
 
 
 def test_explicit_task_identifiers_skip_noun_phrase_before_target():
@@ -7354,7 +7619,7 @@ def test_explicit_task_identifiers_skip_noun_phrase_before_target():
         "You can log in to your own account using the following credentials: "
         "wiener:peter"
     )
-    assert investigation._explicit_task_identifiers(task, "wiener") == {"carlos"}
+    assert investigation._explicit_task_identifiers(task, "wiener") == set()
 
 
 def test_execution_card_exposes_unverified_request_count():
@@ -7376,4 +7641,66 @@ def test_execution_card_exposes_unverified_request_count():
 
     assert card["execution"]["metrics"] == [
         {"label": "HTTP requests", "value": "3 · accuracy unverified"}
+    ]
+
+
+def test_empty_findings_result_distinguishes_error_no_match_and_partial():
+    from beeagent_module.interfaces.ui.beescan_detail import _empty_findings_result
+
+    logs = {
+        "entries": [
+            {
+                "level": "ERROR",
+                "run_id": "run-error",
+                "inspector_href": "/api/beescan/execution?run_id=run-error",
+            }
+        ]
+    }
+    error = _empty_findings_result(
+        {"summary": {"runs": [{"run_id": "run-error", "status": "ERROR"}]}},
+        "en",
+        logs,
+    )
+    assert error == [
+        {
+            "label": (
+                "Investigation did not complete. No confirmed findings. "
+                "Run finalization error."
+            ),
+            "href": "/api/beescan/execution?run_id=run-error",
+        }
+    ]
+    no_match = _empty_findings_result(
+        {
+            "summary": {
+                "findings_complete": True,
+                "runs": [
+                    {
+                        "status": "NO_MATCH",
+                        "coverage_summary": {
+                            "access_control": {"status": "NO_MATCH", "checks": 3}
+                        },
+                    }
+                ],
+            }
+        },
+        "en",
+        logs,
+    )
+    assert no_match[0]["label"].startswith("No findings within the checks performed")
+    assert "access_control: NO_MATCH (3 checks)" in no_match[0]["label"]
+    partial = _empty_findings_result(
+        {
+            "summary": {
+                "findings_complete": False,
+                "runs": [{"status": "PARTIAL"}],
+            }
+        },
+        "en",
+        logs,
+    )
+    assert partial == [
+        {
+            "label": "No confirmed findings; evidence is unavailable or the checks did not complete"
+        }
     ]

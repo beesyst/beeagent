@@ -17,8 +17,10 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from copy import deepcopy
 from datetime import UTC, datetime
+from ipaddress import ip_address
 from itertools import islice
 from types import SimpleNamespace
+from urllib.parse import urlsplit
 
 from beeagent_module.integrations.beescan.case_state import digest, load_case
 from beeagent_module.integrations.beescan.detection import _persist
@@ -197,6 +199,14 @@ def _read_owned(storage, settings, run_id, actor):
     return binding
 
 
+def _literal_target(target):
+    try:
+        ip_address(urlsplit(target).hostname)
+    except ValueError:
+        return False
+    return True
+
+
 class _WebInvocation:
     def __init__(
         self, service, actor, task, mode, run_id, case_id, seal, profile_id=""
@@ -282,7 +292,8 @@ class _WebInvocation:
             raise PermissionError("web_authority_changed")
         require_web_execution_authority(self.settings, self.actor)
 
-    def verify(self, policy=None):
+    def verify(self, policy=None, *, resolve=False, on_resolution=None):
+        resolution_verified = False
         self._verify_authority()
         if self.profile_id:
             from beeagent_module.integrations.beescan.access_control import (
@@ -315,30 +326,43 @@ class _WebInvocation:
                 raise PermissionError("test_principal_authority_changed")
             if profile["local_lab"] and not self.policy.transport.allow_private_lab:
                 raise PermissionError("local_lab_not_approved")
-            if profile["local_lab"] and "target_policy" in self.settings["beescan"]:
+            if resolve and profile["local_lab"]:
                 from beeagent_module.integrations.beescan.http_runner import (
                     resolve_addresses,
                 )
-                from beeagent_module.integrations.beescan.policy import (
-                    check_target_exclusions,
-                )
 
-                check_target_exclusions(
-                    self.settings,
-                    self.task.target,
-                    addresses=resolve_addresses(self.task.target),
+                addresses = (
+                    resolve_addresses(self.task.target)
+                    if on_resolution is None or _literal_target(self.task.target)
+                    else resolve_addresses(
+                        self.task.target, on_resolution=on_resolution
+                    )
                 )
+                if self.policy.transport.connected_ip not in addresses:
+                    raise PermissionError("dns_changed")
+                if "target_policy" in self.settings["beescan"]:
+                    from beeagent_module.integrations.beescan.policy import (
+                        check_target_exclusions,
+                    )
+
+                    check_target_exclusions(
+                        self.settings, self.task.target, addresses=addresses
+                    )
+                resolution_verified = True
         if policy is not None and policy != self.policy:
             raise PermissionError("web_investigation_not_approved")
         self.policy.authorize(self.task.target, at=datetime.now(UTC))
-        if self.dynamic:
+        if self.dynamic and resolve:
             from beeagent_module.integrations.beescan.policy import check_web_target
 
             check_web_target(
                 self.settings,
                 self.task.target,
                 connected_ip=self.policy.transport.connected_ip,
+                on_resolution=on_resolution,
             )
+            resolution_verified = True
+        return resolution_verified
 
     def effective_settings(self):
         self.verify()
@@ -416,6 +440,8 @@ class _WebInvocation:
                 ):
                     raise PermissionError("trusted_login_binding_changed")
                 binding["operator_declared"] = trusted
+            if self.case_id != run_id:
+                binding["resumed_case_id"] = self.case_id
         if self.profile_id:
             binding["test_profile_id"] = self.profile_id
             binding["credential_bindings"] = self.credential_bindings
@@ -607,14 +633,13 @@ class WebInvestigations:
                 for key, value in {
                     "task_sha256": digest(task.task),
                     "target": task.target,
-                    "mode": payload["mode"],
                     "authority_sha256": digest(current["beescan"]),
                 }.items()
             ):
                 raise PermissionError("web_resume_identity_changed")
             state, snapshot = load_case(self.storage, case_id)
             receipt = snapshot.json(case_id, "web_receipt.json")
-            if receipt != self._receipt(snapshot, current):
+            if receipt != self._receipt(snapshot, current, case_id=case_id):
                 raise PermissionError("web_checkpoint_changed")
             snapshot.verify()
             if state["pending"]:
@@ -623,10 +648,7 @@ class WebInvestigations:
                 invocation.profile
             ):
                 raise PermissionError("web_resume_test_profile_changed")
-            if state.get("discovery", state).get("terminal") or state["status"] in {
-                "CANDIDATE",
-                "NO_MATCH",
-            }:
+            if state.get("discovery", state).get("terminal") is True:
                 discovery = state.get("discovery", state)
                 reused = {
                     "case_id": case_id,
@@ -796,17 +818,17 @@ class WebInvestigations:
             "reason": reason,
         }
 
-    def _receipt(self, snapshot, settings):
-        cases = [key for key in snapshot.files if key[1] == "case.json"]
+    def _receipt(self, snapshot, settings, *, case_id):
+        from beeagent_module.integrations.beescan.progress import _identifier
+
+        cases = [
+            key for key in snapshot.files if key[1] == "case.json" and key[0] == case_id
+        ]
         if len(cases) != 1:
-            cases = [
-                key
-                for key in cases
-                if snapshot.json(*key)["state"].get("schema_version") == 7
-            ]
-            if len(cases) != 1:
-                raise ValueError("invalid_web_case_receipt")
+            raise ValueError("invalid_web_case_receipt")
         state = snapshot.json(*cases[0])["state"]
+        if not _identifier(case_id) or state.get("case_id") != case_id:
+            raise ValueError("invalid_web_case_receipt")
         for run_id in state.get("discovery", state)["segments"]:
             for name in (
                 "investigation_status.json",
@@ -816,6 +838,41 @@ class WebInvestigations:
                 "report.md",
             ):
                 snapshot.read(run_id, name)
+            try:
+                source_manifest = snapshot.json(run_id, "investigation_sources.json")
+            except FileNotFoundError:
+                continue
+            sources = source_manifest.get("sources")
+            if (
+                source_manifest.get("schema_version") != 1
+                or source_manifest.get("run_id") != run_id
+                or type(sources) is not list
+                or len(sources) > 64
+            ):
+                raise ValueError("invalid_web_source_manifest")
+            for source in sources:
+                if (
+                    type(source) is not dict
+                    or not _identifier(source.get("run_id"))
+                    or source.get("artifact") != "source.json"
+                ):
+                    raise ValueError("invalid_web_source_manifest")
+                source_run_id = source["run_id"]
+                capture = snapshot.json(source_run_id, "source.json")
+                marker = snapshot.json(source_run_id, "capture_status.json")
+                if (
+                    capture.get("parent_run_id") != run_id
+                    or capture.get("run_id") != source_run_id
+                    or capture.get("request_id") != source.get("request_id")
+                    or capture.get("response_id") != source.get("response_id")
+                    or capture.get("facts", {}).get("evidence_refs")
+                    != source.get("evidence_refs")
+                    or marker.get("parent_run_id") != run_id
+                    or marker.get("run_id") != source_run_id
+                    or marker.get("request_id") != source.get("request_id")
+                    or marker.get("response_id") != source.get("response_id")
+                ):
+                    raise ValueError("web_source_manifest_changed")
         values = {
             run + "/" + name: hashlib.sha256(raw).hexdigest()
             for (run, name), raw in snapshot.files.items()
@@ -899,7 +956,9 @@ class WebInvestigations:
                 _persist(
                     api,
                     "web_receipt.json",
-                    self._receipt(snapshot, invocation.settings),
+                    self._receipt(
+                        snapshot, invocation.settings, case_id=invocation.case_id
+                    ),
                 )
                 if publish:
                     publish("COMPLETED", result.get("reason"))
@@ -1075,6 +1134,10 @@ class WebInvestigations:
                 if attempt == 4:
                     raise
                 time.sleep(0.01 * (attempt + 1))
+            except PermissionError as exc:
+                if str(exc) != "web_checkpoint_changed" or attempt == 4:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
 
     def _inspect(self, run_id, actor, *, latest=True, summary=False):
         current = self.reload_settings()
@@ -1193,7 +1256,9 @@ class WebInvestigations:
         try:
             state, case_snapshot = load_case(self.storage, owned["case_id"])
             receipt = case_snapshot.json(owned["case_id"], "web_receipt.json")
-            authenticated = receipt == self._receipt(case_snapshot, current)
+            authenticated = receipt == self._receipt(
+                case_snapshot, current, case_id=owned["case_id"]
+            )
             data["case_status"] = state["status"]
         except OSError, ValueError:
             data["case_status"] = "unavailable"
@@ -1501,7 +1566,7 @@ class WebInvestigations:
                 )
             )
             expected_coverage = json.loads(json.dumps(expected_coverage))
-            if data["coverage"] != expected_coverage:
+            if latest and data["coverage"] != expected_coverage:
                 raise ValueError("multifamily_coverage_changed")
             for record in state["assessments"]:
                 data["steps"].append(
@@ -1533,6 +1598,11 @@ class WebInvestigations:
                 or intake["case_id"] != owned["case_id"]
                 or intake["target"] != owned["target"]
                 or intake["mode"] != owned["mode"]
+                and not (
+                    owned.get("resumed_case_id") == owned["case_id"]
+                    and intake["mode"] in PROFILES
+                    and owned.get("mode") in PROFILES
+                )
                 or digest(intake["task"]) != owned["task_sha256"]
             ):
                 raise PermissionError("web_intake_changed")
@@ -2394,7 +2464,7 @@ class WebInvestigations:
                     try:
                         os.stat(intent_name, dir_fd=runs, follow_symlinks=False)
                     except FileNotFoundError:
-                        pass  # Legacy claims may predate signed intents.
+                        pass
                     else:
                         if intent_name not in intents:
                             raise PermissionError("human_evidence_intent_invalid")
@@ -2529,8 +2599,23 @@ class WebInvestigations:
                 owner = _read_owned(self.storage, settings, run_id, actor)
             except FileNotFoundError as error:
                 raise PermissionError("child_run_missing") from error
+            owner_case_valid = owner.get("case_id") == run_id
+            if not owner_case_valid and owner.get("resumed_case_id") == owner.get(
+                "case_id"
+            ):
+                try:
+                    resumed_owner = _read_owned(
+                        self.storage, settings, owner["resumed_case_id"], actor
+                    )
+                except (FileNotFoundError, KeyError) as error:
+                    raise PermissionError("child_run_binding_invalid") from error
+                owner_case_valid = (
+                    resumed_owner.get("case_id") == owner["resumed_case_id"]
+                    and resumed_owner.get("target") == owner.get("target")
+                    and resumed_owner.get("task_sha256") == owner.get("task_sha256")
+                )
             if (
-                owner.get("case_id") != run_id
+                not owner_case_valid
                 or owner.get("parent_case_id") != case_id
                 or owner.get("authority_sha256") != run.get("authority_sha256")
                 or owner.get("context_sha256")
@@ -2606,7 +2691,8 @@ class WebInvestigations:
                 if (
                     checkpoint.get("pending")
                     or checkpoint.get("status") in {None, "RUNNING", "QUEUED"}
-                    or receipt != self._receipt(checkpoint_snapshot, settings)
+                    or receipt
+                    != self._receipt(checkpoint_snapshot, settings, case_id=run_id)
                 ):
                     raise PermissionError("child_run_receipt_invalid")
                 checkpoint_snapshot.verify()

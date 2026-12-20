@@ -104,6 +104,7 @@ def execution_name(item, ru):
         "discovery": "Разведка" if ru else "Discovery",
         "investigation": "Исследование" if ru else "Investigation",
         "verification": "Проверка" if ru else "Verification",
+        "finalization": "Исследование" if ru else "Investigation",
     }
     name = names[item["kind"]]
     if item["kind"] == "verification" and item.get("provider"):

@@ -424,39 +424,62 @@ def run_provider(policy: ProbePolicy, *, reauthorize):
         os.close(user_descriptor)
 
 
-def resolve_addresses(origin):
+def resolve_addresses(origin, *, on_resolution=None):
     hostname = urlsplit(origin).hostname
+    started = time.monotonic()
+    outcome = "ok"
+    dns_lookup = False
     try:
-        addresses = {str(ip_address(hostname))}
-    except ValueError:
-        script = (
-            "import json,socket,sys;"
-            "print(json.dumps(sorted({r[4][0] for r in "
-            "socket.getaddrinfo(sys.argv[1],None,0,socket.SOCK_STREAM)})))"
-        )
         try:
-            code, output = bounded_process(
-                [sys.executable, "-I", "-c", script, hostname],
-                seconds=5,
-                limit=4096,
-                memory_mb=256,
+            addresses = {str(ip_address(hostname))}
+        except ValueError:
+            dns_lookup = True
+            script = (
+                "import json,socket,sys;"
+                "print(json.dumps(sorted({r[4][0] for r in "
+                "socket.getaddrinfo(sys.argv[1],None,0,socket.SOCK_STREAM)})))"
             )
-        except TimeoutError:
-            raise TimeoutError("dns_resolution_timeout") from None
-        if code:
-            raise PermissionError("dns_unverified")
-        try:
-            records = json.loads(output)
-            if type(records) is not list or not 1 <= len(records) <= 16:
-                raise ValueError
-            if any(type(value) is not str for value in records):
-                raise ValueError
-            addresses = {str(ip_address(value)) for value in records}
-        except ValueError, TypeError:
-            raise PermissionError("dns_unverified") from None
-    return addresses
+            try:
+                code, output = bounded_process(
+                    [sys.executable, "-I", "-c", script, hostname],
+                    seconds=5,
+                    limit=4096,
+                    memory_mb=256,
+                )
+            except TimeoutError:
+                outcome = "timeout"
+                raise TimeoutError("dns_resolution_timeout") from None
+            if code:
+                outcome = "error"
+                raise PermissionError("dns_unverified")
+            try:
+                records = json.loads(output)
+                if type(records) is not list or not 1 <= len(records) <= 16:
+                    raise ValueError
+                if any(type(value) is not str for value in records):
+                    raise ValueError
+                addresses = {str(ip_address(value)) for value in records}
+            except ValueError, TypeError:
+                outcome = "error"
+                raise PermissionError("dns_unverified") from None
+        return addresses
+    finally:
+        if on_resolution is not None and dns_lookup:
+            on_resolution(
+                min(5000, round((time.monotonic() - started) * 1000)), outcome
+            )
 
 
-def verify_resolution(policy):
-    if policy.connected_ip not in resolve_addresses(policy.origin):
+def verify_resolution(policy, *, on_resolution=None):
+    try:
+        ip_address(urlsplit(policy.origin).hostname)
+    except ValueError:
+        addresses = (
+            resolve_addresses(policy.origin)
+            if on_resolution is None
+            else resolve_addresses(policy.origin, on_resolution=on_resolution)
+        )
+    else:
+        addresses = resolve_addresses(policy.origin)
+    if policy.connected_ip not in addresses:
         raise PermissionError("dns_changed")

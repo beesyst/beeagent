@@ -679,7 +679,11 @@ def test_local_profile_cannot_override_server_exclusion(
     )
     service = app.state.beeagent_adapter.beescan
     service.executor.submit(lambda: None).result(timeout=10)
-    assert not result.json()["ok"] or result.json()["data"]["status"] == "REFUSED"
+    assert result.json()["ok"], result.text
+    view = service.inspect(
+        result.json()["data"]["case_id"], {"user_id": "alice", "role": "operator"}
+    )
+    assert view["status"] == "REFUSED", view
     assert not target.requests
 
 
@@ -1339,6 +1343,459 @@ def test_heading_account_page_discovers_owned_private_account_without_beescan_at
     assert private_value not in repr(objects)
 
 
+def test_ordinary_html_binds_opaque_account_id_to_authenticated_identity_link():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    principal = "operator-17"
+    object_id = "d2b46b86-0564-4a43-a804-682ad8a6a5a1"
+    private_value = "synthetic-private-api-key"
+    path = "/my-account?id=" + object_id
+    body = (
+        '<nav><a href="/logout">Log out</a></nav>'
+        "<main><h1>My account</h1>"
+        f"<p>Your username is: <strong>{principal}</strong></p>"
+        f"<h3>Your API Key is: <code>{private_value}</code></h3>"
+        f'<a href="{path}">My account</a></main>'
+    )
+    diagnostic = {}
+    identity, objects, _ = observe(
+        body,
+        "text/html",
+        "https://app.test",
+        path,
+        {"account_id": principal, "role": "user"},
+        diagnostic=diagnostic,
+    )
+
+    assert identity[3] == principal
+    assert len(objects) == 1
+    assert objects[0]["id"] == object_id
+    assert objects[0]["owner"] == principal
+    assert diagnostic["owned_private_object_count"] == 1
+    assert diagnostic["private_data_exposure_confirmed"] is True
+    assert private_value not in repr(objects)
+
+
+def test_ordinary_html_linked_opaque_foreign_identity_is_not_owned():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    foreign_id = "bd80b115-77f5-4c32-8629-76c795ac9959"
+    path = "/my-account?id=" + foreign_id
+    diagnostic = {}
+    identity, objects, _ = observe(
+        '<nav><a href="/logout">Log out</a></nav>'
+        "<main><p>Your username is: carlos</p>"
+        "<div>Your API Key is: synthetic-private-value</div>"
+        f'<a href="{path}">My account</a></main>',
+        "text/html",
+        "https://app.test",
+        path,
+        {"account_id": "operator-17", "role": "user"},
+        diagnostic=diagnostic,
+    )
+
+    assert identity is None
+    assert objects == []
+    assert diagnostic["owned_private_object_count"] == 0
+    assert diagnostic["private_data_exposure_confirmed"] is False
+
+
+def test_article_author_identity_is_bound_to_opaque_user_id_link():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    object_id = "da4c958f-82bc-43f1-a2af-5a51e8e9893b"
+    diagnostic = {}
+    _, objects, _ = observe(
+        "<article><span>Author:</span>"
+        f'<a href="/authors?userId={object_id}">carlos</a>'
+        "</article>",
+        "text/html",
+        "https://app.test",
+        "/blogs",
+        {"account_id": "operator-17", "role": "user"},
+        diagnostic=diagnostic,
+    )
+
+    relation = next(item for item in objects if item.get("relation_kind"))
+    assert relation["id"] == object_id
+    assert relation["owner"] == "carlos"
+    assert relation["relation_status"] == "observed"
+    assert relation["fields"] == ()
+    assert diagnostic["author_link_status"] == "observed"
+    assert object_id not in repr(diagnostic)
+
+
+def test_discovery_prioritizes_confirmed_identity_and_author_links():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    object_id = "opaque-author-reference"
+    _, _, links = observe(
+        '<a href="/products">Products</a>'
+        '<link rel="stylesheet" href="/static/app.css">'
+        '<a href="/accounts?uid=own">Account identity</a>'
+        '<a href="/accounts/related">Related resources</a>'
+        "<article><span>Author:</span>"
+        f'<a href="/authors?userId={object_id}">writer</a></article>',
+        "text/html",
+        "https://app.test",
+        "/",
+        {"account_id": "operator-17", "role": "user"},
+    )
+
+    assert links[:3] == [
+        "/accounts?uid=own",
+        "/accounts/related",
+        "/authors?userId=" + object_id,
+    ]
+    assert links.index("/products") > 2
+
+
+@pytest.mark.parametrize("container", ["div", "section", "p"])
+def test_author_identity_link_is_bound_in_unique_ordinary_html_container(container):
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    object_id = "da4c958f-82bc-43f1-a2af-5a51e8e9893b"
+    diagnostic = {}
+    if container == "p":
+        body = f'<p>Author: <a href="/authors?userId={object_id}">carlos</a></p>'
+    else:
+        body = (
+            f"<{container}><span>Author:</span>"
+            f'<a href="/authors?userId={object_id}">carlos</a>'
+            f"</{container}>"
+        )
+    _, objects, _ = observe(
+        body,
+        "text/html",
+        "https://app.test",
+        "/blogs",
+        {"account_id": "operator-17", "role": "user"},
+        diagnostic=diagnostic,
+    )
+
+    relation = next(item for item in objects if item.get("relation_kind"))
+    assert relation["id"] == object_id
+    assert relation["owner"] == "carlos"
+    assert relation["object_selector"] == f"{container}[author_link]"
+    assert relation["relation_status"] == "observed"
+    assert diagnostic["author_link_status"] == "observed"
+    assert object_id not in repr(diagnostic)
+
+
+def test_conflicting_article_author_identity_mappings_are_ambiguous():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    first_id = "da4c958f-82bc-43f1-a2af-5a51e8e9893b"
+    second_id = "4da06b10-3023-46fd-af7c-b3daa6959e4c"
+    diagnostic = {}
+    _, objects, _ = observe(
+        "<article><span>Author:</span>"
+        f'<a href="/authors?userId={first_id}">carlos</a></article>'
+        "<article><span>Author:</span>"
+        f'<a href="/authors?userId={second_id}">carlos</a></article>',
+        "text/html",
+        "https://app.test",
+        "/blogs",
+        {"account_id": "operator-17", "role": "user"},
+        diagnostic=diagnostic,
+    )
+
+    relations = [item for item in objects if item.get("relation_kind")]
+    assert len(relations) == 2
+    assert {item["relation_status"] for item in relations} == {"ambiguous"}
+    assert diagnostic["author_link_status"] == "ambiguous"
+
+
+def test_independent_author_mapping_survives_an_unresolved_neighboring_block():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    diagnostic = {}
+    _, objects, _ = observe(
+        "<article><div><span>By writer</span>"
+        '<a href="/members?userId=writer-1">writer</a></div></article>'
+        "<article><span>By editor</span>"
+        '<a href="https://foreign.test/members?userId=editor-2">editor</a>'
+        "</article>",
+        "text/html",
+        "https://app.test",
+        "/blogs",
+        {"account_id": "operator-17", "role": "user"},
+        diagnostic=diagnostic,
+    )
+
+    relation = next(item for item in objects if item.get("relation_kind"))
+    assert relation["id"] == "writer-1"
+    assert relation["relation_status"] == "observed"
+    assert diagnostic["author_mapping_diagnostic"]["reason_code"] == (
+        "author_url_invalid"
+    )
+
+
+def test_nested_author_block_is_not_repeated_by_ancestor_containers():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    diagnostic = {}
+    _, objects, _ = observe(
+        "<div><section><article><div>By writer "
+        '<a href="/members?userId=writer-1">writer</a></div>'
+        "</article></section></div>",
+        "text/html",
+        "https://app.test",
+        "/blogs",
+        {"account_id": "operator-17", "role": "user"},
+        diagnostic=diagnostic,
+    )
+
+    relations = [item for item in objects if item.get("relation_kind")]
+    assert len(relations) == 1
+    assert relations[0]["relation_status"] == "observed"
+    assert diagnostic["author_link_count"] == 1
+
+
+def test_conflicting_names_do_not_taint_an_independent_author_block():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    diagnostic = {}
+    _, objects, _ = observe(
+        '<article>By writer <a href="/members?userId=writer-1">writer</a>'
+        "</article><article>By writer By editor "
+        '<a href="/members?userId=writer-2">writer</a>'
+        '<a href="/members?userId=editor-2">editor</a></article>',
+        "text/html",
+        "https://app.test",
+        "/blogs",
+        {"account_id": "operator-17", "role": "user"},
+        diagnostic=diagnostic,
+    )
+
+    relations = [item for item in objects if item.get("relation_kind")]
+    assert len(relations) == 1
+    assert relations[0]["id"] == "writer-1"
+    assert relations[0]["relation_status"] == "observed"
+    assert diagnostic["author_mapping_diagnostic"]["ambiguity"] is True
+
+
+def test_unrelated_opaque_link_does_not_establish_author_identity():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    diagnostic = {}
+    _, objects, _ = observe(
+        '<article><a href="/authors?userId=da4c958f-82bc-43f1-a2af-5a51e8e9893b">'
+        "Profile</a></article>",
+        "text/html",
+        "https://app.test",
+        "/blogs",
+        {"account_id": "operator-17", "role": "user"},
+        diagnostic=diagnostic,
+    )
+
+    assert not any(item.get("relation_kind") for item in objects)
+    assert diagnostic["author_link_status"] == "unconfirmed"
+
+
+def test_port_swigger_lab_two_blog_author_blocks_map_observed_guids_independently():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    first = "71f6e94b-a7cf-4dc6-b9e3-f74a21dba338"
+    second = "c806bbd1-f72b-4f6d-a34e-3840debaa48c"
+    diagnostic = {}
+    _, objects, _ = observe(
+        '<article><span id="blog-author">'
+        f'<a href="/blogs?userId={first}">carlos</a></span></article>'
+        '<article><span id="blog-author">'
+        f'<a href="/blogs?userId={second}">administrator</a></span></article>',
+        "text/html",
+        "https://lab.test",
+        "/post",
+        {"account_id": "wiener", "role": "user"},
+        diagnostic=diagnostic,
+    )
+
+    mappings = [
+        item for item in objects if item.get("relation_kind") == "author_identity"
+    ]
+    assert len(mappings) == 2
+    assert {item["relation_status"] for item in mappings} == {"observed"}
+    assert diagnostic["author_mapping_diagnostic"]["matching_anchor_count"] == 2
+    assert first not in repr(diagnostic) and second not in repr(diagnostic)
+
+
+@pytest.mark.parametrize(
+    "body, expected_reason",
+    [
+        (
+            '<span id="blog-author"><a href="/blogs?userId=71f6e94b-a7cf-4dc6-b9e3-f74a21dba338">carlos</a>'
+            '<a href="/blogs?userId=c806bbd1-f72b-4f6d-a34e-3840debaa48c">carlos</a></span>',
+            "author_mapping_ambiguous",
+        ),
+        (
+            '<span id="blog-author">Author: carlos <a href="/blogs?userId=71f6e94b-a7cf-4dc6-b9e3-f74a21dba338">mallory</a></span>',
+            "author_anchor_mismatch",
+        ),
+        ('<span id="blog-author">carlos</span>', "author_name_absent"),
+        (
+            '<span id="blog-author"><a href="https://foreign.test/blogs?userId=71f6e94b-a7cf-4dc6-b9e3-f74a21dba338">carlos</a></span>',
+            "author_url_invalid",
+        ),
+        (
+            '<span id="blog-author"><a href="/blogs?user_id=71f6e94b-a7cf-4dc6-b9e3-f74a21dba338">carlos</a></span>',
+            "author_identifier_invalid",
+        ),
+        (
+            '<span id="blog-author"><a href="/blogs?userId=not-a-guid">carlos</a></span>',
+            "author_identifier_invalid",
+        ),
+        (
+            '<span id="blog-author"><a href="/users?userId=71f6e94b-a7cf-4dc6-b9e3-f74a21dba338">carlos</a></span>',
+            "author_identifier_invalid",
+        ),
+        (
+            '<span id="blog-author"><a href="/blogs?userId=71f6e94b-a7cf-4dc6-b9e3-f74a21dba338&view=all">carlos</a></span>',
+            "author_identifier_invalid",
+        ),
+    ],
+)
+def test_port_swigger_lab_two_rejects_ambiguous_or_substituted_author_markup(
+    body, expected_reason
+):
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    diagnostic = {}
+    _, objects, _ = observe(
+        body,
+        "text/html",
+        "https://lab.test",
+        "/post",
+        {"account_id": "wiener", "role": "user"},
+        diagnostic=diagnostic,
+    )
+
+    assert not any(item.get("relation_kind") == "author_identity" for item in objects)
+    assert diagnostic["author_mapping_diagnostic"]["reason_code"] == expected_reason
+    assert "71f6e94b" not in repr(diagnostic)
+
+
+@pytest.mark.parametrize(
+    "body, expected_code, expected_count",
+    [
+        (
+            '<article><div><span>By</span><a href="/members?uid=writer-1">writer</a></div></article>',
+            "author_identifier_invalid",
+            0,
+        ),
+        (
+            '<article><div><span>By writer</span><a href="/members?userId=writer-1">writer</a></div></article>',
+            "author_mapping_observed",
+            1,
+        ),
+        (
+            '<article>By writer <a href="/members?userId=writer-1">writer</a></article>'
+            '<article>By editor <a href="/members?userId=editor-2">editor</a></article>',
+            "author_mapping_observed",
+            2,
+        ),
+        (
+            '<article><a href="/members?userId=writer-1">writer</a></article>',
+            "author_cue_absent",
+            0,
+        ),
+        (
+            '<article><span>By writer</span><a href="https://foreign.test/members?userId=writer-1">writer</a></article>',
+            "author_url_invalid",
+            0,
+        ),
+        (
+            '<article><span>By writer</span><a href="/members?userId=%2F">writer</a></article>',
+            "author_url_invalid",
+            0,
+        ),
+        (
+            '<article><span>By writer</span><a href="/members?userId=writer-1">other</a></article>',
+            "author_anchor_mismatch",
+            0,
+        ),
+    ],
+)
+def test_author_mapping_structural_diagnostics_are_bounded(
+    body, expected_code, expected_count
+):
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    diagnostic = {}
+    _, objects, _ = observe(
+        body,
+        "text/html",
+        "https://app.test",
+        "/posts",
+        {"account_id": "operator-17", "role": "user"},
+        diagnostic=diagnostic,
+    )
+    structure = diagnostic["author_mapping_diagnostic"]
+    assert structure["reason_code"] == expected_code
+    assert (
+        sum(item.get("relation_kind") == "author_identity" for item in objects)
+        == expected_count
+    )
+    assert "writer-1" not in repr(structure)
+    assert "%2F" not in repr(structure)
+
+
+def test_ambiguous_author_mapping_diagnostic_contains_no_identifiers():
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    diagnostic = {}
+    observe(
+        '<section>By writer <a href="/members?userId=first-id">writer</a>'
+        '<a href="/members?userId=second-id">writer</a></section>',
+        "text/html",
+        "https://app.test",
+        "/posts",
+        {"account_id": "operator-17", "role": "user"},
+        diagnostic=diagnostic,
+    )
+    structure = diagnostic["author_mapping_diagnostic"]
+    assert structure["matching_anchor_count"] == 2
+    assert structure["ambiguity"] is True
+    assert structure["reason_code"] == "author_mapping_ambiguous"
+    assert "first-id" not in repr(structure)
+
+
+@pytest.mark.parametrize(
+    "expected_owner, expected_count",
+    [("carlos", 1), ("mallory", 0)],
+)
+def test_foreign_html_object_requires_expected_identity_and_opaque_id(
+    expected_owner, expected_count
+):
+    from beeagent_module.integrations.beescan.access_discovery import observe
+
+    object_id = "da4c958f-82bc-43f1-a2af-5a51e8e9893b"
+    path = "/my-account?id=" + object_id
+    diagnostic = {}
+    identity, objects, _ = observe(
+        '<nav><a href="/logout">Log out</a></nav>'
+        "<main><p>Your username is: carlos</p>"
+        "<div>Your API Key is: TEST_ONLY_PRIVATE_VALUE</div></main>",
+        "text/html",
+        "https://app.test",
+        path,
+        {"account_id": "operator-17", "role": "user"},
+        expected_owner_id=expected_owner,
+        expected_object_id=object_id,
+        diagnostic=diagnostic,
+    )
+
+    assert identity is None
+    assert len(objects) == expected_count
+    assert diagnostic["owned_private_object_count"] == 0
+    assert diagnostic["private_data_exposure_confirmed"] is False
+    if objects:
+        assert objects[0]["id"] == object_id
+        assert objects[0]["owner"] == expected_owner
+        assert objects[0]["owner_selector"] == "p[username]"
+        assert objects[0]["fields"] == ("api_key",)
+
+
 def test_ordinary_html_div_private_account_field_is_discovered_when_owned():
     from beeagent_module.integrations.beescan.access_discovery import observe
 
@@ -1474,6 +1931,8 @@ def test_non_html_observation_can_publish_bounded_parser_diagnostics():
     assert diagnostic["container_types"] == []
     assert diagnostic["private_field_present"] is False
     assert diagnostic["discovered_private_fields"] == []
+    assert diagnostic["author_link_count"] == 0
+    assert diagnostic["author_link_status"] == "unconfirmed"
 
 
 @pytest.mark.parametrize(

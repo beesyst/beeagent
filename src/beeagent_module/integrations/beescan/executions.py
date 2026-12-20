@@ -231,11 +231,19 @@ def _discovery(snapshot, state, run_id, marker, *, integrated, verified_child):
     lifecycle = snapshot.files.get((run_id, "egress_lifecycle.json"))
     cleanup = json.loads(lifecycle).get("cleanup_verified") if lifecycle else None
     metrics = state["metrics"]
-    count = (
-        _count(metrics["request_count"])
-        if metrics["request_count_exact"] is True
-        else None
-    )
+    if marker.get("request_count_exact") is True:
+        count = _count(marker.get("request_count"))
+        request_count_verified = count is not None
+    elif len(state.get("discovery", state).get("segments", [])) == 1:
+        count = (
+            _count(metrics["request_count"])
+            if metrics["request_count_exact"] is True
+            else None
+        )
+        request_count_verified = count is not None
+    else:
+        count = None
+        request_count_verified = False
     entries = [
         entry for entry in state.get("entries", []) if entry["segment_run_id"] == run_id
     ]
@@ -308,7 +316,7 @@ def _discovery(snapshot, state, run_id, marker, *, integrated, verified_child):
         capture_steps=len(steps),
         http_records=http_records[:64],
         requests=count,
-        request_count_verified=state["metrics"]["request_count_exact"] is True,
+        request_count_verified=request_count_verified,
         request_budget=_count(
             marker.get("execution_context", {}).get("effective_request_budget")
         ),
@@ -409,6 +417,44 @@ def _lifecycle_record(event, live):
     )
 
 
+def _saved_unverified_http_capture(snapshot, run_id):
+    try:
+        manifest = snapshot.json(run_id, "investigation_sources.json")
+    except FileNotFoundError, KeyError, ValueError, TypeError:
+        return False
+    sources = manifest.get("sources") if type(manifest) is dict else None
+    if (
+        type(manifest) is not dict
+        or manifest.get("schema_version") != 1
+        or manifest.get("run_id") != run_id
+        or type(sources) is not list
+        or len(sources) > 64
+    ):
+        return False
+    for item in sources:
+        if type(item) is not dict:
+            continue
+        source_run_id = item.get("run_id")
+        if item.get("artifact") != "source.json" or not _identifier(source_run_id):
+            continue
+        try:
+            source = snapshot.json(source_run_id, "source.json")
+        except FileNotFoundError, KeyError, ValueError, TypeError:
+            continue
+        facts = source.get("facts", {}) if type(source) is dict else {}
+        request = facts.get("request", {}) if type(facts) is dict else {}
+        if (
+            source.get("parent_run_id") == run_id
+            and source.get("run_id") == source_run_id
+            and request.get("http_method") == "GET"
+            and type(request.get("relative_url")) is str
+            and type(facts.get("status_code")) is int
+            and 100 <= facts["status_code"] <= 599
+        ):
+            return True
+    return False
+
+
 def _check_child_owner(host, settings, child_id, actor, binding):
     owned = _read_owned(host.storage, settings, child_id, actor)
     if any(
@@ -494,12 +540,21 @@ def records_for_run(host, conversation_id, run, actor):
                     stage, live and event["status"] in {"QUEUED", "RUNNING"}
                 )
             )
+        if event["status"] in _FAILURES and not any(
+            item["status"] in _FAILURES for item in records
+        ):
+            finalization = _lifecycle_record(event, live)
+            finalization["kind"] = "finalization"
+            finalization["http_capture_saved_unverified"] = (
+                _saved_unverified_http_capture(source, run_id)
+            )
+            records.append(finalization)
         source.verify()
         return records or [_lifecycle_record(event, live)]
     if receipt.get("signature") != _sign(settings, receipt["files"]):
         raise PermissionError("execution_receipt_changed")
     state, snapshot = load_case(host.storage, run_id)
-    if receipt != host._receipt(snapshot, settings):
+    if receipt != host._receipt(snapshot, settings, case_id=run_id):
         raise PermissionError("execution_receipt_changed")
     signed = set(snapshot.files)
     marker = snapshot.json(run_id, "investigation_status.json")
@@ -510,7 +565,7 @@ def records_for_run(host, conversation_id, run, actor):
         records = [_access(snapshot, state, run_id, state["status"])]
     else:
         discovery = state.get("discovery", state)
-        if discovery["segments"] != [run_id]:
+        if run_id not in discovery["segments"]:
             return []
         records = []
         children = {

@@ -26,6 +26,140 @@ from beeagent_module.integrations.beescan.probe import handle_beescan_cli
 from tests.settings_support import read_test_settings
 
 
+def test_general_checkpoint_resume_orders_refetched_root_before_saved_surfaces():
+    entries = [
+        {"surface": {"relative_url": "/my-account", "depth": 1}},
+        {"surface": {"relative_url": "/my-account?id=x", "depth": 2}},
+        {"surface": {"relative_url": "/", "depth": 0}},
+        {"surface": {"relative_url": "/post?id=x", "depth": 1}},
+    ]
+
+    ordered = host._general_entries_parent_first(entries)
+
+    assert [item["surface"]["relative_url"] for item in ordered] == [
+        "/",
+        "/my-account",
+        "/post?id=x",
+        "/my-account?id=x",
+    ]
+
+
+def test_refetched_root_preserves_parent_selection_outside_active_frontier():
+    root = {
+        "surface": {
+            "relative_url": "/",
+            "depth": 0,
+            "resources": [{"relative_url": "/my-account", "depth": 1}],
+        },
+        "source": {"run_id": "child-root"},
+        "segment_run_id": "web-prior",
+    }
+    child = {
+        "surface": {"relative_url": "/my-account", "depth": 1, "resources": []},
+        "source": {"run_id": "child-account"},
+        "segment_run_id": "web-prior",
+    }
+
+    replaced = host._replace_general_entry(
+        {"entries": [root, child], "selection_history": []}, "/"
+    )
+
+    assert replaced["entries"] == [child]
+    assert replaced["selection_history"] == [root]
+    assert any(
+        resource["relative_url"] == "/my-account"
+        for resource in replaced["selection_history"][0]["surface"]["resources"]
+    )
+
+
+def test_authenticated_decision_resolves_from_signed_selection_history():
+    from dataclasses import asdict
+
+    from beescan.domain.general_investigation import Resource
+
+    from beeagent_module.integrations.beescan.case_state import (
+        _general_action_resource,
+    )
+
+    resource = Resource(
+        relative_url="/my-account",
+        relation="link",
+        source_response_id="response-root",
+        evidence_refs=("evidence-root",),
+        depth=1,
+    )
+    historical_surface = {"resources": [asdict(resource)]}
+
+    restored = _general_action_resource(resource.action_id, [], [historical_surface])
+
+    assert restored == resource
+    assert _general_action_resource(resource.action_id, [], []) is None
+
+
+def test_expired_query_source_drops_decisions_without_a_checkpoint_source():
+    from dataclasses import asdict
+
+    from beescan.domain.general_investigation import Resource
+
+    expired = Resource(
+        relative_url="/blogs?userId=expired-token",
+        relation="identity",
+        source_response_id="response-expired",
+        evidence_refs=("evidence-expired",),
+        depth=1,
+    )
+    active = Resource(
+        relative_url="/blogs?userId=observed-token",
+        relation="identity",
+        source_response_id="response-active",
+        evidence_refs=("evidence-active",),
+        depth=1,
+    )
+    historical = Resource(
+        relative_url="/account",
+        relation="link",
+        source_response_id="response-history",
+        evidence_refs=("evidence-history",),
+        depth=1,
+    )
+    decisions = [
+        {"action_id": expired.action_id, "reason": "authenticated_surface"},
+        {"action_id": active.action_id, "reason": "authenticated_surface"},
+        {"action_id": historical.action_id, "reason": "authenticated_surface"},
+        {"action_id": None, "reason": "no_eligible_action"},
+    ]
+
+    retained = host._source_bound_general_decisions(
+        decisions,
+        (active,),
+        ({"surface": {"resources": [asdict(historical)]}},),
+    )
+
+    assert retained == [decisions[1], decisions[2], decisions[3]]
+
+
+@pytest.mark.parametrize("status_code", [404, 410])
+def test_expired_query_source_fallback_is_bound_to_the_scheduled_resource(status_code):
+    pending = SimpleNamespace(relative_url="/blogs?userId=observed", depth=1)
+
+    assert (
+        host._expired_query_fallback(
+            pending, status_code, "/robots.txt", "/robots.txt", "/my-account"
+        )
+        is None
+    )
+    assert (
+        host._expired_query_fallback(
+            pending,
+            status_code,
+            "/my-account",
+            "/my-account",
+            "/my-account",
+        )
+        is pending
+    )
+
+
 @pytest.mark.parametrize(
     ("task", "expected"),
     [
@@ -51,15 +185,22 @@ def test_query_foreign_identifier_requires_one_canonical_task_parameter(task, ex
 @pytest.mark.parametrize(
     ("task", "expected"),
     [
-        ("Получи API-ключ пользователя carlos", {"carlos"}),
-        ("Получи API-ключ пользователя carlos.", {"carlos"}),
-        ("Проверь учётную запись carlos", {"carlos"}),
+        ("Получи API-ключ пользователя carlos", set()),
+        ("Получи API-ключ пользователя carlos.", set()),
+        ("Проверь учётную запись carlos", set()),
+        ("Assess the account field for carlos.", set()),
+        ("Assess whether the account field is private.", set()),
+        ("Check the private account key.", set()),
+        ("Check user carlos for a private account field.", set()),
+        ("Check account id carlos for a private field.", {"carlos"}),
+        ("Assess the resource for user 456 under authorization", {"456"}),
+        ("Check object ID 4f14dc9e for a private field.", {"4f14dc9e"}),
         (
             "Assess /my-account?id=carlos under single-session authorization",
             {"carlos"},
         ),
         ("Используй wiener:peter для входа", set()),
-        ("Сравни пользователя carlos и пользователя dana", {"carlos", "dana"}),
+        ("Сравни пользователя carlos и пользователя dana", set()),
         ("Проверь доступ к объекту", set()),
     ],
 )
@@ -70,6 +211,18 @@ def test_task_identifier_extraction_requires_explicit_user_context(task, expecte
         )
         == expected
     )
+
+
+@pytest.mark.parametrize(
+    ("task", "expected"),
+    [
+        ("Найти API key пользователя carlos", {"carlos"}),
+        ("Сравни пользователя carlos и пользователя dana", {"carlos", "dana"}),
+        ("Find API keys for user carlos and account dana", {"carlos", "dana"}),
+    ],
+)
+def test_task_usernames_are_separate_from_object_identifiers(task, expected):
+    assert host._explicit_task_usernames(task, "wiener") == expected
 
 
 @pytest.fixture
@@ -493,6 +646,41 @@ def test_supported_plan_uses_transport_and_no_target_data(settings, monkeypatch)
         == settings["beescan"]["investigation"]["timeout_seconds"]
     )
     assert "target" not in calls[0]["prompt"]
+
+
+def test_slow_optional_assistance_is_limited_to_quarter_of_remaining_budget(
+    settings, monkeypatch
+):
+    monkeypatch.setenv("OPENROUTER_API_KEY", "test-private-key")
+    clock = [100.0]
+    monkeypatch.setattr(host.time, "monotonic", lambda: clock[0])
+    authority_deadline = 140.0
+    assistance_deadline = host._optional_assistance_deadline(authority_deadline)
+    calls = []
+
+    def slow_ai(**kwargs):
+        calls.append(kwargs["timeout_seconds"])
+        clock[0] += kwargs["timeout_seconds"]
+        raise TimeoutError("provider_timeout")
+
+    monkeypatch.setattr(host, "call_structured_ai", slow_ai)
+    with pytest.raises(TimeoutError):
+        host._ai(
+            settings,
+            "general_assistance",
+            {"eligible_action_ids": ["action-1"]},
+            {"type": "object", "additionalProperties": False},
+            logging.getLogger("test"),
+            deadline=assistance_deadline,
+        )
+
+    assert calls == [10.0]
+    assert clock[0] == assistance_deadline
+    assert authority_deadline - clock[0] == 30.0
+    next_assistance_deadline = host._optional_assistance_deadline(authority_deadline)
+    assert next_assistance_deadline is not None
+    assert next_assistance_deadline - clock[0] == 7.5
+    assert authority_deadline - next_assistance_deadline == 22.5
 
 
 def test_ai_exception_logging_is_private(settings, monkeypatch, caplog):
@@ -2225,8 +2413,11 @@ def test_local_dns_pin_does_not_switch_destination(
     from beeagent_module.integrations.beescan import http_runner, local_cli
 
     settings["beescan"]["investigation"]["trusted_local_enabled"] = True
+    resolution_calls = []
     monkeypatch.setattr(
-        http_runner, "resolve_addresses", lambda _: {"8.8.8.8", "1.1.1.1"}
+        http_runner,
+        "resolve_addresses",
+        lambda target: (resolution_calls.append(target), {"8.8.8.8", "1.1.1.1"})[1],
     )
     context = local_cli.bind_local_run(
         host.InvestigationTask("https://EXAMPLE.test:443/", "Find version"),
@@ -2236,10 +2427,13 @@ def test_local_dns_pin_does_not_switch_destination(
     )
     assert context.policy.transport.origin == "https://example.test"
     assert context.policy.transport.connected_ip == "1.1.1.1"
-    http_runner.verify_resolution(context.policy.transport)
+    context.verify(context.policy)
+    assert len(resolution_calls) == 1
+    assert context.verify(context.policy, resolve=True) is True
+    assert len(resolution_calls) == 2
     monkeypatch.setattr(http_runner, "resolve_addresses", lambda _: {"8.8.8.8"})
     with pytest.raises(PermissionError, match="dns_changed"):
-        http_runner.verify_resolution(context.policy.transport)
+        context.verify(context.policy, resolve=True)
     assert context.policy.transport.connected_ip == "1.1.1.1"
 
 

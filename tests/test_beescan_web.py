@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 
 from beeagent_module.integrations.beescan import web
 from beeagent_module.interfaces.ui.app import build_beeui_app
+from beeagent_module.interfaces.ui.beescan_detail import _graph_relation
 from tests.settings_support import read_test_settings
 from tests.test_beescan_investigation import (
     configure_approved,
@@ -63,6 +64,160 @@ def web_settings(monkeypatch):
         "principal_ids": ["alice", "bob"],
     }
     return settings
+
+
+@pytest.mark.parametrize(
+    ("source_relation", "locale", "expected"),
+    [
+        ("identity", "en", ("links_to", "Identity")),
+        ("identity", "ru", ("links_to", "Идентичность")),
+        ("author", "en", ("links_to", "Author")),
+        ("author", "ru", ("links_to", "Автор")),
+    ],
+)
+def test_graph_maps_semantic_resources_to_supported_links(
+    source_relation, locale, expected
+):
+    assert _graph_relation(source_relation, locale == "ru") == expected
+
+
+def test_graph_relation_unknown_value_is_unmapped():
+    assert _graph_relation("unexpected-relation", False) is None
+
+
+@pytest.mark.parametrize(
+    ("source_relation", "expected_label"),
+    [("identity", "Identity"), ("author", "Author")],
+)
+def test_graph_projects_semantic_resource_links_without_query_values(
+    monkeypatch, source_relation, expected_label
+):
+    from types import SimpleNamespace
+
+    from beeagent_module.integrations.beescan import executions
+    from beeagent_module.interfaces.ui import beescan_detail
+
+    case_id = "web-chat-graph-semantic-fixture"
+    run_id = "web-graph-semantic-run"
+    actor = {"user_id": "operator", "role": "operator"}
+    view = {
+        "case_id": case_id,
+        "revision": 3,
+        "conversation": True,
+        "summary": {"findings_complete": True},
+    }
+    state = {"revision": 3, "runs": [{"run_id": run_id}]}
+    source_view = {
+        "case_id": case_id,
+        "run_id": run_id,
+        "evidence_authenticated": True,
+        "findings": [],
+        "evidence_refs": ["evidence-graph-fixture"],
+    }
+    case_data = {
+        "schema_version": 2,
+        "origin": "https://example.test",
+        "entries": [
+            {
+                "surface": {
+                    "relative_url": "/account",
+                    "response_id": "response-graph-fixture",
+                    "evidence_refs": ["evidence-graph-fixture"],
+                    "resources": [
+                        {
+                            "relative_url": "/directory?userId=private-fixture-value",
+                            "relation": source_relation,
+                            "source_response_id": "response-graph-fixture",
+                            "evidence_refs": ["evidence-graph-fixture"],
+                        }
+                    ],
+                }
+            }
+        ],
+    }
+    host = SimpleNamespace(
+        conversations=SimpleNamespace(read=lambda *_: state),
+        inspect=lambda *_args, **_kwargs: source_view,
+        storage="unused",
+    )
+    monkeypatch.setattr(beescan_detail, "load_case", lambda *_: (case_data, None))
+    monkeypatch.setattr(
+        executions,
+        "records_for_run",
+        lambda *_: [{"run_id": run_id, "kind": "discovery", "status": "COMPLETED"}],
+    )
+
+    graph = beescan_detail._graph(host, view, actor, "en", [])[0]
+
+    semantic_edge = next(
+        edge for edge in graph["edges"] if edge["label"] == expected_label
+    )
+    assert semantic_edge["relation"] == "links_to"
+    resource = next(
+        node
+        for node in graph["nodes"]
+        if node["entity_type"] == "resource" and node["label"].startswith("/directory")
+    )
+    assert resource["label"] == "/directory · ?userId"
+    assert "private-fixture-value" not in json.dumps(graph)
+    assert graph["state"] == (
+        "incomplete" if source_relation == "identity" else "ready"
+    )
+
+
+def test_graph_unknown_resource_relation_returns_incomplete_canvas(monkeypatch):
+    from types import SimpleNamespace
+
+    from beeagent_module.integrations.beescan import executions
+    from beeagent_module.interfaces.ui import beescan_detail
+
+    view = {
+        "case_id": "web-chat-graph-unknown-fixture",
+        "revision": 1,
+        "conversation": True,
+        "summary": {"findings_complete": True},
+    }
+    state = {"revision": 1, "runs": [{"run_id": "web-graph-unknown-run"}]}
+    source_view = {
+        "case_id": view["case_id"],
+        "run_id": "web-graph-unknown-run",
+        "evidence_authenticated": True,
+        "findings": [],
+        "evidence_refs": ["evidence-graph-fixture"],
+    }
+    case_data = {
+        "schema_version": 2,
+        "origin": "https://example.test",
+        "entries": [
+            {
+                "surface": {
+                    "relative_url": "/account",
+                    "response_id": "response-graph-fixture",
+                    "evidence_refs": ["evidence-graph-fixture"],
+                    "resources": [
+                        {
+                            "relative_url": "/unknown",
+                            "relation": "future-relation",
+                            "source_response_id": "response-graph-fixture",
+                            "evidence_refs": ["evidence-graph-fixture"],
+                        }
+                    ],
+                }
+            }
+        ],
+    }
+    host = SimpleNamespace(
+        conversations=SimpleNamespace(read=lambda *_: state),
+        inspect=lambda *_args, **_kwargs: source_view,
+        storage="unused",
+    )
+    monkeypatch.setattr(beescan_detail, "load_case", lambda *_: (case_data, None))
+    monkeypatch.setattr(executions, "records_for_run", lambda *_: [])
+
+    graph = beescan_detail._graph(host, view, {"user_id": "operator"}, "en", [])[0]
+
+    assert graph["state"] == "incomplete"
+    assert all(edge["relation"] != "future-relation" for edge in graph["edges"])
 
 
 def authenticated(app, name="alice"):
@@ -762,7 +917,9 @@ def test_delete_terminal_child_run_and_preserve_neighbor(
             },
         )
         _, snapshot = load_case(storage, child)
-        web._persist(api, "web_receipt.json", host._receipt(snapshot, settings))
+        web._persist(
+            api, "web_receipt.json", host._receipt(snapshot, settings, case_id=child)
+        )
         publish_lifecycle(api, settings, child, "COMPLETED")
         with host.conversations.lock(case, actor):
             state = host.conversations.read(case, actor)
@@ -939,7 +1096,7 @@ def test_delete_terminal_child_run_and_preserve_neighbor(
     web._persist(
         failed_api,
         "web_receipt.json",
-        host._receipt(failed_snapshot, settings),
+        host._receipt(failed_snapshot, settings, case_id=children[0]),
     )
     if interrupted:
         unlink = os.unlink
@@ -1988,7 +2145,12 @@ def test_network_separates_signed_login_attempts_from_http_records(
             assert actual_case_id == case_id and listing is True
             return {
                 "revision": state["revision"],
-                "summary": {"request_count": 4},
+                "summary": {
+                    "request_count": 4,
+                    "request_count_confirmed": 4,
+                    "request_count_exact": True,
+                    "request_count_incomplete_exact": True,
+                },
             }
 
         def login_session_diagnostic(
@@ -2081,8 +2243,10 @@ def test_network_separates_signed_login_attempts_from_http_records(
     assert idor_row["evidence"] == "sse-verified-capture"
     assert idor_row["details"]["href"].startswith("/api/beescan/execution?")
     assert accounting["items"] == [
-        {"label": "Verified requests in Case", "value": "4"},
-        {"label": "HTTP observations loaded in Network", "value": "2"},
+        {"label": "Confirmed Run request subtotal", "value": "4"},
+        {"label": "Overall Run count accuracy", "value": "Exact"},
+        {"label": "Incomplete request count", "value": "0"},
+        {"label": "Authenticated HTTP observations in Network", "value": "2"},
     ]
     assert "b" * 64 not in json.dumps(result)
 
@@ -2101,6 +2265,33 @@ def test_network_separates_signed_login_attempts_from_http_records(
     assert "1 additional confirmed attempt is counted" in legacy_attempts["description"]
     assert all(row["path"] != "not recorded" for row in legacy_attempts["rows"])
     diagnostic["login_form_refresh"] = refresh
+
+
+def test_case_overview_separates_confirmed_and_incomplete_request_counts():
+    from beeagent_module.interfaces.ui.beescan_detail import _case_overview
+
+    result = _case_overview(
+        {
+            "conversation": True,
+            "context": {},
+            "summary": {
+                "request_count": 4,
+                "request_count_confirmed": 4,
+                "request_count_exact": False,
+                "request_count_incomplete": 7,
+                "request_count_incomplete_exact": True,
+            },
+            "status": "ERROR",
+            "created_at": "2026-12-17T00:00:00+00:00",
+        },
+        "web-chat-example",
+        "en",
+    )
+
+    items = {item["label"]: item["value"] for item in result["items"]}
+    assert items["HTTP requests"] == "Unavailable"
+    assert items["Confirmed subtotal from complete Runs"] == 4
+    assert items["Incomplete request count"] == 7
 
 
 @pytest.mark.parametrize("publication_fails", [False, True])
@@ -2879,9 +3070,7 @@ def test_conversation_timeout_publishes_one_consistent_terminal_status(
     invocation = web._WebInvocation(
         service, actor, task, "quick", run_id, case_id, web._SEAL
     )
-    object.__setattr__(
-        invocation, "conversation_binding", (case_id, {}, actor, [])
-    )
+    object.__setattr__(invocation, "conversation_binding", (case_id, {}, actor, []))
     from beeagent_module.integrations.beescan.dast import _api
     from beeagent_module.integrations.beescan.detection import _persist
     from beeagent_module.integrations.beescan.executions import publish_lifecycle
@@ -2964,6 +3153,153 @@ def test_receipt_failure_preserves_authenticated_case(tmp_path, monkeypatch):
         "category=storage phase=receipt_publication"
         in (root / "web_failure.log").read_text()
     )
+
+
+def test_web_receipt_selects_current_case_with_historical_case_artifacts(
+    tmp_path, monkeypatch
+):
+    from beeagent_module.integrations.beescan.case_state import digest, load_case
+    from beeagent_module.integrations.beescan.dast import _api
+    from beeagent_module.integrations.beescan.detection import _persist
+    from beeagent_module.integrations.beescan.review_source import AssessmentSnapshot
+
+    settings, storage, app, case_id, _ = reviewed_dast_fixture(tmp_path, monkeypatch)
+    service = app.state.beeagent_adapter.beescan
+    state, _ = load_case(storage, case_id)
+    segment = state["segments"][-1]
+    current_state = {
+        "schema_version": 7,
+        "case_id": case_id,
+        "discovery": {"segments": [segment]},
+    }
+    historical_state = {
+        "schema_version": 7,
+        "case_id": "web-historical-case",
+        "discovery": {"segments": ["web-historical-case"]},
+    }
+    _persist(
+        _api(storage, case_id, logging.getLogger("fixture")),
+        "case.json",
+        {"state": current_state, "sha256": digest(current_state)},
+    )
+    _persist(
+        _api(storage, "web-historical-case", logging.getLogger("fixture")),
+        "case.json",
+        {"state": historical_state, "sha256": digest(historical_state)},
+    )
+    snapshot = AssessmentSnapshot(storage)
+    snapshot.json(case_id, "case.json")
+    snapshot.json("web-historical-case", "case.json")
+
+    with pytest.raises(ValueError, match="invalid_web_case_receipt"):
+        service._receipt(snapshot, settings, case_id="web-wrong-case")
+
+    receipt = service._receipt(snapshot, settings, case_id=case_id)
+    assert case_id + "/case.json" in receipt["files"]
+    assert "web-historical-case/case.json" in receipt["files"]
+    assert len(receipt["signature"]) == 64
+
+
+def test_inspect_retries_atomic_checkpoint_receipt_publication(
+    tmp_path, monkeypatch, capsys
+):
+    import hashlib
+
+    from beeagent_module.integrations.beescan.case_state import load_case
+    from beeagent_module.integrations.beescan.dast import _api
+    from beeagent_module.integrations.beescan.detection import _persist
+
+    settings, storage, app, case_id, _ = reviewed_dast_fixture(tmp_path, monkeypatch)
+    service = app.state.beeagent_adapter.beescan
+    actor = {"user_id": "alice", "role": "operator"}
+    state, _ = load_case(storage, case_id)
+    target_run = state.get("discovery", state)["segments"][-1]
+    root = storage / "runs" / target_run / "module-beescan"
+    old_receipt = json.loads(
+        (storage / "runs" / case_id / "module-beescan" / "web_receipt.json").read_text()
+    )
+    artifact_ref = target_run + "/investigation_steps.json"
+    expected_sha256 = old_receipt["files"][artifact_ref]
+    replacement = [{"step": "discovery", "status": "captured", "request_count": 0}]
+    actual_sha256 = None
+    republished = threading.Event()
+
+    republish_requested = threading.Event()
+
+    def finish_publication():
+        assert republish_requested.wait(2)
+        time.sleep(0.02)
+        state, snapshot = load_case(storage, case_id)
+        assert state["status"] == "CANDIDATE"
+        _persist(
+            _api(storage, case_id, logging.getLogger("fixture")),
+            "web_receipt.json",
+            service._receipt(snapshot, settings, case_id=case_id),
+        )
+        republished.set()
+
+    descriptor = os.open(storage / "runs", os.O_RDONLY | os.O_DIRECTORY)
+    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    publisher = threading.Thread(target=finish_publication)
+    publisher.start()
+    original_inspect = service._inspect
+    mismatches = []
+
+    def observe_mismatch(run_id, actor, *, latest=True, summary=False):
+        try:
+            return original_inspect(run_id, actor, latest=latest, summary=summary)
+        except PermissionError as error:
+            if str(error) != "web_checkpoint_changed":
+                raise
+            case_envelope = json.loads(
+                (
+                    storage / "runs" / case_id / "module-beescan" / "case.json"
+                ).read_text()
+            )
+            metadata = {
+                "phase": "inspect_receipt_compare",
+                "run_id": run_id,
+                "revision": case_envelope["sha256"],
+                "artifact": artifact_ref,
+                "expected_sha256": expected_sha256,
+                "actual_sha256": hashlib.sha256(
+                    (root / "investigation_steps.json").read_bytes()
+                ).hexdigest(),
+            }
+            mismatches.append(metadata)
+            republish_requested.set()
+            print("BS22_RECEIPT_TRANSIENT " + json.dumps(metadata, sort_keys=True))
+            raise
+
+    monkeypatch.setattr(service, "_inspect", observe_mismatch)
+    try:
+        _persist(
+            _api(storage, target_run, logging.getLogger("fixture")),
+            "investigation_steps.json",
+            replacement,
+        )
+        actual_sha256 = hashlib.sha256(
+            (root / "investigation_steps.json").read_bytes()
+        ).hexdigest()
+        view = service.inspect(case_id, actor)
+        assert republished.wait(2)
+        publisher.join(timeout=2)
+        assert not publisher.is_alive()
+        assert mismatches
+        assert mismatches[0]["run_id"] == case_id
+        assert mismatches[0]["artifact"] == artifact_ref
+        assert mismatches[0]["expected_sha256"] == expected_sha256
+        assert mismatches[0]["actual_sha256"] == actual_sha256
+        assert mismatches[0]["expected_sha256"] != mismatches[0]["actual_sha256"]
+        assert view["evidence_authenticated"] is True
+        assert view["status"] == "CANDIDATE"
+    finally:
+        publisher.join(timeout=2)
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+    output = capsys.readouterr().out
+    assert "BS22_RECEIPT_TRANSIENT" in output
+    service.executor.shutdown(wait=True)
 
 
 def test_replay_concurrency_ownership_and_generic_isolation(tmp_path, monkeypatch):
@@ -3232,6 +3568,188 @@ def test_canvas_cases_keyset_paging_and_search(tmp_path, monkeypatch):
         == 403
     )
     host.executor.shutdown(wait=True)
+
+
+@pytest.mark.parametrize(
+    (
+        "locale",
+        "values",
+        "candidate",
+        "verified",
+        "expected_state",
+        "expected_label",
+    ),
+    [
+        (
+            "en",
+            ("0", "0", "0"),
+            False,
+            False,
+            "partial",
+            "Review incomplete evidence",
+        ),
+        (
+            "ru",
+            ("0", "0", "0"),
+            False,
+            False,
+            "partial",
+            "Проверить неполные данные",
+        ),
+        (
+            "en",
+            ("0", "0", "0"),
+            True,
+            False,
+            "finding_available",
+            "Review finding",
+        ),
+        (
+            "ru",
+            ("0", "1", "0"),
+            False,
+            True,
+            "finding_available",
+            "Проверить находку",
+        ),
+    ],
+)
+def test_canvas_chat_hints_require_nonzero_findings(
+    monkeypatch, locale, values, candidate, verified, expected_state, expected_label
+):
+    from beeagent_module.interfaces.ui import beescan_detail
+
+    ru = locale == "ru"
+    chat = {
+        "composer": {
+            "fields": [],
+            "chips": [],
+            "navigate": {"href": "/beescan"},
+        },
+        "messages": [
+            {
+                "name": "Login",
+                "status": "Подтверждён" if ru else "Confirmed",
+            },
+            *(
+                [
+                    {
+                        "kind": "execution",
+                        "name": "Discovery",
+                        "status": "Кандидат" if ru else "Candidate",
+                    }
+                ]
+                if candidate
+                else []
+            ),
+        ],
+        "state": "PARTIAL",
+        "context": {
+            "sections": [
+                {
+                    "id": "findings",
+                    "items": [
+                        {"id": level, "value": value}
+                        for level, value in zip(
+                            ("high", "medium", "low"), values, strict=True
+                        )
+                    ]
+                    + [
+                        {
+                            "id": "candidates",
+                            "value": "1" if candidate else "0",
+                        },
+                        {"id": "verified", "value": "1" if verified else "0"},
+                    ],
+                }
+            ]
+        },
+        "refresh": None,
+    }
+    monkeypatch.setattr(
+        beescan_detail,
+        "conversation_workspace",
+        lambda *args, **kwargs: {"layout": [chat]},
+    )
+
+    result = beescan_detail._canvas_chat(None, "case-id", {}, locale, {})
+
+    assert result["composer"]["hint_state"] == expected_state
+    assert result["composer"]["hints"][0]["label"] == expected_label
+
+
+def test_canvas_chat_recognizes_canonical_candidate_status(monkeypatch):
+    from beeagent_module.interfaces.ui import beescan_detail
+
+    chat = {
+        "composer": {
+            "fields": [],
+            "chips": [],
+            "navigate": {"href": "/beescan"},
+        },
+        "messages": [
+            {
+                "kind": "execution",
+                "name": "Single-session access",
+                "status": "CANDIDATE",
+            }
+        ],
+        "state": "CANDIDATE",
+        "context": {"sections": []},
+        "refresh": None,
+    }
+    monkeypatch.setattr(
+        beescan_detail,
+        "conversation_workspace",
+        lambda *args, **kwargs: {"layout": [chat]},
+    )
+
+    result = beescan_detail._canvas_chat(None, "case-id", {}, "en", {})
+
+    assert result["composer"]["hint_state"] == "finding_available"
+
+
+def test_canvas_chat_recognizes_reviewable_candidate_result(monkeypatch):
+    from beeagent_module.interfaces.ui import beescan_detail
+
+    chat = {
+        "composer": {
+            "fields": [],
+            "chips": [],
+            "navigate": {"href": "/beescan"},
+        },
+        "messages": [
+            {
+                "kind": "result",
+                "name": "Stage result",
+                "status": "Candidate",
+                "outcome": "Finding needs review",
+            }
+        ],
+        "state": "CANDIDATE",
+        "context": {
+            "sections": [
+                {
+                    "id": "findings",
+                    "items": [
+                        {"id": level, "value": "0"}
+                        for level in ("high", "medium", "low")
+                    ]
+                    + [{"id": "candidates", "value": "2"}],
+                }
+            ]
+        },
+        "refresh": None,
+    }
+    monkeypatch.setattr(
+        beescan_detail,
+        "conversation_workspace",
+        lambda *args, **kwargs: {"layout": [chat]},
+    )
+
+    result = beescan_detail._canvas_chat(None, "case-id", {}, "en", {})
+
+    assert result["composer"]["hint_state"] == "finding_available"
 
 
 def test_canvas_chat_persists_ask_history_and_keeps_ownership(tmp_path, monkeypatch):
@@ -3869,7 +4387,11 @@ def reviewed_dast_fixture(
     for path in storage.rglob("*"):
         path.chmod(0o700 if path.is_dir() else 0o600)
     _, snapshot = load_case(storage, case_id)
-    web._persist(parent_api, "web_receipt.json", service._receipt(snapshot, settings))
+    web._persist(
+        parent_api,
+        "web_receipt.json",
+        service._receipt(snapshot, settings, case_id=case_id),
+    )
     return settings, storage, app, case_id, finding_id
 
 
@@ -3880,6 +4402,10 @@ def test_workspace_overview_keeps_authenticated_candidates_and_verified_separate
         "status": "CANDIDATE",
         "summary": {
             "request_count": 4,
+            "request_count_confirmed": 4,
+            "request_count_exact": False,
+            "request_count_incomplete": 7,
+            "request_count_incomplete_exact": True,
             "execution_count": 3,
             "execution_errors": 1,
             "findings_complete": True,
@@ -3905,7 +4431,9 @@ def test_workspace_overview_keeps_authenticated_candidates_and_verified_separate
     values = {item["label"]: item["value"] for item in overview["items"]}
     assert values == {
         "Status": "Candidate",
-        "HTTP requests": 4,
+        "Confirmed HTTP requests": 4,
+        "Request count accuracy": "Partial",
+        "Incomplete Run request count": 7,
         "Runs": 2,
         "Executions": 3,
         "Partial runs": 1,
@@ -4128,7 +4656,6 @@ def test_execution_inspector_requires_signed_conversation_run(tmp_path, monkeypa
         "investigation_status.json",
         {"status": "REFUSED", "complete": False, "reason": "target_excluded"},
     )
-    web._persist(api, "case.json", {"state": {"pending": True}})
 
     def no_execution(*args, **kwargs):
         pytest.fail("A read entered the execution path")
@@ -4145,7 +4672,7 @@ def test_execution_inspector_requires_signed_conversation_run(tmp_path, monkeypa
     alice, _ = authenticated(app)
     bob, _ = authenticated(app, "bob")
     response = alice.get(url, params=params)
-    assert response.status_code == 200
+    assert response.status_code == 200, response.text
     assert response.headers["cache-control"] == "no-store"
     data = response.json()["data"]
     assert data["id"] == execution_id
@@ -4301,7 +4828,12 @@ def test_execution_inspector_requires_signed_conversation_run(tmp_path, monkeypa
         assert "High candidate fixture" not in filtered.text
 
     publish_lifecycle(api, settings, run_id, "RUNNING")
-    assert alice.get(url, params=params).status_code == 403
+    unavailable = alice.get(url, params=params)
+    assert unavailable.status_code == 200
+    assert unavailable.json()["data"]["sections"]["overview"][0] == {
+        "label": "Status",
+        "value": "Unavailable",
+    }
     publish_lifecycle(api, settings, run_id, "TIMEOUT", reason="dast_deadline")
     assert alice.get(url, params=params).json()["data"]["sections"]["overview"][0] == {
         "label": "Status",
@@ -5276,6 +5808,7 @@ def test_dns_resolution_timeout_has_a_safe_specific_reason(monkeypatch):
     from beeagent_module.integrations.beescan.progress import failure_reason
 
     calls = []
+    timings = []
 
     def timeout(argv, **kwargs):
         calls.append(kwargs["seconds"])
@@ -5283,9 +5816,14 @@ def test_dns_resolution_timeout_has_a_safe_specific_reason(monkeypatch):
 
     monkeypatch.setattr(http_runner, "bounded_process", timeout)
     with pytest.raises(TimeoutError, match="dns_resolution_timeout") as failure:
-        http_runner.resolve_addresses("https://example.test")
+        http_runner.resolve_addresses(
+            "https://example.test",
+            on_resolution=lambda elapsed, outcome: timings.append((elapsed, outcome)),
+        )
 
     assert calls == [5]
+    assert len(timings) == 1 and timings[0][1] == "timeout"
+    assert 0 <= timings[0][0] <= 5000
     assert failure_reason(failure.value) == "dns_resolution_timeout"
 
 
@@ -5354,12 +5892,22 @@ def test_server_policy_successive_targets_without_static_approval(
     )
     settings["beescan"]["dast"].update(enabled=True, approval=None)
     service = app.state.beeagent_adapter.beescan
-    monkeypatch.setattr(http_runner, "resolve_addresses", lambda _: {"93.184.216.34"})
+    resolution_calls = []
+
+    def resolve(target, *, on_resolution=None):
+        resolution_calls.append(target)
+        if on_resolution is not None:
+            on_resolution(1, "ok")
+        return {"93.184.216.34"}
+
+    monkeypatch.setattr(http_runner, "resolve_addresses", resolve)
     seen = []
 
     def run(**kwargs):
         invocation = kwargs["web_invocation"]
         invocation.verify()
+        invocation.effective_settings()
+        invocation.verify(resolve=True)
         assert kwargs.get("local_operator") is None
         active = kwargs["settings"]["beescan"]["dast"]["approval"]
         assert active["profile"] == "traversal-nonrecursive-v1"
@@ -5381,6 +5929,12 @@ def test_server_policy_successive_targets_without_static_approval(
         assert result.json()["ok"], result.text
         service.executor.submit(lambda: None).result(timeout=5)
     assert seen == ["https://first.example", "https://second.example"]
+    assert resolution_calls == [
+        "https://first.example",
+        "https://first.example",
+        "https://second.example",
+        "https://second.example",
+    ]
     assert settings == baseline
     from beeagent_module.integrations.beescan.dast import _current
     from beeagent_module.integrations.beescan.policy import check_web_target
@@ -5398,15 +5952,26 @@ def test_server_policy_successive_targets_without_static_approval(
         web._SEAL,
     )
     effective = context.effective_settings()
+    assert resolution_calls == [
+        "https://first.example",
+        "https://first.example",
+        "https://second.example",
+        "https://second.example",
+        "https://second.example",
+    ]
     with pytest.raises(PermissionError, match="active_dast_not_approved"):
         _current(effective)
     assert (
         _current(effective, web_invocation=context).profile
         == "traversal-nonrecursive-v1"
     )
+    timings = []
+    context.verify(resolve=True, on_resolution=lambda *item: timings.append(item))
+    assert resolution_calls[-1] == "https://second.example"
+    assert timings == [(1, "ok")]
     monkeypatch.setattr(http_runner, "resolve_addresses", lambda _: {"1.1.1.1"})
     with pytest.raises(PermissionError, match="dns_changed"):
-        context.verify()
+        context.verify(resolve=True)
     monkeypatch.setattr(
         http_runner, "resolve_addresses", lambda _: {"93.184.216.34", "1.1.1.1"}
     )
@@ -5699,7 +6264,7 @@ def test_stale_terminal_post_returns_actionable_refusal_without_execution(
         stale | {"tab_id": session["data"]["tab_id"], "command": "ls"},
         "beescan_terminal_execute",
     )
-    assert refusal.status_code == 502
+    assert refusal.status_code == 409
     assert refusal.json()["error"]["code"] == "case_conflict"
     assert "Case changed" in refusal.json()["error"]["message"]
     assert "command did not run" in refusal.json()["error"]["message"]

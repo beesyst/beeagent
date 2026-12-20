@@ -175,8 +175,12 @@ def investigation_guidance(reason, ru):
             "The target address could not be verified. Check DNS and retry.",
         ),
         "dns_resolution_timeout": (
-            "Проверка DNS превысила безопасный лимит времени; HTTP-запросы не отправлялись. Проверьте DNS цели и повторите исследование.",
-            "DNS validation exceeded its bounded time limit; no HTTP requests were sent. Check the Target DNS and retry the investigation.",
+            "Не удалось завершить проверку DNS в установленный срок. Выполненные HTTP-запросы сохранены; исследование можно продолжить с новым разрешённым Run",
+            "DNS validation could not finish within the allowed time. Completed HTTP requests are preserved; continue the investigation with a newly authorized Run.",
+        ),
+        "assessment_timeout": (
+            "Анализ Evidence превысил временной лимит. Сохранённые HTTP-наблюдения доступны; повторите анализ после проверки текущего Run.",
+            "Evidence analysis exceeded its time limit. Saved HTTP observations remain available; review the current Run before retrying analysis.",
         ),
         "test_principal_selection_required": (
             "Для IDOR/BOLA нужен утверждённый профиль Test access: + → Тестовый доступ.",
@@ -958,7 +962,11 @@ class Conversations:
         return binding
 
     def read(self, case_id, actor):
-        transient = {"conversation_head_changed", "assessment_source_changed"}
+        transient = {
+            "assessment_source_changed",
+            "conversation_head_changed",
+            "invalid_owned_asset",
+        }
         for attempt in range(3):
             try:
                 return self._read(case_id, actor)
@@ -967,7 +975,8 @@ class Conversations:
                     raise
                 if attempt == 2:
                     if (
-                        str(failure) != "conversation_head_changed"
+                        str(failure)
+                        not in {"conversation_head_changed", "invalid_owned_asset"}
                         or case_id in self.locked_cases.get()
                     ):
                         raise
@@ -2293,8 +2302,6 @@ class Conversations:
                 category="http_transport_failure", reason_code="connection_error"
             )
         except RuntimeError, ValueError:
-            # Keep only bounded, typed diagnostics; exception text may contain
-            # provider or input data.
             if intent_diagnostic.get("category") not in {
                 "missing_ai_credential",
                 "invalid_profile",
@@ -2625,6 +2632,7 @@ class Conversations:
 
         stage("investigation_validation")
         expected = {"case_id", "revision", "nonce", "mode"}
+        resume_case_id = None
         if "source_run_id" in payload and not conversational:
             expected.update({"source_run_id", "task"})
         elif "source_message_id" in payload and not conversational:
@@ -2641,12 +2649,18 @@ class Conversations:
             raise PermissionError("explicit_investigation_required")
         if "source_run_id" in payload:
             view = self.view(state["case_id"], actor)
-            if not any(
-                item["source_run_id"] == payload["source_run_id"]
-                and item["task"] == payload["task"]
-                for item in view["retry_actions"]
-            ):
+            retry_action = next(
+                (
+                    item
+                    for item in view["retry_actions"]
+                    if item["source_run_id"] == payload["source_run_id"]
+                    and item["task"] == payload["task"]
+                ),
+                None,
+            )
+            if retry_action is None:
                 raise PermissionError("investigation_action_source_changed")
+            resume_case_id = retry_action["case_id"]
         source_message = None
         if "source_message_id" in payload:
             source_message = next(
@@ -2690,6 +2704,49 @@ class Conversations:
             if binding and self.pending_logins.get(state["case_id"]) is binding:
                 binding["context_revision"] = state["context_revision"]
         raw_task = source_message["text"] if source_message else payload["task"]
+        continue_existing = (
+            conversational
+            and re.fullmatch(
+                r"(?:continue(?: the investigation)?|продолжи(?: исследование)?|продолжить исследование)[.!]?",
+                raw_task.strip(),
+                re.IGNORECASE,
+            )
+            is not None
+        )
+        if continue_existing:
+            resume_case_id = state["case_id"]
+            source_message = next(
+                (
+                    item
+                    for item in reversed(state["messages"])
+                    if item.get("sender") == "operator"
+                    and item.get("type") == "investigation_request"
+                ),
+                None,
+            )
+            if source_message is not None:
+                raw_task = source_message["text"]
+            else:
+                previous_run = next(
+                    reversed(
+                        [
+                            item
+                            for item in state["runs"]
+                            if type(item.get("run_id")) is str
+                        ]
+                    ),
+                    None,
+                )
+                previous_task = (
+                    self.host.inspect(previous_run["run_id"], actor)
+                    .get("intake", {})
+                    .get("task")
+                    if previous_run is not None
+                    else None
+                )
+                if type(previous_task) is not str or not previous_task:
+                    raise PermissionError("continuation_source_unavailable")
+                raw_task = previous_task
         task = text(
             self.redact(
                 text(
@@ -2804,7 +2861,11 @@ class Conversations:
         )
         try:
             stage("host_start")
-            result = self.host.start("beescan_start", child_payload, actor)
+            start_action = "beescan_start"
+            if resume_case_id is not None:
+                child_payload["case_id"] = resume_case_id
+                start_action = "beescan_resume"
+            result = self.host.start(start_action, child_payload, actor)
             if result.get("status") not in {"QUEUED", "REFUSED"}:
                 self.pending.pop(planned_id, None)
                 raise RuntimeError("web_execution_unavailable")
@@ -2908,11 +2969,6 @@ class Conversations:
                     status = "RUNNING"
             if (
                 status not in {"QUEUED", "RUNNING"}
-                and any(
-                    item.get("source") == last_run_id
-                    and item.get("type") in {"investigation", "refused"}
-                    for item in state["messages"]
-                )
                 and last_run_id not in self.running
                 and not (
                     pending_send_active
@@ -2988,6 +3044,9 @@ class Conversations:
                 )
                 item["report_readiness"] = child.get("report_readiness", "unavailable")
                 item["findings"] = len(child.get("findings", []))
+                coverage_summary = child.get("coverage_summary")
+                if type(coverage_summary) is dict:
+                    item["coverage_summary"] = coverage_summary
                 item["candidates"] = sum(
                     finding.get("status") == "candidate"
                     for finding in child.get("findings", [])
@@ -3008,15 +3067,39 @@ class Conversations:
                 ]
                 summary["execution_count"] = len(stages)
                 summary["execution_errors"] = sum(
-                    item["status"] in {"ERROR", "TIMEOUT", "REFUSED"} for item in stages
+                    item["status"] in {"ERROR", "TIMEOUT", "REFUSED"}
+                    for item in stages
+                    if item["kind"]
+                    in {"discovery", "verification", "investigation", "finalization"}
                 )
-            if all(
-                item.get("request_count_exact") and type(item.get("requests")) is int
+            exact_request_counts = [
+                item["requests"]
                 for item in summary["runs"]
-            ):
-                summary["request_count"] = sum(
-                    item["requests"] for item in summary["runs"]
-                )
+                if item.get("request_count_exact") is True
+                and type(item.get("requests")) is int
+                and item["requests"] >= 0
+            ]
+            incomplete_request_counts = [
+                item["requests"]
+                for item in summary["runs"]
+                if item.get("request_count_exact") is not True
+                and type(item.get("requests")) is int
+                and item["requests"] >= 0
+            ]
+            incomplete_runs = [
+                item
+                for item in summary["runs"]
+                if item.get("request_count_exact") is not True
+            ]
+            summary["request_count"] = sum(exact_request_counts)
+            summary["request_count_confirmed"] = sum(exact_request_counts)
+            summary["request_count_exact"] = not incomplete_request_counts and len(
+                exact_request_counts
+            ) == len(summary["runs"])
+            summary["request_count_incomplete"] = sum(incomplete_request_counts)
+            summary["request_count_incomplete_exact"] = len(
+                incomplete_request_counts
+            ) == len(incomplete_runs)
         if listing:
             return {
                 "case_id": case_id,
@@ -3307,11 +3390,13 @@ class Conversations:
         retry_actions = []
         context = state["context"]
         if (
-            latest_run
+            latest_view is not None
+            and latest_run
             and latest_run["source_available"]
             and status not in {"RUNNING", "QUEUED"}
             and latest_run["target"] == context.get("target")
             and all(context.get(key) for key in ("target", "scope", "authority"))
+            and not unavailable_session
             and actor["role"] in {"operator", "admin"}
             and not metadata.get("archived", False)
         ):
@@ -3340,8 +3425,10 @@ class Conversations:
                 retry_actions.append(
                     {
                         "source_run_id": latest_run["run_id"],
-                        "task": "Assess web security (fresh full retry)",
-                        "case_id": case_id,
+                        "task": (latest_view.get("intake") or {}).get(
+                            "task", "Web investigation"
+                        ),
+                        "case_id": latest_view.get("case_id", case_id),
                         "revision": str(state["revision"]),
                         "nonce": self.nonce(actor, case_id, state["revision"]),
                         "mode": state["context"].get("mode", "quick"),
@@ -3413,6 +3500,8 @@ class Conversations:
             if actor["role"] not in {"operator", "admin"}
             else "investigation_active"
             if status in {"RUNNING", "QUEUED"}
+            else "test_access_session_unavailable"
+            if unavailable_session
             else "no_authenticated_source"
             if not latest_run or not latest_run["source_available"]
             else "target_context_changed"
@@ -4150,6 +4239,105 @@ class Conversations:
             if digest(nonce) in state["nonces"]:
                 return
             result = self.host.inspect(invocation.run_id, actor)
+            source_link_status = None
+            source_link_count = 0
+            author_candidate_reason_codes = set()
+            budget_accounting = None
+            foreign_verification_started = False
+            unverified_foreign_candidate = False
+            authenticated_session_confirmed = False
+            step_budget_exhausted = False
+            authenticated_resources_checked = 0
+            if result.get("evidence_authenticated") is True:
+                try:
+                    run_status = AssessmentSnapshot(self.host.storage).json(
+                        invocation.run_id, "investigation_status.json"
+                    )
+                    discovery = run_status.get("single_session_discovery", [])
+                    unverified_foreign_candidate = any(
+                        type(item) is dict
+                        and type(
+                            allowed_candidate_count := item.get(
+                                "allowed_candidate_count"
+                            )
+                        )
+                        is int
+                        and allowed_candidate_count > 0
+                        for item in discovery
+                    )
+                    authenticated_resources_checked = len(discovery)
+                    step_budget_exhausted = (
+                        any(
+                            type(item) is dict
+                            and item.get("reason") == "step_budget_exhausted"
+                            for item in run_status.get("decisions", [])
+                        )
+                        or run_status.get("reason") == "budget_exhausted"
+                    )
+                    budget_accounting = run_status.get("budget_accounting")
+                    if type(budget_accounting) is not dict or any(
+                        type(budget_accounting.get(key)) is not int
+                        for key in (
+                            "used_requests",
+                            "request_budget",
+                            "available_requests",
+                            "used_steps",
+                            "step_budget",
+                            "available_steps",
+                        )
+                    ):
+                        budget_accounting = None
+                    known_author_reasons = {
+                        "author_is_current_principal",
+                        "own_account_binding_missing",
+                        "author_identity_conflict",
+                        "candidate_same_as_owned_object",
+                        "cross_source_binding_missing",
+                        "foreign_candidate_ready",
+                    }
+                    author_candidate_reason_codes.update(
+                        code
+                        for item in discovery
+                        if type(item) is dict
+                        for code in item.get("author_candidate_reason_codes", [])
+                        if code in known_author_reasons
+                    )
+                    authenticated_session_confirmed = any(
+                        type(item) is dict
+                        and item.get("authenticated_session_confirmed") is True
+                        for item in discovery
+                    )
+                    source_link_statuses = [
+                        item.get("author_link_status")
+                        for item in discovery
+                        if type(item) is dict
+                        and item.get("author_link_status") in {"observed", "ambiguous"}
+                    ]
+                    source_link_status = (
+                        "ambiguous"
+                        if "ambiguous" in source_link_statuses
+                        else "observed"
+                        if "observed" in source_link_statuses
+                        else None
+                    )
+                    source_link_count = min(
+                        64,
+                        sum(
+                            item.get("author_link_count", 0)
+                            for item in discovery
+                            if type(item) is dict
+                            and type(item.get("author_link_count")) is int
+                        ),
+                    )
+                    foreign_verification_started = any(
+                        type(item) is dict
+                        and item.get("kind") == "single_session"
+                        and type(item.get("run_id")) is str
+                        and item.get("request_count", 0) > 0
+                        for item in run_status.get("access", [])
+                    )
+                except OSError, PermissionError, RuntimeError, ValueError, KeyError:
+                    pass
             run = next(
                 (item for item in state["runs"] if item["run_id"] == invocation.run_id),
                 None,
@@ -4247,11 +4435,15 @@ class Conversations:
                     "Исследование достигло лимита шагов до получения доказательства для проверки. Увеличьте разрешённый бюджет либо предоставьте более прямой источник.",
                     "The investigation reached its step budget before obtaining verification evidence. Increase the authorized budget or provide a more direct source.",
                 ),
+                "budget_exhausted": (
+                    "Достигнут разрешённый бюджет исследования.",
+                    "The authorized investigation budget is exhausted.",
+                ),
             }
             stop_reason = (
-                "проверка DNS превысила временной лимит; HTTP-запросы не отправлялись"
+                "Не удалось завершить проверку DNS в установленный срок. Выполненные HTTP-запросы сохранены; исследование можно продолжить с новым разрешённым Run"
                 if ru and reason == "dns_resolution_timeout"
-                else "DNS validation exceeded its bounded time limit; no HTTP requests were sent"
+                else "DNS validation could not finish within the allowed time. Completed HTTP requests are preserved; continue the investigation with a newly authorized Run."
                 if reason == "dns_resolution_timeout"
                 else stop_reason_messages[reason][0 if ru else 1]
                 if reason in stop_reason_messages
@@ -4476,6 +4668,19 @@ class Conversations:
                 and login_diagnostic.get("authenticated_identity_confirmed") is True
                 and login_diagnostic.get("authenticated_body_present") is True
             )
+            if step_budget_exhausted and (
+                login_confirmed or authenticated_session_confirmed
+            ):
+                checked = authenticated_resources_checked
+                stop_reason = (
+                    f"Авторизация подтверждена. Проверено {checked} ресурсов. "
+                    "Исследование остановлено по лимиту шагов до завершения проверки аккаунтов. "
+                    "Можно продолжить с оставшимися разрешёнными ресурсами в более глубоком режиме."
+                    if ru
+                    else f"Authentication is confirmed. Checked {checked} resources. "
+                    "Research stopped at the step limit before account checks were complete. "
+                    "Continue with the remaining authorized resources in a deeper mode."
+                )
             evidence_refs = (
                 result.get("evidence_refs", [])
                 if result.get("evidence_authenticated") is True
@@ -4556,11 +4761,11 @@ class Conversations:
             )
             authenticated_label = (
                 "подтверждена"
-                if ru and login_confirmed
+                if ru and (login_confirmed or authenticated_session_confirmed)
                 else "не подтверждена по сохранённой Login-диагностике"
                 if ru
                 else "confirmed"
-                if login_confirmed
+                if login_confirmed or authenticated_session_confirmed
                 else "not confirmed by saved Login diagnostics"
             )
             requests_label = (
@@ -4597,6 +4802,63 @@ class Conversations:
                 if candidate_findings
                 else stop_reason
             )
+            explain_unverified_author_link = bool(
+                (
+                    source_link_status
+                    or author_candidate_reason_codes - {"foreign_candidate_ready"}
+                )
+                and not foreign_verification_started
+            )
+            if explain_unverified_author_link:
+                if "author_identity_conflict" in author_candidate_reason_codes:
+                    remaining = (
+                        "Найдены противоречивые ссылки на автора, поэтому чужой аккаунт не выбран. Можно продолжить исследование других публикаций."
+                        if ru
+                        else "Conflicting author links were found, so no foreign account was selected. Continue by inspecting other publications."
+                    )
+                elif "author_is_current_principal" in author_candidate_reason_codes:
+                    remaining = (
+                        "Первая подходящая публикация принадлежит текущему пользователю; BeeScan продолжает проверку других публикаций для поиска чужого аккаунта."
+                        if ru
+                        else "The first suitable publication belongs to the current user; BeeScan continues through other publications to find a foreign account."
+                    )
+                elif "own_account_binding_missing" in author_candidate_reason_codes:
+                    remaining = (
+                        "Найдена ссылка на автора публикации, но подтверждённых данных о собственном приватном аккаунте пока недостаточно. Можно продолжить исследование других публикаций."
+                        if ru
+                        else "An author link was found, but there is not enough confirmed information about the owned private account yet. Continue by inspecting other publications."
+                    )
+                else:
+                    remaining = (
+                        "Найдена ссылка на автора публикации, но данных для проверки чужого аккаунта пока недостаточно. Можно продолжить исследование других публикаций."
+                        if ru
+                        else "An author link was found, but there is not enough evidence to check another account yet. Continue by inspecting other publications."
+                    )
+            if unverified_foreign_candidate and not foreign_verification_started:
+                remaining = (
+                    "Найдены данные другого пользователя, но пока не подтверждено, что это нужный аккаунт. Продолжаю поиск публикаций и ссылок автора."
+                    if ru
+                    else "Data for another user was found, but it is not yet confirmed as the requested account. Continuing to search publications and author links."
+                )
+            if (
+                result.get("status") == "NO_MATCH"
+                and result.get("complete") is not True
+            ):
+                remaining = (
+                    "Проверенный идентификатор не дал доступа к чужим данным. Поиск целевого пользователя не завершён."
+                    if ru
+                    else "The checked identifier did not grant access to another user's data. The search for the requested user is incomplete."
+                )
+            if reason == "budget_exhausted" and budget_accounting is not None:
+                used = budget_accounting["used_requests"]
+                limit = budget_accounting["request_budget"]
+                available = budget_accounting["available_requests"]
+                budget_message = (
+                    f"Бюджет исчерпан: использовано {used} из {limit} запросов; доступно {available}. Следующий шаг: продолжить оставшиеся разрешённые проверки в новом Run с одобренным бюджетом."
+                    if ru
+                    else f"Budget exhausted: {used} of {limit} requests used; {available} remain. Next: continue the remaining authorized checks in a new Run with an approved budget."
+                )
+                remaining = f"{remaining} {budget_message}"
             summary_lines = (
                 [
                     "Итог исследования",
@@ -4623,6 +4885,11 @@ class Conversations:
                     "Established: " + established,
                     "Remaining: " + remaining,
                 ]
+            )
+            summary_lines.append(
+                f"Продолжить: Case {case_id}, Run {invocation.run_id}"
+                if ru
+                else f"Continue from Case {case_id}, Run {invocation.run_id}"
             )
             if candidate_findings:
                 summary_lines.append(
@@ -4678,6 +4945,16 @@ class Conversations:
                             "status": api_key_status,
                             "reason_code": api_key_reason,
                         },
+                        "source_link_status": source_link_status,
+                        "source_link_count": source_link_count,
+                        "author_candidate_reason_codes": sorted(
+                            author_candidate_reason_codes
+                        ),
+                        "budget_accounting": budget_accounting,
+                        "authenticated_session_confirmed": authenticated_session_confirmed,
+                        "step_budget_exhausted": step_budget_exhausted,
+                        "authenticated_resources_checked": authenticated_resources_checked,
+                        "foreign_verification_started": foreign_verification_started,
                         "login_authentication_status": (
                             login_diagnostic.get("login_authentication_status")
                             if login_diagnostic

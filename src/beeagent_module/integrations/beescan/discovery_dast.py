@@ -327,7 +327,7 @@ def load_multifamily_case(state, snapshot, case_id):
         verification_coverage,
         verification_coverage_data,
     )
-    from beescan.domain.models import validate_identifier
+    from beescan.domain.models import MAX_REQUESTS, validate_identifier
 
     from beeagent_module.integrations.beescan.case_state import (
         _load_general_case,
@@ -389,10 +389,8 @@ def load_multifamily_case(state, snapshot, case_id):
     if (
         intent.run_id not in discovery["segments"]
         or intent.origin != state["origin"]
-        or any(
-            entry["surface"]["context_id"] != intent.binding
-            for entry in discovery["entries"]
-        )
+        or len({entry["surface"]["context_id"] for entry in discovery["entries"]})
+        > len(discovery["segments"])
     ):
         raise ValueError("multifamily_context_changed")
     outcomes = tuple(
@@ -421,6 +419,7 @@ def load_multifamily_case(state, snapshot, case_id):
     findings = []
     count = discovery["metrics"]["request_count"]
     deferred = {}
+    single_session_budget_stops = set()
     for record in state["assessments"]:
         if record.get("deferred") is not None:
             action = validate_assessment(
@@ -479,21 +478,23 @@ def load_multifamily_case(state, snapshot, case_id):
             foreign = record.get("source", {}).get("foreign", {})
             provenance_kind = foreign.get("provenance_kind")
             minimum_sources = 1 if provenance_kind == "task" else 2
+            required_fields = {
+                "action_id",
+                "source_digests",
+                "source",
+                "hypothesis_sha256",
+                "reason",
+                "run_id",
+                "pending",
+                "request_count",
+                "evidence_refs",
+                "step_count",
+                "kind",
+            }
             if (
-                set(record)
-                != {
-                    "action_id",
-                    "source_digests",
-                    "source",
-                    "hypothesis_sha256",
-                    "reason",
-                    "run_id",
-                    "pending",
-                    "request_count",
-                    "evidence_refs",
-                    "step_count",
-                    "kind",
-                }
+                set(record) != required_fields
+                and set(record)
+                != required_fields | {"request_budget", "request_count_at_stop"}
                 or type(record["source_digests"]) is not list
                 or not minimum_sources <= len(record["source_digests"]) <= 3
                 or len(set(record["source_digests"])) != len(record["source_digests"])
@@ -592,6 +593,18 @@ def load_multifamily_case(state, snapshot, case_id):
                     or record["step_count"] != 0
                 ):
                     raise ValueError("invalid_single_session_verification")
+                if record["reason"] == "request_budget_exhausted":
+                    budget = record.get("request_budget")
+                    count_at_stop = record.get("request_count_at_stop")
+                    if (
+                        type(budget) is not int
+                        or not 1 <= budget <= MAX_REQUESTS
+                        or type(count_at_stop) is not int
+                        or not 0 <= count_at_stop <= budget
+                        or budget - count_at_stop >= 3
+                    ):
+                        raise ValueError("invalid_single_session_budget_stop")
+                    single_session_budget_stops.add(record["action_id"])
                 if record["reason"] != "verification_authority_required":
                     deferred[record["action_id"]] = record["reason"]
                 accepted[record["action_id"]] = (
@@ -815,7 +828,30 @@ def load_multifamily_case(state, snapshot, case_id):
         or len({f["finding_id"] for f in findings}) != len(findings)
     ):
         raise ValueError("multifamily_findings_changed")
-    if count > intent.spec.request_budget or state["metrics"] != {
+    aggregate_request_budget = 0
+    current_segment_budget_found = False
+    for index, segment_run_id in enumerate(discovery["segments"]):
+        try:
+            segment_state = snapshot.json(segment_run_id, "case.json").get("state", {})
+        except FileNotFoundError:
+            if index != len(discovery["segments"]) - 1:
+                raise
+            current_segment_budget_found = False
+            continue
+        segment_budget = (
+            segment_state.get("context", {}).get("spec", {}).get("request_budget")
+            if type(segment_state.get("context")) is dict
+            else None
+        )
+        if type(segment_budget) is not int or not 1 <= segment_budget <= MAX_REQUESTS:
+            raise ValueError("invalid_multifamily_segment_budget")
+        aggregate_request_budget += segment_budget
+        if index == len(discovery["segments"]) - 1:
+            current_segment_budget_found = True
+    if not current_segment_budget_found:
+        aggregate_request_budget += intent.spec.request_budget
+    aggregate_request_budget = min(MAX_REQUESTS, aggregate_request_budget)
+    if count > aggregate_request_budget or state["metrics"] != {
         **discovery["metrics"],
         "request_count": count,
     }:
@@ -847,6 +883,19 @@ def load_multifamily_case(state, snapshot, case_id):
         plan = record.get("budget_plan") if record else None
         valid_plan = False
         if record is not None and plan is not None:
+            if plan.get("kind") == "case_segment":
+                budget = plan.get("request_budget")
+                count_at_stop = plan.get("request_count_at_stop")
+                valid_plan = (
+                    set(plan) == {"kind", "request_budget", "request_count_at_stop"}
+                    and type(budget) is int
+                    and 1 <= budget <= MAX_REQUESTS
+                    and type(count_at_stop) is int
+                    and count_at_stop == budget
+                )
+                if not valid_plan or reason != "request_budget_exhausted":
+                    raise ValueError("unproven_verification_budget_stop")
+                continue
             from beeagent_module.integrations.beescan.dast_budget import (
                 traversal_budget_plan,
             )
@@ -866,6 +915,10 @@ def load_multifamily_case(state, snapshot, case_id):
             remaining_budget = (
                 plan.get("remaining_budget") if type(plan) is dict else None
             )
+            request_budget = plan.get("request_budget") if type(plan) is dict else None
+            count_at_stop = (
+                plan.get("request_count_at_stop") if type(plan) is dict else None
+            )
             if (
                 action.get("profile")
                 not in {
@@ -874,7 +927,10 @@ def load_multifamily_case(state, snapshot, case_id):
                 }
                 or type(approval_budget) is not int
                 or type(remaining_budget) is not int
-                or remaining_budget != intent.spec.request_budget - count
+                or type(request_budget) is not int
+                or not 1 <= request_budget <= MAX_REQUESTS
+                or type(count_at_stop) is not int
+                or count_at_stop != request_budget - remaining_budget
             ):
                 raise ValueError("unproven_verification_budget_stop")
             calculated = traversal_budget_plan(
@@ -890,6 +946,8 @@ def load_multifamily_case(state, snapshot, case_id):
                     **calculated,
                     "approval_budget": approval_budget,
                     "remaining_budget": remaining_budget,
+                    "request_budget": request_budget,
+                    "request_count_at_stop": count_at_stop,
                 }
                 and not calculated["sufficient"]
             )
@@ -899,11 +957,16 @@ def load_multifamily_case(state, snapshot, case_id):
             item["action_id"] == action_id and item.get("kind") == "single_session"
             for item in state["access"]
         )
+        single_session_stop_proven = (
+            action_id in single_session_budget_stops
+            or single_session
+            and aggregate_request_budget - count < 3
+        )
         if (
             reason == "request_budget_exhausted"
-            and count < intent.spec.request_budget
+            and count < aggregate_request_budget
             and not valid_plan
-            and not (single_session and intent.spec.request_budget - count < 3)
+            and not single_session_stop_proven
             or reason == "step_budget_exhausted"
             and executed_steps < marker["execution_context"]["step_budget"]
             or reason == "time_budget_exhausted"
@@ -937,7 +1000,9 @@ def load_multifamily_case(state, snapshot, case_id):
         else "CANDIDATE"
         if findings
         else "NO_MATCH"
-        if outcomes and all(item.status == "NO_MATCH" for item in outcomes)
+        if outcomes
+        and all(item.status == "NO_MATCH" for item in outcomes)
+        and discovery["terminal"]
         else "PARTIAL"
     )
     expected_coverage = json.loads(json.dumps(verification_coverage_data(outcomes)))

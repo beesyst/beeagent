@@ -485,6 +485,13 @@ def discovery_dast(general, monkeypatch):
     transport = deepcopy(harness.config["approval"]["transport"])
     transport["origin"] = state["target"]
     transport["time_budget_seconds"] = 60
+    monkeypatch.setattr(
+        "beeagent_module.integrations.beescan.http_runner.resolve_addresses",
+        lambda _target, *, on_resolution=None: (
+            on_resolution(0, "ok") if on_resolution else None,
+            (transport["connected_ip"],),
+        )[1],
+    )
     state["dast"] = {
         "enabled": True,
         "approval": {
@@ -1203,22 +1210,40 @@ def test_multifamily_protected_web_review_and_export(
     assert view["status"] == expected_status, view
     assert view["evidence_authenticated"], view
     if access_mode.startswith("failure_"):
-        (finding,) = view["findings"]
-        assert view["coverage"]["information_disclosure"][0]["finding_ids"] == [
-            finding["finding_id"]
-        ]
-        assert not view["coverage"]["access_control"][-1]["finding_ids"]
-        assert not view["coverage"]["path_traversal"] and not active
-        assert not view["complete"]
-    elif traversal_deferred:
         assert sorted(
             item["finding_id"].split("-", 1)[0] for item in view["findings"]
         ) == ["acf", "df"]
-        assert not active and not view["complete"]
-        assert view["request_count_exact"] and view["request_count"] == 20
-        assert view["coverage_summary"]["path_traversal"]["reason"] == (
-            "request_budget_exhausted"
+        finding = next(
+            item for item in view["findings"] if item["finding_id"].startswith("df-")
         )
+        assert view["coverage"]["information_disclosure"][0]["finding_ids"] == [
+            finding["finding_id"]
+        ]
+        access_finding = next(
+            item for item in view["findings"] if item["finding_id"].startswith("acf-")
+        )
+        assert view["coverage"]["access_control"][-1]["finding_ids"] == [
+            access_finding["finding_id"]
+        ]
+        assert not view["coverage"]["path_traversal"] and not active
+        assert not view["complete"]
+    elif traversal_deferred:
+        expected_findings = (
+            ["acf", "df"]
+            if access_mode == "new_source_after_candidate"
+            else ["acf", "dast", "df"]
+        )
+        assert (
+            sorted(item["finding_id"].split("-", 1)[0] for item in view["findings"])
+            == expected_findings
+        )
+        assert len(active) == (0 if access_mode == "new_source_after_candidate" else 1)
+        assert not view["complete"] and view["request_count_exact"]
+        assert view["request_count"] == (19 if access_mode == "new_source" else 20)
+        if access_mode != "new_source":
+            assert view["coverage_summary"]["path_traversal"]["reason"] == (
+                "request_budget_exhausted"
+            )
     else:
         assert len(view["findings"]) == (2 if access_mode == "fixed" else 3)
         assert len(active) == 1
@@ -1239,11 +1264,15 @@ def test_multifamily_protected_web_review_and_export(
         assert view["coverage"]["access_control"][-1]["evidence_refs"]
     saved, snapshot = load_case(storage, case_id)
     if traversal_deferred:
-        (assessment,) = saved["assessments"]
-        assert assessment["deferred"] == "request_budget_exhausted"
-        assert assessment["status"] == "PARTIAL"
-        assert assessment["run_id"] is None and not assessment["pending"]
-        assert assessment["request_count"] == 0
+        if access_mode != "new_source":
+            assessment = saved["assessments"][-1]
+            assert assessment["deferred"] == "request_budget_exhausted"
+            assert assessment["status"] == "PARTIAL"
+            assert assessment["run_id"] is None and not assessment["pending"]
+            assert assessment["request_count"] == 0
+        if access_mode != "new_source_after_candidate":
+            assert saved["assessments"][0]["status"] == "CANDIDATE"
+            assert saved["assessments"][0]["request_count"] == 1
     if access_mode in {"new_source", "new_source_after_candidate"}:
         assert len(saved["access"]) == 2
         assert [r["source"]["relative_url"] for r in saved["access"]] == ["/", "/later"]
@@ -1259,8 +1288,23 @@ def test_multifamily_protected_web_review_and_export(
             },
             "beescan_resume",
         )
-        assert resumed.json()["ok"] and resumed.json()["data"]["reused"]
-        assert len(calls) == before_resume
+        assert resumed.json()["ok"], resumed.text
+        resumed_run_id = resumed.json()["data"]["run_id"]
+        assert resumed.json()["data"]["case_id"] == case_id
+        assert resumed_run_id != view["run_id"]
+        assert resumed.json()["data"]["status"] == "QUEUED"
+        service.executor.submit(lambda: None).result(timeout=30)
+        resumed_view = service.inspect(
+            case_id, {"user_id": "alice", "role": "operator"}
+        )
+        assert resumed_view["case_id"] == case_id
+        assert resumed_view["request_count_exact"]
+        assert resumed_view["request_count"] <= 40
+        assert resumed_view["status"] in {"CANDIDATE", "PARTIAL"}
+        resumed_case, _ = load_case(storage, case_id)
+        assert len(resumed_case["discovery"]["segments"]) > len(
+            saved["discovery"]["segments"]
+        )
         assert (
             sum(
                 len(snapshot.json(item["run_id"], "case.json")["state"]["comparisons"])
@@ -1271,11 +1315,13 @@ def test_multifamily_protected_web_review_and_export(
     if access_mode.startswith("failure_"):
         assert saved["assessments"] == []
         child = snapshot.json(saved["access"][0]["run_id"], "case.json")["state"]
-        (comparison,) = child["comparisons"]
-        evidence = snapshot.json(child["case_id"], comparison)["execution"]
-        assert evidence["request_count"] == len(evidence["evidence"]) == 6
+        assert len(child["comparisons"]) == 2
+        evidence = snapshot.json(child["case_id"], child["comparisons"][0])["execution"]
+        failed = snapshot.json(child["case_id"], child["comparisons"][1])["execution"]
+        assert evidence["request_count"] == len(evidence["evidence"]) == 8
+        assert failed["request_count"] == 0 and not failed["evidence"]
         assert child["discovery_request_count"] == 2
-        assert child["metrics"]["request_count"] == 8
+        assert child["metrics"]["request_count"] == 10
         assert saved["metrics"]["request_count"] == len(calls) == 12
         assert saved["metrics"]["request_count_exact"]
         assert child["status"] == expected_status

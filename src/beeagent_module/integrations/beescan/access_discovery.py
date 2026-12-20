@@ -16,6 +16,7 @@ from beescan.domain.access_control import (
 )
 from beescan.domain.access_discovery import (
     AccessHypothesis,
+    AuthorMappingDiagnostic,
     DiscoveredObject,
     discovery_result,
     select_hypothesis,
@@ -297,15 +298,18 @@ class HTMLObservations(HTMLParser):
         self._table_row = None
         self._table_cell = None
         self._anchor = None
+        self.anchor_links = []
         self.authenticated_session_cues = []
         self.paragraphs = []
         self._paragraph = None
+        self._paragraph_links = []
         self._paragraph_size = 0
         self.headings = []
         self._heading = None
         self._heading_tag = None
         self._heading_size = 0
         self.containers = []
+        self.author_blocks = []
         self._container_stack = []
 
     def handle_starttag(self, tag, attrs):
@@ -320,6 +324,7 @@ class HTMLObservations(HTMLParser):
             self._table_id = self._table_counter
         elif tag == "p" and self._paragraph is None and len(self.paragraphs) < 64:
             self._paragraph = []
+            self._paragraph_links = []
             self._paragraph_size = 0
         elif (
             tag in {"h1", "h2", "h3", "h4", "h5", "h6"}
@@ -333,7 +338,15 @@ class HTMLObservations(HTMLParser):
             tag in {"div", "main", "section", "article", "aside"}
             and len(self._container_stack) < 16
         ):
-            self._container_stack.append([tag, [], set(), False])
+            self._container_stack.append([tag, [], set(), False, [], False])
+        elif (
+            tag == "span"
+            and values.get("id") == "blog-author"
+            and len(self._container_stack) < 16
+        ):
+            self._container_stack.append(
+                ["span#blog-author", [], set(), False, [], False]
+            )
         elif tag == "tr":
             self._table_row = []
             self._table_row_id = self._table_id
@@ -458,12 +471,20 @@ class HTMLObservations(HTMLParser):
             self._anchor[1].append(data)
 
     def handle_endtag(self, tag):
-        if tag in {"div", "main", "section", "article", "aside"}:
+        if tag in {"div", "main", "section", "article", "aside", "span"}:
             for index in range(len(self._container_stack) - 1, -1, -1):
-                if self._container_stack[index][0] == tag:
-                    container_tag, parts, owner_ids, owner_ambiguous = (
-                        self._container_stack.pop(index)
-                    )
+                if self._container_stack[index][0] == tag or (
+                    tag == "span"
+                    and self._container_stack[index][0] == "span#blog-author"
+                ):
+                    (
+                        container_tag,
+                        parts,
+                        owner_ids,
+                        owner_ambiguous,
+                        links,
+                        child_author_block,
+                    ) = self._container_stack.pop(index)
                     text = " ".join("".join(parts).split())
                     usernames = tuple(
                         match.group(1)
@@ -502,10 +523,32 @@ class HTMLObservations(HTMLParser):
                                 owner_ambiguous,
                             )
                         )
+                    author_cue = container_tag == "span#blog-author" or bool(
+                        re.search(r"\b(?:author|by)\s*:?", text, re.IGNORECASE)
+                    )
+                    if (
+                        container_tag
+                        in {"article", "div", "section", "span#blog-author"}
+                        and not child_author_block
+                        and len(self.author_blocks) < 64
+                    ):
+                        self.author_blocks.append((container_tag, text, tuple(links)))
+                    if author_cue and links:
+                        for parent in self._container_stack:
+                            if parent[0] in {"article", "div", "section"}:
+                                parent[5] = True
                     break
         if tag == "p" and self._paragraph is not None:
-            self.paragraphs.append(" ".join("".join(self._paragraph).split()))
+            text = " ".join("".join(self._paragraph).split())
+            self.paragraphs.append(text)
+            author_cue = bool(re.search(r"\b(?:author|by)\s*:?", text, re.IGNORECASE))
+            if author_cue and self._paragraph_links and len(self.author_blocks) < 64:
+                self.author_blocks.append(("p", text, tuple(self._paragraph_links)))
+                for parent in self._container_stack:
+                    if parent[0] in {"article", "div", "section"}:
+                        parent[5] = True
             self._paragraph = None
+            self._paragraph_links = []
             self._paragraph_size = 0
         elif tag == self._heading_tag and self._heading is not None:
             self.headings.append((tag, " ".join("".join(self._heading).split())))
@@ -515,9 +558,7 @@ class HTMLObservations(HTMLParser):
         elif tag in {"th", "td"} and self._table_cell is not None:
             cell_tag, parts = self._table_cell
             if self._table_row is not None:
-                self._table_row.append(
-                    (cell_tag, " ".join("".join(parts).split()))
-                )
+                self._table_row.append((cell_tag, " ".join("".join(parts).split())))
             self._table_cell = None
         elif tag == "tr" and self._table_row is not None:
             if len(self.table_rows) < 64:
@@ -528,6 +569,16 @@ class HTMLObservations(HTMLParser):
         elif tag == "a" and self._anchor is not None:
             href, parts = self._anchor
             label = " ".join("".join(parts).split()).lower()
+            if len(self.anchor_links) < 128:
+                self.anchor_links.append((href, label))
+            for container in self._container_stack:
+                if (
+                    container[0] in {"article", "div", "section", "span#blog-author"}
+                    and len(container[4]) < 16
+                ):
+                    container[4].append((href, label))
+            if self._paragraph is not None and len(self._paragraph_links) < 16:
+                self._paragraph_links.append((href, label))
             route = urlsplit(href).path.lower().rstrip("/").rsplit("/", 1)[-1]
             if (
                 route in {"logout", "log-out", "signout", "sign-out"}
@@ -688,8 +739,27 @@ LOGIN_FORM_PARSE_RESULTS = frozenset(
 )
 
 
-def observe(body, media, origin, path, principal, *, diagnostic=None):
+def observe(
+    body,
+    media,
+    origin,
+    path,
+    principal,
+    *,
+    diagnostic=None,
+    expected_owner_id=None,
+    expected_object_id=None,
+):
     links, objects, identity = [], [], None
+    author_mappings = []
+    unresolved_author_cue = False
+    ambiguous_author_mapping = False
+    author_structural_ambiguity = False
+    author_candidate_name_count = 0
+    author_matching_anchor_count = 0
+    author_cue_present = False
+    author_url_validation = "not_checked"
+    author_identifier_validation = "not_checked"
     marker_sources = set()
     expected_principal_matches = False
     logout_cue_present = False
@@ -703,6 +773,7 @@ def observe(body, media, origin, path, principal, *, diagnostic=None):
     paragraph_private_fields = set()
     heading_private_fields = set()
     table_private_fields = set()
+    observations = None
     if media in {"text/html", "application/xhtml+xml"}:
         parser = GetLinks()
         parser.feed(body)
@@ -883,12 +954,31 @@ def observe(body, media, origin, path, principal, *, diagnostic=None):
                 query_pairs = []
             if len(query_pairs) == 1:
                 parameter, object_id = query_pairs[0]
+                object_link_observed = any(
+                    safe_link(origin, path, href) == path for href in parser.links
+                )
+                displayed_identities = {
+                    *paragraph_accounts,
+                    *heading_accounts,
+                    *username_rows,
+                }
+                expected_owner_bound = (
+                    type(expected_owner_id) is str
+                    and type(expected_object_id) is str
+                    and expected_object_id == object_id
+                    and displayed_identities == {expected_owner_id}
+                )
                 if (
-                    parameter.lower() in {"id", "user_id", "account_id"}
+                    parameter.casefold() in {"id", "user_id", "account_id", "userid"}
                     and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", object_id)
                     and parsed_path.query == urlencode([(parameter, object_id)])
-                    and object_id
-                    in {*paragraph_accounts, *heading_accounts, *username_rows}
+                    and len(displayed_identities) == 1
+                    and (
+                        object_id in displayed_identities
+                        or object_link_observed
+                        and displayed_identities == {principal["account_id"]}
+                        or expected_owner_bound
+                    )
                 ):
                     objects.append(
                         {
@@ -896,7 +986,7 @@ def observe(body, media, origin, path, principal, *, diagnostic=None):
                             "object_key": parameter,
                             "object_selector": "query[" + parameter + "]",
                             "id": object_id,
-                            "owner": object_id,
+                            "owner": next(iter(displayed_identities)),
                             "owner_selector": (
                                 "table[th=username]"
                                 if username_rows
@@ -916,6 +1006,158 @@ def observe(body, media, origin, path, principal, *, diagnostic=None):
                             "type": "account",
                         }
                     )
+        author_cue_present = any(
+            re.search(r"\b(?:author|by)\s*:?", value, re.IGNORECASE)
+            for value in observations.paragraphs
+        )
+        for container_tag, article_text, article_links in observations.author_blocks:
+            structural_blog_author = container_tag == "span#blog-author"
+            author_cue_present = (
+                author_cue_present
+                or structural_blog_author
+                or bool(re.search(r"\b(?:author|by)\s*:?", article_text, re.IGNORECASE))
+            )
+            author_names = [
+                match.group(1)
+                for match in re.finditer(
+                    r"\b(?:author|by)\s*:?\s*([A-Za-z0-9_.-]{1,128})",
+                    article_text,
+                    re.IGNORECASE,
+                )
+            ]
+            author_candidate_name_count = min(
+                64, author_candidate_name_count + len(author_names)
+            )
+            if structural_blog_author:
+                anchor_names = [
+                    label
+                    for _, label in article_links
+                    if re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", label)
+                ]
+                author_matching_anchor_count = min(
+                    64, author_matching_anchor_count + len(article_links)
+                )
+                if len(article_links) != 1:
+                    author_structural_ambiguity |= len(article_links) > 1
+                    unresolved_author_cue = True
+                    continue
+                if len(anchor_names) != 1 or (
+                    author_names
+                    and {name.casefold() for name in author_names}
+                    != {anchor_names[0].casefold()}
+                ):
+                    if len(anchor_names) == 1:
+                        author_matching_anchor_count = max(
+                            0, author_matching_anchor_count - len(article_links)
+                        )
+                    unresolved_author_cue = True
+                    continue
+                if not author_names:
+                    author_candidate_name_count = min(
+                        64, author_candidate_name_count + 1
+                    )
+                author_names = anchor_names
+            if not author_names:
+                continue
+            if len(set(value.casefold() for value in author_names)) != 1:
+                author_structural_ambiguity = True
+                unresolved_author_cue = True
+                continue
+            author_name = author_names[0]
+            matching_links = [
+                (href, label)
+                for href, label in article_links
+                if label.casefold() == author_name.casefold()
+            ]
+            if not structural_blog_author:
+                author_matching_anchor_count = min(
+                    64, author_matching_anchor_count + len(matching_links)
+                )
+            if len(matching_links) != 1:
+                if len(matching_links) > 1:
+                    author_structural_ambiguity = True
+                unresolved_author_cue = True
+                continue
+            href, label = matching_links[0]
+            locator = safe_link(origin, path, href)
+            if locator is None:
+                author_url_validation = "invalid"
+                unresolved_author_cue = True
+                continue
+            if author_url_validation != "invalid":
+                author_url_validation = "valid"
+            parsed = urlsplit(locator)
+            try:
+                pairs = parse_qsl(
+                    parsed.query,
+                    strict_parsing=True,
+                    keep_blank_values=True,
+                )
+            except ValueError:
+                pairs = []
+            valid_identifier = False
+            if len(pairs) == 1:
+                if structural_blog_author:
+                    valid_identifier = (
+                        parsed.path == "/blogs"
+                        and pairs[0][0] == "userId"
+                        and re.fullmatch(
+                            r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}",
+                            pairs[0][1],
+                        )
+                        is not None
+                    )
+                else:
+                    valid_identifier = (
+                        pairs[0][0].casefold()
+                        in {value.casefold() for value in IDENTIFIERS}
+                        and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", pairs[0][1])
+                        is not None
+                    )
+            if (
+                len(pairs) != 1
+                or not valid_identifier
+                or parsed.query != urlencode(pairs)
+            ):
+                author_identifier_validation = "invalid"
+                unresolved_author_cue = True
+                continue
+            if author_identifier_validation != "invalid":
+                author_identifier_validation = "valid"
+            author_mappings.append(
+                {
+                    "url": locator,
+                    "object_key": pairs[0][0],
+                    "object_selector": f"{container_tag}[author_link]",
+                    "id": pairs[0][1],
+                    "owner": label,
+                    "owner_selector": f"{container_tag}[author_link]",
+                    "fields": (),
+                    "visibility": "unspecified",
+                    "type": "account_identity",
+                    "relation_kind": "author_identity",
+                }
+            )
+        identity_values_by_name = {}
+        names_by_identity_value = {}
+        for item in author_mappings:
+            identity_values_by_name.setdefault(item["owner"].casefold(), set()).add(
+                item["id"]
+            )
+            names_by_identity_value.setdefault(item["id"], set()).add(
+                item["owner"].casefold()
+            )
+        for item in author_mappings:
+            item["relation_status"] = (
+                "ambiguous"
+                if len(identity_values_by_name[item["owner"].casefold()]) != 1
+                or len(names_by_identity_value[item["id"]]) != 1
+                else "observed"
+            )
+            ambiguous_author_mapping = (
+                ambiguous_author_mapping or item["relation_status"] == "ambiguous"
+            )
+            objects.append(item)
         identity_markers = [
             (item[0], item[1], "data-beescan-principal-id")
             for item in observations.identities
@@ -948,6 +1190,45 @@ def observe(body, media, origin, path, principal, *, diagnostic=None):
                 principal["account_id"],
             )
             expected_principal_matches = True
+        if identity is not None and identity[3] == principal["account_id"]:
+            for href, label in observations.anchor_links:
+                if label not in {"my account", "my profile"}:
+                    continue
+                locator = safe_link(origin, path, href)
+                if locator is None or locator == path:
+                    continue
+                parsed = urlsplit(locator)
+                try:
+                    pairs = parse_qsl(
+                        parsed.query,
+                        strict_parsing=True,
+                        keep_blank_values=True,
+                    )
+                except ValueError:
+                    continue
+                if (
+                    len(pairs) != 1
+                    or pairs[0][0].casefold()
+                    not in {"id", "user_id", "account_id", "userid"}
+                    or not re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", pairs[0][1])
+                    or parsed.query != urlencode(pairs)
+                ):
+                    continue
+                objects.append(
+                    {
+                        "url": locator,
+                        "object_key": pairs[0][0],
+                        "object_selector": "query[" + pairs[0][0] + "]",
+                        "id": pairs[0][1],
+                        "owner": principal["account_id"],
+                        "owner_selector": identity[1],
+                        "fields": (),
+                        "visibility": "unspecified",
+                        "type": "account_identity",
+                        "relation_kind": "owned_account_link",
+                        "relation_status": "observed",
+                    }
+                )
         for (
             object_id,
             owner,
@@ -1263,6 +1544,33 @@ def observe(body, media, origin, path, principal, *, diagnostic=None):
                     )
 
         walk(data)
+    if observations is not None:
+        priority_links = []
+        secondary_links = []
+        for href, label in observations.anchor_links:
+            locator = safe_link(origin, path, href)
+            if locator is None:
+                continue
+            route = " ".join(urlsplit(locator).path.lower().split("/"))
+            if re.search(
+                r"(?i)\b(?:accounts?|profiles?|identit(?:y|ies)|users?|authors?)\b",
+                label + " " + route,
+            ):
+                priority_links.append(locator)
+            elif re.search(r"(?i)\b(?:related|resource|source|reference)\b", label):
+                secondary_links.append(locator)
+        priority_links.extend(
+            item["url"]
+            for item in author_mappings
+            if item.get("relation_status") == "observed"
+        )
+        prioritized = []
+        seen_links = set()
+        for href in (*priority_links, *secondary_links, *links):
+            if href not in seen_links:
+                seen_links.add(href)
+                prioritized.append(href)
+        links = prioritized
     if diagnostic is not None:
         if type(diagnostic) is not dict:
             raise TypeError("invalid_observation_diagnostic")
@@ -1298,7 +1606,7 @@ def observe(body, media, origin, path, principal, *, diagnostic=None):
         account_query = [
             (name, value)
             for name, value in request_query
-            if name.lower() in {"id", "user_id", "account_id"}
+            if name.casefold() in {"id", "user_id", "account_id", "userid"}
         ]
         request_owner_matches = request_query_valid and (
             not account_query
@@ -1307,6 +1615,21 @@ def observe(body, media, origin, path, principal, *, diagnostic=None):
             and account_query[0][1] == principal["account_id"]
             and request_path.query == urlencode(account_query)
         )
+        query_bound_owned_object = (
+            request_query_valid
+            and len(request_query) == 1
+            and len(account_query) == 1
+            and request_path.query == urlencode(account_query)
+            and expected_principal_matches
+            and any(
+                str(item.get("id")) == account_query[0][1]
+                and item.get("owner") == principal["account_id"]
+                and item.get("visibility") == "private"
+                and bool(item.get("fields"))
+                for item in objects
+            )
+        )
+        request_owner_matches = request_owner_matches or query_bound_owned_object
         private_data_exposure_confirmed = bool(
             request_owner_matches
             and (
@@ -1323,9 +1646,22 @@ def observe(body, media, origin, path, principal, *, diagnostic=None):
                 )
             )
         )
-        # Compatibility field now reflects owner-confirmed exposure, not mere
-        # presence of private-looking text.
         private_data_observed = private_data_exposure_confirmed
+        author_structure = None
+        if media in {"text/html", "application/xhtml+xml"}:
+            author_diagnostic = AuthorMappingDiagnostic(
+                cue_present=author_cue_present,
+                candidate_name_count=author_candidate_name_count,
+                matching_anchor_count=author_matching_anchor_count,
+                url_validation=author_url_validation,
+                identifier_validation=author_identifier_validation,
+                ambiguity=author_structural_ambiguity
+                or (ambiguous_author_mapping and bool(author_mappings)),
+            )
+            author_structure = {
+                **asdict(author_diagnostic),
+                "reason_code": author_diagnostic.reason_code,
+            }
         diagnostic.update(
             identity_observed=identity is not None,
             identity_matches_principal=(
@@ -1376,6 +1712,15 @@ def observe(body, media, origin, path, principal, *, diagnostic=None):
                 if not owned_private_object_count
                 else None
             ),
+            author_link_count=min(len(author_mappings), 16),
+            author_mapping_diagnostic=author_structure,
+            author_link_status=(
+                "ambiguous"
+                if ambiguous_author_mapping
+                else "observed"
+                if author_mappings and not unresolved_author_cue
+                else "unconfirmed"
+            ),
         )
     return (
         identity,
@@ -1406,7 +1751,6 @@ def execute_discovery(
         run_detection_provider,
     )
     from beeagent_module.integrations.beescan.egress import ManagedEgress
-    from beeagent_module.integrations.beescan.http_runner import verify_resolution
     from beeagent_module.integrations.beescan.review_source import AssessmentSnapshot
     from beeagent_module.integrations.beescan.web import _key
 
@@ -1499,7 +1843,7 @@ def execute_discovery(
             raise PermissionError("discovery_authority_changed")
         if time.monotonic() >= deadline:
             raise TimeoutError("discovery_deadline")
-        verify_resolution(transport)
+        invocation.verify(resolve=True)
 
     def progress():
         _persist(

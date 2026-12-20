@@ -8,7 +8,7 @@ from copy import deepcopy
 from dataclasses import asdict
 from datetime import UTC, datetime
 from html.parser import HTMLParser
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from beeagent_module.integrations.beescan.case_state import digest, save_case
 from beeagent_module.integrations.beescan.detection import _persist
@@ -74,7 +74,6 @@ def _field(body, selector):
 
 
 def _observed_api_key(body, media):
-    """Return one narrowly observed PortSwigger API key, without retaining HTML."""
     if media in {"text/html", "application/xhtml+xml"} and type(body) is str:
 
         class PrivateFieldValues(HTMLParser):
@@ -551,7 +550,6 @@ def execute_single_session_access(
         run_detection_provider,
     )
     from beeagent_module.integrations.beescan.egress import ManagedEgress
-    from beeagent_module.integrations.beescan.http_runner import verify_resolution
     from beeagent_module.integrations.beescan.review_source import AssessmentSnapshot
 
     profile, values = select_profile(
@@ -575,14 +573,82 @@ def execute_single_session_access(
         bindings["own"],
         bindings["foreign"],
     )
+
+    def author_identity_binding_valid():
+        if foreign_binding.get("correlation_kind") != "article_author_identity":
+            return True
+        from beeagent_module.integrations.beescan.access_discovery import safe_link
+
+        source_path = foreign_binding.get("source_path")
+        source_link = foreign_binding.get("observed_link_url")
+        object_id = foreign_binding.get("object_id")
+        parameter = foreign_binding.get("observed_identifier_parameter")
+        owner_id = foreign_binding.get("owner_id")
+        try:
+            endpoint = own_binding.get("endpoint")
+            own_parameter = own_binding.get("parameter")
+            if (
+                type(endpoint) is not str
+                or not endpoint.startswith("/")
+                or type(own_parameter) is not str
+                or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", own_parameter) is None
+                or type(object_id) is not str
+                or re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", object_id) is None
+            ):
+                return False
+            source_locator = safe_link(
+                transport.origin,
+                source_path,
+                source_link,
+            )
+            if type(source_locator) is not str:
+                return False
+            source_pairs = parse_qsl(
+                urlsplit(source_locator).query,
+                strict_parsing=True,
+                keep_blank_values=True,
+            )
+            candidate_url = foreign_binding["relative_url"]
+            candidate_pairs = parse_qsl(
+                urlsplit(candidate_url).query,
+                strict_parsing=True,
+                keep_blank_values=True,
+            )
+        except KeyError, TypeError, ValueError:
+            return False
+        expected_candidate_url = (
+            endpoint + "?" + urlencode([(own_parameter, object_id)])
+        )
+        return bool(
+            source_locator == source_link
+            and len(source_pairs) == 1
+            and source_pairs[0][0] == parameter
+            and source_pairs[0][1] == object_id
+            and len(candidate_pairs) == 1
+            and candidate_pairs[0][0] == own_parameter
+            and candidate_pairs[0][1] == object_id
+            and urlsplit(candidate_url).path == endpoint
+            and candidate_url == expected_candidate_url
+            and foreign_binding.get("endpoint") == endpoint
+            and foreign_binding.get("parameter") == own_parameter
+            and foreign_binding.get("object_type") == "account"
+            and own_binding.get("object_type") == "account"
+            and owner_id != profile["principal_id"]
+            and type(owner_id) is str
+            and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", owner_id) is not None
+        )
+
     mismatches = [
         name
         for name, valid in (
             ("action_id", hypothesis.identity == action_id),
             ("binding_type", all(type(item) is dict for item in bindings.values())),
-            ("identity_case_id", isinstance(identity_binding["case_id"], str)),
-            ("own_case_id", own_binding["case_id"] == invocation.run_id),
-            ("foreign_case_id", foreign_binding["case_id"] == invocation.run_id),
+            (
+                "identity_case_id",
+                identity_binding["case_id"] == hypothesis.own.case_id,
+            ),
+            ("own_case_id", own_binding["case_id"] == hypothesis.own.case_id),
+            ("foreign_case_id", foreign_binding["case_id"] == hypothesis.own.case_id),
             ("source_ref", own_binding["source_ref"] == hypothesis.own.source_ref),
             (
                 "provenance_ref",
@@ -615,6 +681,7 @@ def execute_single_session_access(
                     for item in bindings.values()
                 ),
             ),
+            ("author_identity_binding", author_identity_binding_valid()),
         )
         if not valid
     ]
@@ -623,7 +690,7 @@ def execute_single_session_access(
         _persist(api, "single_session_binding_diagnostic.json", {"fields": mismatches})
         raise PermissionError("single_session_binding_changed")
     intent = SingleSessionIntent(
-        invocation.case_id,
+        hypothesis.own.case_id,
         transport.target_id,
         transport.scope_id,
         transport.mission_id,
@@ -696,7 +763,7 @@ def execute_single_session_access(
             source = snapshot.json(binding["source_run_id"], "source.json")
             if digest(source) != binding["source_sha256"]:
                 raise PermissionError("single_session_source_changed")
-        verify_resolution(transport)
+        invocation.verify(resolve=True)
 
     try:
         authorize()
@@ -765,6 +832,12 @@ def execute_single_session_access(
                     profile["origin"],
                     path,
                     {"account_id": profile["principal_id"], "role": "operator"},
+                    expected_owner_id=(
+                        binding.get("owner_id") if slot == "foreign" else None
+                    ),
+                    expected_object_id=(
+                        binding.get("object_id") if slot == "foreign" else None
+                    ),
                 )
             complete = capture.get("complete") is True and "skip_reason" not in capture
             denied = (
@@ -1031,7 +1104,6 @@ def execute_administrative_access(
         run_detection_provider,
     )
     from beeagent_module.integrations.beescan.egress import ManagedEgress
-    from beeagent_module.integrations.beescan.http_runner import verify_resolution
     from beeagent_module.integrations.beescan.review_source import AssessmentSnapshot
     from beeagent_module.integrations.beescan.web import _key
 
@@ -1104,7 +1176,7 @@ def execute_administrative_access(
             != profile
         ):
             raise PermissionError("administrative_policy_changed")
-        verify_resolution(transport)
+        invocation.verify(resolve=True)
 
     source_at = datetime.now(UTC)
     evidence.append(
@@ -1565,7 +1637,6 @@ def execute_access(
         run_detection_provider,
     )
     from beeagent_module.integrations.beescan.egress import ManagedEgress
-    from beeagent_module.integrations.beescan.http_runner import verify_resolution
     from beeagent_module.integrations.beescan.review_source import AssessmentSnapshot
     from beeagent_module.integrations.beescan.web import _key
 
@@ -1665,7 +1736,7 @@ def execute_access(
             raise PermissionError("test_principal_authority_changed")
         if time.monotonic() >= deadline:
             raise TimeoutError("comparison_deadline")
-        verify_resolution(transport)
+        invocation.verify(resolve=True)
 
     def persist_progress(status="RUNNING"):
         _persist(

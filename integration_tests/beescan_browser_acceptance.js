@@ -262,7 +262,7 @@ const discoveryTask = process.env.BEEAGENT_LIFECYCLE_HISTORY_ONLY === '1' || pro
     const discoveryResponsePromise = page.waitForResponse(response =>
       response.url().includes('/api/actions/execute') && response.request().method() === 'POST');
     await page.getByRole('textbox', { name: 'Message' }).fill(discoveryTask);
-    await page.getByRole('textbox', { name: 'Message' }).press('Enter');
+    await page.locator('[data-chat-composer] button[type="submit"]').click();
     const discoveryResponse = await discoveryResponsePromise;
     const discoveryEnvelope = await discoveryResponse.json();
     assert(discoveryResponse.ok() && discoveryEnvelope.ok, 'Initial Discovery beescan_send was refused: ' + JSON.stringify({ status: discoveryResponse.status(), code: discoveryEnvelope.error?.code }));
@@ -545,6 +545,7 @@ const discoveryTask = process.env.BEEAGENT_LIFECYCLE_HISTORY_ONLY === '1' || pro
     assert.equal(caseConflictResponse.status(), 409, 'Case conflict HTTP status was not preserved');
     await page.waitForFunction(() => (document.querySelector('[data-chat-notice]')?.textContent || '').includes('Case changed'));
     assert.equal(caseConflictEnvelope.error?.code, 'case_conflict', 'Case conflict code was not preserved');
+    await page.waitForFunction(() => document.querySelectorAll('[data-chat-pending]').length === 0);
     assert(counts(caseA).controls > caseConflictControlsBefore, 'Case conflict did not reconcile controls through a read-only GET');
     assert.equal(await page.getByRole('textbox', { name: 'Message' }).inputValue(), caseConflictDraft, 'Case conflict discarded the draft');
     assert.equal(actionPosts.length, conflictPostsBefore + 2, 'Case conflict caused a blind POST retry');
@@ -712,7 +713,8 @@ const discoveryTask = process.env.BEEAGENT_LIFECYCLE_HISTORY_ONLY === '1' || pro
       const entry = { at: Date.now() - started, runs: current.runs.length, cookie: current.cookie, status: current.status, form: current.login_form, posts: current.posts };
       if (!transitions.length || JSON.stringify({ ...entry, at: 0 }) !== JSON.stringify({ ...transitions.at(-1), at: 0 })) transitions.push(entry);
       if (current.completion_delayed) {
-        assert.equal(current.status, 'PARTIAL', 'Delayed fixture did not expose its terminal Run status');
+        const expectedStatus = process.env.BEEAGENT_LIFECYCLE_HISTORY_ONLY === '1' ? 'PARTIAL' : 'CANDIDATE';
+        assert.equal(current.status, expectedStatus, 'Delayed fixture did not expose the authenticated Run status');
         assert.equal(current.processing, true, 'Terminal Run stopped processing before the ledger save');
         assert.equal(current.presentation_complete, false, 'Presentation completed before the ledger save');
         await page.waitForFunction(() => {
@@ -748,23 +750,28 @@ const discoveryTask = process.env.BEEAGENT_LIFECYCLE_HISTORY_ONLY === '1' || pro
           };
         }
       }
-      if (current.runs.length === 3 && current.cookie && !current.processing && ['PARTIAL', 'CANDIDATE'].includes(current.status)) break;
+      if (current.runs.length === 2 && current.cookie && !current.processing && ['PARTIAL', 'CANDIDATE'].includes(current.status)) break;
       await page.waitForTimeout(200);
     }
     const authenticatedDiscovery = await state();
-    assert.equal(authenticatedDiscovery.runs.length, 3, 'Login did not create its authenticated continuation Run');
+    assert.equal(authenticatedDiscovery.runs.length, 2, 'Login did not create its authenticated continuation Run');
     assert.equal(authenticatedDiscovery.cookie, true, 'Authenticated session was not confirmed');
     const expectedDiscoveryStatus = process.env.BEEAGENT_LIFECYCLE_HISTORY_ONLY === '1' ? 'PARTIAL' : 'CANDIDATE';
     assert.equal(authenticatedDiscovery.status, expectedDiscoveryStatus, 'Authenticated discovery status did not match the initial authorized task');
     assert(delayedCompletionObserved, 'The browser did not observe terminal status while the signed Case ledger save was delayed');
     if (process.env.BEEAGENT_LIFECYCLE_HISTORY_ONLY === '1') {
-      assert.equal(authenticatedDiscovery.runs.length, 3, 'Login did not continue the same Case');
+      assert.equal(authenticatedDiscovery.runs.length, 2, 'Login did not continue the same Case');
       assert.equal(authenticatedDiscovery.posts, baseline.posts + 1, 'Login credentials were posted more than once');
       assert.equal(authenticatedDiscovery.presentation_complete, true, 'Terminal Case projection did not complete after ledger save');
       await page.waitForFunction(() => document.querySelector('[data-canvas-chat-waiting]')?.hidden === true, null, { timeout: 8000 });
-      await page.waitForFunction(task => document.querySelector('[data-chat-messages]')?.innerText.includes('Checked: ' + task), discoveryTask, { timeout: 8000 });
+      await page.waitForFunction(() => {
+        const messages = [...(document.querySelector('[data-chat-messages]')?.children || [])];
+        return messages.some(message => message.innerText.includes('Authentication: confirmed') &&
+          message.innerText.includes('Checked: GET /account'));
+      }, null, { timeout: 8000 });
       assert.equal(await page.locator('[data-canvas-chat-waiting]').evaluate(node => node.hidden), true, 'Terminal Run left the Canvas animation active');
-      assert((await page.locator('[data-chat-messages]').innerText()).includes('Checked: ' + discoveryTask), 'Saved terminal summary is not visible without reload');
+      const terminalSummary = await page.locator('[data-chat-messages]').innerText();
+      assert(terminalSummary.includes('Authentication: confirmed') && terminalSummary.includes('Checked: GET /account'), 'Saved terminal summary is not visible without reload');
       await page.waitForFunction(() => {
         const value = document.querySelector('[data-beeui-chat]')?.getAttribute('data-composer');
         return value && JSON.parse(value).chips.some(chip => chip.id === 'cookie');
@@ -867,8 +874,9 @@ const discoveryTask = process.env.BEEAGENT_LIFECYCLE_HISTORY_ONLY === '1' || pro
       await page.goto(latestUrl.href);
       await page.waitForFunction(id => document.querySelector('[data-canvas-workspace]')?.dataset.workspaceCaseId === id, caseA);
       assert.equal(await page.evaluate(() => document.querySelector('[data-canvas-workspace]')?.dataset.workspaceCaseId), caseA, 'History navigation changed the active Case');
-      assert.equal((await state()).runs.length, 3, 'Reload changed the completed Run history');
-      assert((await page.locator('[data-chat-messages]').innerText()).includes('Checked: ' + discoveryTask), 'Reload lost the terminal summary');
+      assert.equal((await state()).runs.length, 2, 'Reload changed the completed Run history');
+      const reloadedTerminalSummary = await page.locator('[data-chat-messages]').innerText();
+      assert(reloadedTerminalSummary.includes('Authentication: confirmed') && reloadedTerminalSummary.includes('Checked: GET /account'), 'Reload lost the terminal summary');
       const renderedHtml = await page.locator('html').evaluate(node => node.outerHTML);
       for (const secret of ['lab-password', 'sid=controlled', 'controlled-single-session-token']) {
         assert(!renderedHtml.includes(secret), 'A test secret leaked into the rendered HTML');
@@ -896,9 +904,126 @@ const discoveryTask = process.env.BEEAGENT_LIFECYCLE_HISTORY_ONLY === '1' || pro
       return;
     }
     assert.equal(actionPosts.length, discoveryPostsBefore + 8, 'Initial Discovery, controlled revision refusal, two controlled Case refusals, Test Access revision updates, one stale Test Access refusal, and one confirmed Test Access were not each submitted exactly once');
+    const followupTask = discoveryTask;
+    const syncWarmup = 'What is CSRF?';
+    await page.waitForFunction(async () => {
+      const chat = document.querySelector('[data-beeui-chat]');
+      const composer = JSON.parse(chat?.getAttribute('data-composer') || 'null');
+      if (!composer?.args?.case_id || !composer.args.revision) return false;
+      const url = new URL('/api/beescan/status', location.origin);
+      url.searchParams.set('run_id', composer.args.case_id);
+      url.searchParams.set('lang', document.documentElement.lang === 'ru' ? 'ru' : 'en');
+      url.searchParams.set('canvas', 'controls');
+      const response = await fetch(url, { credentials: 'same-origin', cache: 'no-store' });
+      const envelope = await response.json();
+      return response.ok && envelope?.ok === true &&
+        String(envelope.data?.revision) === composer.args.revision;
+    }, null, { timeout: 10000 });
+    await page.waitForFunction(() => {
+      const submit = document.querySelector('[data-beeui-chat] [data-chat-composer] button[type="submit"]');
+      return submit && !submit.disabled;
+    }, null, { timeout: 10000 });
+    let warmupPostObserved = false;
+    let controlsDelayUsed = false;
+    let controlsRevision;
+    let releaseControlsRead;
+    let controlsReadHeld;
+    const controlsHeld = new Promise(resolve => { controlsReadHeld = resolve; });
+    await page.route('**/api/beescan/status?*', async route => {
+      const url = new URL(route.request().url());
+      if (route.request().method() === 'GET' && url.searchParams.get('run_id') === caseA &&
+          url.searchParams.get('canvas') === 'controls' && warmupPostObserved && !controlsDelayUsed) {
+        const response = await route.fetch();
+        const body = await response.text();
+        const envelope = JSON.parse(body);
+        if (!envelope.data?.presentation?.canvas_composer) {
+          await route.fulfill({ response, body });
+          return;
+        }
+        controlsDelayUsed = true;
+        controlsRevision = envelope.data.revision;
+        controlsReadHeld();
+        await new Promise(resolve => { releaseControlsRead = resolve; });
+        await route.fulfill({ response, body });
+        return;
+      }
+      await route.continue();
+    });
+    page.on('request', request => {
+      if (request.url().includes('/api/actions/execute') && request.method() === 'POST') {
+        try {
+          const body = request.postDataJSON();
+          if (body?.action_id === 'beescan_send' && body.payload?.message === syncWarmup) warmupPostObserved = true;
+        } catch (_) {}
+      }
+    });
+    const warmupResponsePromise = page.waitForResponse(response => {
+      if (!response.url().includes('/api/actions/execute') || response.request().method() !== 'POST') return false;
+      try { return response.request().postDataJSON()?.payload?.message === syncWarmup; }
+      catch (_) { return false; }
+    }, { timeout: 15000 });
+    await page.getByRole('textbox', { name: 'Message' }).fill(syncWarmup);
+    await page.getByRole('textbox', { name: 'Message' }).press('Enter');
+    const warmupResponse = await warmupResponsePromise;
+    assert.equal(warmupResponse.status(), 200, 'Read-only controls-sync warm-up was refused');
+    await controlsHeld;
+    assert(controlsDelayUsed, 'The post-submit Controls GET was not delayed');
+    assert(controlsRevision, 'The delayed Controls GET omitted its revision');
     const followupPostsBefore = actionPosts.length;
     const followupMessagesBefore = chatPosts.length;
-    const followupTask = 'This synthetic fixture models horizontal privilege escalation on the user account page. Repeat the assessment whether resource for user 456 can be read under single-session authorization using the authenticated session.';
+    const syncWindow = await page.evaluate(() => {
+      const chat = document.querySelector('[data-beeui-chat]');
+      return {
+        submitDisabled: chat.querySelector('[data-chat-composer] button[type="submit"]')?.disabled,
+      };
+    });
+    assert.deepEqual(syncWindow, { submitDisabled: true }, JSON.stringify(syncWindow));
+    await page.getByRole('textbox', { name: 'Message' }).fill(followupTask);
+    await page.getByRole('textbox', { name: 'Message' }).press('Enter');
+    const blockedFollowup = await page.evaluate(() => ({
+      reason: document.querySelector('[data-chat-notice]')?.dataset.submitBlockReason,
+      noticeRole: document.querySelector('[data-chat-notice]')?.getAttribute('role'),
+      notice: document.querySelector('[data-chat-notice]')?.textContent,
+      draftPreserved: document.querySelector('[data-chat-composer] textarea[name="message"]')?.value.length > 0,
+      submitDisabled: document.querySelector('[data-chat-composer] button[type="submit"]')?.disabled,
+    }));
+    assert.deepEqual(blockedFollowup, {
+      reason: 'controls_syncing',
+      noticeRole: 'alert',
+      notice: 'Case controls are updating. Your draft is preserved; retry after they finish.',
+      draftPreserved: true,
+      submitDisabled: true,
+    }, JSON.stringify(blockedFollowup));
+    assert.equal(actionPosts.length, followupPostsBefore, 'A submit attempted while controls were syncing sent a POST');
+    const controlsResponse = page.waitForResponse(response => {
+      if (!response.url().includes('/api/beescan/status?') || response.request().method() !== 'GET') return false;
+      const url = new URL(response.url());
+      return url.searchParams.get('run_id') === caseA && url.searchParams.get('canvas') === 'controls';
+    }, { timeout: 10000 });
+    releaseControlsRead();
+    await controlsResponse;
+    await page.waitForFunction(async () => {
+      const chat = document.querySelector('[data-beeui-chat]');
+      const composer = JSON.parse(chat?.getAttribute('data-composer') || 'null');
+      const submit = chat?.querySelector('[data-chat-composer] button[type="submit"]');
+      return composer?.args?.revision && submit && !submit.disabled;
+    }, null, { timeout: 10000 }).catch(async () => {
+      const diagnostic = await page.evaluate(() => {
+        const chat = document.querySelector('[data-beeui-chat]');
+        const composer = JSON.parse(chat?.getAttribute('data-composer') || 'null');
+        const submit = chat?.querySelector('[data-chat-composer] button[type="submit"]');
+        const notice = chat?.querySelector('[data-chat-notice]');
+        return {
+          revisionPresent: Boolean(composer?.args?.revision),
+          composerDisabled: composer?.disabled,
+          submitDisabled: submit?.disabled,
+          noticeReason: notice?.dataset.submitBlockReason,
+          syncError: notice?.dataset.canvasSyncError,
+          currentCase: chat?.closest('[data-canvas-workspace]')?.dataset.workspaceCaseId === composer?.args?.case_id,
+        };
+      });
+      throw new Error('Controls did not recover after read: ' + JSON.stringify(diagnostic));
+    });
     const followupUntil = Date.now() + 55000;
     await page.waitForFunction(() => {
       const chat = document.querySelector('[data-beeui-chat]');
@@ -915,6 +1040,10 @@ const discoveryTask = process.env.BEEAGENT_LIFECYCLE_HISTORY_ONLY === '1' || pro
       form?.addEventListener('submit', event => window.__bs22FollowupEvents.push({ kind: 'submit', defaultPrevented: event.defaultPrevented }), true);
     });
     await page.getByRole('textbox', { name: 'Message' }).fill(followupTask);
+    await page.waitForFunction(() => {
+      const submit = document.querySelector('[data-beeui-chat] [data-chat-composer] button[type="submit"]');
+      return submit && !submit.disabled;
+    }, null, { timeout: 10000 });
     const followupResponsePromise = page.waitForResponse(response =>
       response.url().includes('/api/actions/execute') && response.request().method() === 'POST', { timeout: 15000 });
     await page.getByRole('textbox', { name: 'Message' }).press('Enter');
@@ -948,11 +1077,12 @@ const discoveryTask = process.env.BEEAGENT_LIFECYCLE_HISTORY_ONLY === '1' || pro
     assert.equal(followupResponse.status(), 200, 'Follow-up Discovery did not return HTTP 200');
     const followupEnvelope = await followupResponse.json();
     assert(followupEnvelope.ok, 'Follow-up Discovery action was refused');
+    await page.unroute('**/api/beescan/status?*');
     while (Date.now() < followupUntil) {
       const current = await state();
       const entry = { at: Date.now() - started, runs: current.runs.length, cookie: current.cookie, status: current.status, form: current.login_form, posts: current.posts };
       if (!transitions.length || JSON.stringify({ ...entry, at: 0 }) !== JSON.stringify({ ...transitions.at(-1), at: 0 })) transitions.push(entry);
-      if (current.runs.length === 4 && current.cookie && !current.processing && current.status === 'CANDIDATE') { final = current; break; }
+      if (current.runs.length === 3 && current.cookie && !current.processing && current.status === 'CANDIDATE') { final = current; break; }
       await page.waitForTimeout(200);
     }
     assert.equal(actionPosts.length, followupPostsBefore + 1, 'The repeated authorized Discovery task was not submitted exactly once');
@@ -970,7 +1100,7 @@ const discoveryTask = process.env.BEEAGENT_LIFECYCLE_HISTORY_ONLY === '1' || pro
     };
     await page.screenshot({ path: resultPath.replace(/\.json$/, '.authenticated.png'), fullPage: true });
     assert(authenticatedGraph.node_ids.every(id => id.startsWith('entity:')), 'Authenticated Run graph projection was not rendered: ' + JSON.stringify(childGraphSyncFailure));
-    assert.equal(final.runs.length, 4, 'Expected Discovery, linked Login continuation, and explicit same-Case follow-up Runs');
+    assert.equal(final.runs.length, 3, 'Expected Discovery, linked Login continuation, and explicit same-Case follow-up Runs');
     const completedProjectionResponse = await page.request.get(base + '/api/beescan/status?run_id=' + encodeURIComponent(caseA));
     const completedProjection = await completedProjectionResponse.json();
     assert(completedProjectionResponse.ok() && completedProjection.read_only === true, 'Completed Run projection was not readable');
@@ -983,19 +1113,35 @@ const discoveryTask = process.env.BEEAGENT_LIFECYCLE_HISTORY_ONLY === '1' || pro
     await page.waitForFunction(() => {
       const panel = document.querySelector('[data-workspace-panel="overview"]');
       const values = panel && Array.from(panel.querySelectorAll('.datagrid-item')).map(item => item.innerText);
-      return values && values.some(value => /Runs\s*4/i.test(value));
+      return values && values.some(value => /Runs\s*3/i.test(value));
     }, null, { timeout: 12000 });
     const refreshedOverviewResponse = await page.request.get(base + '/api/beescan/status?run_id=' + encodeURIComponent(caseA) + '&lang=en&canvas=overview');
     const refreshedOverviewEnvelope = await refreshedOverviewResponse.json();
     assert(refreshedOverviewResponse.ok() && refreshedOverviewEnvelope.read_only && refreshedOverviewEnvelope.data.case_id === caseA, 'Overview refresh was not a same-Case read');
     const overviewItems = refreshedOverviewEnvelope.data.presentation.canvas_overview.items;
-    assert.equal(overviewItems.find(item => item.label === 'Runs').value, 4, JSON.stringify({ final, overviewItems }));
-    assert.equal(overviewItems.find(item => item.label === 'HTTP requests').value, refreshedOverviewEnvelope.data.summary.request_count);
+    assert.equal(overviewItems.find(item => item.label === 'Runs').value, 3, JSON.stringify({ final, overviewItems }));
+    assert.equal(overviewItems.find(item => item.label === 'Confirmed HTTP requests').value, refreshedOverviewEnvelope.data.summary.request_count_confirmed);
+    assert.equal(overviewItems.find(item => item.label === 'Request count accuracy').value, refreshedOverviewEnvelope.data.summary.request_count_exact ? 'Exact' : 'Partial');
     const refreshedControls = await page.request.get(base + '/api/beescan/status?run_id=' + encodeURIComponent(caseA) + '&lang=en&canvas=controls');
     const refreshedControlsEnvelope = await refreshedControls.json();
     const refreshedAccess = refreshedControlsEnvelope.data.presentation.canvas_composer.menu.items.find(item => item.id === 'access');
     assert(refreshedAccess && refreshedAccess.action.args.case_id === caseA, 'Fresh controls lost same-Case access action');
-    assert.equal(refreshedControlsEnvelope.data.presentation.canvas_composer.hint_state, 'finding_available');
+    assert.equal(
+      refreshedControlsEnvelope.data.presentation.canvas_composer.hint_state,
+      'finding_available',
+      JSON.stringify({
+        context: (refreshedControlsEnvelope.data.presentation.context?.sections || []).map(section => ({
+          id: section.id,
+          items: (section.items || []).map(item => ({ id: item.id, value: item.value })),
+        })),
+        messages: refreshedControlsEnvelope.data.presentation.messages.map(message => ({
+          kind: message.kind,
+          name: message.name,
+          status: message.status,
+          outcome: message.result?.outcome,
+        })),
+      }),
+    );
     assert(!(await page.locator('body').innerText()).includes('Login requires a supported form and an active POST approval for this Case.'), 'Confirmed Login retained stale guidance');
     const postsBeforeResultsRefresh = actionPosts.length;
     await page.getByRole('textbox', { name: 'Message' }).focus();
@@ -1006,7 +1152,7 @@ const discoveryTask = process.env.BEEAGENT_LIFECYCLE_HISTORY_ONLY === '1' || pro
       return panel && !panel.hidden && panel.querySelector('.list-group');
     });
     assert.equal(actionPosts.length, postsBeforeResultsRefresh, 'Opening Results submitted a POST');
-    assert.equal((await state()).runs.length, 4, 'Opening Results changed Run count');
+    assert.equal((await state()).runs.length, 3, 'Opening Results changed Run count');
     const resultsResponse = await page.request.get(base + '/api/beescan/status?run_id=' + encodeURIComponent(caseA) + '&lang=en&canvas=results');
     const resultsEnvelope = await resultsResponse.json();
     assert(resultsResponse.ok() && resultsEnvelope.read_only && resultsEnvelope.data.case_id === caseA, 'Results refresh was not a same-Case read');
@@ -1047,10 +1193,10 @@ const discoveryTask = process.env.BEEAGENT_LIFECYCLE_HISTORY_ONLY === '1' || pro
     if (await graphToolsPanel.evaluate(node => node.hidden)) await page.getByRole('button', { name: 'Graph tools', exact: true }).click();
     const secondaryToggle = page.locator('[data-graph-secondary-toggle]');
     if (graph.edges.some(edge => edge.secondary) && await secondaryToggle.isVisible()) {
-      assert.equal(await secondaryToggle.isChecked(), false, 'Secondary relationships should be hidden by default');
-      await secondaryToggle.check();
-      assert.equal(await secondaryToggle.isChecked(), true, 'Secondary relationship toggle did not enable');
+      assert.equal(await secondaryToggle.isChecked(), true, 'Secondary relationships should be visible by default');
       await secondaryToggle.uncheck();
+      assert.equal(await secondaryToggle.isChecked(), false, 'Secondary relationship toggle did not disable');
+      await secondaryToggle.check();
     }
     await page.waitForFunction(count => document.querySelectorAll('[data-graph-node]').length > count, initialNodes, { timeout: 12000 });
     assert.equal(await emptyCanvasMessagePresent(), false, 'First Run graph projection showed the empty Canvas label');
@@ -1241,6 +1387,7 @@ const discoveryTask = process.env.BEEAGENT_LIFECYCLE_HISTORY_ONLY === '1' || pro
         'Completed Case did not restore its full short history after F5');
     }
     const priorPage = new URL(page.url()).searchParams.get('message_page');
+    const restoredCountBeforeAdjacentLoad = await page.locator('[data-chat-messages] > [data-message-id]').count();
     if (restoredMessageCount > 16) {
       await page.locator('.beeui-chat-messages').evaluate(node => {
         node.scrollTop = 0;
@@ -1248,7 +1395,13 @@ const discoveryTask = process.env.BEEAGENT_LIFECYCLE_HISTORY_ONLY === '1' || pro
       });
     }
     if (restoredMessageCount > 16 && await paginationNav.locator('a[href*="message_page="]').count()) {
-      await page.waitForFunction(previous => new URL(location.href).searchParams.get('message_page') !== previous, priorPage, { timeout: 8000 });
+      await page.waitForFunction(previousCount =>
+        document.querySelectorAll('[data-chat-messages] > [data-message-id]').length > previousCount,
+        restoredCountBeforeAdjacentLoad,
+        { timeout: 8000 }
+      );
+      assert.equal(new URL(page.url()).searchParams.get('message_page'), priorPage,
+        'Adjacent history loading changed the selected page URL');
     }
     await page.screenshot({ path: resultPath.replace(/\.json$/, '.restored.png'), fullPage: true });
     await page.getByRole('button', { name: 'Close panel' }).click();

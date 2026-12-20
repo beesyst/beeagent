@@ -89,7 +89,7 @@ def execution(settings, monkeypatch, tmp_path):
     )
     monkeypatch.setattr(
         "beeagent_module.integrations.beescan.http_runner.verify_resolution",
-        lambda *_: None,
+        lambda *_, **__: None,
     )
     monkeypatch.setattr(
         "beeagent_module.integrations.beescan.egress.checkpoint", lambda *_: None

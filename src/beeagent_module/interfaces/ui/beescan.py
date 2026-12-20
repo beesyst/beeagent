@@ -282,8 +282,8 @@ def _workspace_context(service, query, actor):
             "Original intake unavailable; automatic Resume is unavailable.",
         ),
         "continuation": (
-            "Продолжение использует исходную цель, задачу и режим. Для другой задачи создайте новое исследование.",
-            "Resume uses the original Target, Task and mode. Start a new Case for a different objective.",
+            "Продолжение использует исходные цель и задачу. Выберите режим для нового Run; для другой задачи создайте новое исследование.",
+            "Resume uses the original Target and Task. Select a mode for the new Run; start a new Case for a different objective.",
         ),
     }
     labels = {key: values[0 if ru else 1] for key, values in labels.items()}
@@ -1006,12 +1006,24 @@ def workspace(service, query, actor):
     fields = []
     args = {"nonce": model["nonce"]}
     if selected:
-        args.update(
-            {key: intake[key] if intake else "" for key in ("target", "task", "mode")}
-        )
+        args.update({key: intake[key] if intake else "" for key in ("target", "task")})
         args["case_id"] = selected["case_id"]
         if intake and intake.get("test_profile_id"):
             args["test_profile_id"] = intake["test_profile_id"]
+        if intake:
+            fields = [
+                {
+                    "name": "mode",
+                    "label": labels["mode"],
+                    "type": "segmented",
+                    "required": True,
+                    "value": intake["mode"],
+                    "options": [
+                        {"value": mode, "label": mode.title()}
+                        for mode in model["modes"]
+                    ],
+                }
+            ]
     else:
         fields = [
             {

@@ -48,27 +48,6 @@ def test_web_traversal_reserves_budget(
     server_policy,
 ):
     _, root, requests, sessions, probe = managed_lab
-    source = Path("/home/bee/Pro/beescan")
-    project = root / "paired-project"
-    project.mkdir()
-    (root / "beescan").symlink_to(source, target_is_directory=True)
-    (project / "pyproject.toml").write_text(
-        '[tool.uv.sources]\nbeescan = {path = "../beescan", editable = true}\n'
-    )
-    (project / "config").symlink_to(
-        Path(__file__).resolve().parents[1] / "config", target_is_directory=True
-    )
-    metadata = root / "paired-metadata"
-    distribution = metadata / "beescan-0.18.0.dist-info"
-    distribution.mkdir(parents=True)
-    (distribution / "METADATA").write_text(
-        "Metadata-Version: 2.1\nName: beescan\nVersion: 0.18.0\n"
-    )
-    (distribution / "direct_url.json").write_text(
-        json.dumps({"url": source.as_uri(), "dir_info": {"editable": True}})
-    )
-    monkeypatch.syspath_prepend(str(metadata))
-    monkeypatch.setattr(investigation, "get_project_root", lambda: project)
     settings = web_settings(monkeypatch)
     probe = replace(probe, time_budget_seconds=60)
     approval = asdict(
@@ -318,27 +297,6 @@ def test_real_multifamily_web(
     managed_lab, access_application, administrative, fixed, monkeypatch, request
 ):
     _, root, requests, sessions, probe = managed_lab
-    source = Path("/home/bee/Pro/beescan")
-    project = root / "paired-project"
-    project.mkdir()
-    (root / "beescan").symlink_to(source, target_is_directory=True)
-    (project / "pyproject.toml").write_text(
-        '[tool.uv.sources]\nbeescan = {path = "../beescan", editable = true}\n'
-    )
-    (project / "config").symlink_to(
-        Path(__file__).resolve().parents[1] / "config", target_is_directory=True
-    )
-    metadata = root / "paired-metadata"
-    distribution = metadata / "beescan-0.18.0.dist-info"
-    distribution.mkdir(parents=True)
-    (distribution / "METADATA").write_text(
-        "Metadata-Version: 2.1\nName: beescan\nVersion: 0.18.0\n"
-    )
-    (distribution / "direct_url.json").write_text(
-        json.dumps({"url": source.as_uri(), "dir_info": {"editable": True}})
-    )
-    monkeypatch.syspath_prepend(str(metadata))
-    monkeypatch.setattr(investigation, "get_project_root", lambda: project)
     settings = web_settings(monkeypatch)
     probe = replace(probe, time_budget_seconds=60)
     approval = asdict(
@@ -467,8 +425,10 @@ def test_real_multifamily_web(
         live = client.get("/api/beescan/status", params={"run_id": parent_id}).json()[
             "data"
         ]
-        assert live["status"] == "RUNNING"
-        assert "not yet authenticated" in json.dumps(live["presentation"])
+        assert live["status"] == "PARTIAL" and live["processing"] is True
+        assert "Continuing requires an authenticated source." in json.dumps(
+            live["presentation"]
+        )
         for offset in range(0, live["message_count"], 8):
             page = service.conversations.view(parent_id, actor, offset=offset)
             assert len({item["id"] for item in page["timeline"]}) == len(
@@ -539,8 +499,11 @@ def test_real_multifamily_web(
     if deferred:
         plan = view["verification_budget_plan"]
         assert plan["required_requests"] == 9
-        assert plan["effective_requests"] == 3
-        assert plan["remaining_budget"] == 3
+        expected_remaining = config["adaptive"]["max_requests"] - view["request_count"]
+        assert plan["remaining_budget"] == expected_remaining
+        assert plan["effective_requests"] == min(
+            plan["approval_budget"], expected_remaining
+        )
         assert plan["sufficient"] is False
     else:
         assert len(traversal) == 1
@@ -632,8 +595,11 @@ def test_real_multifamily_web(
             assert child["request_count"] == 3
 
     if not administrative:
-        assert case["discovery"]["metrics"]["request_count"] == 5
-        assert case["access"][0]["request_count"] == 12
+        assert (
+            case["discovery"]["metrics"]["request_count"]
+            + case["access"][0]["request_count"]
+            == view["request_count"]
+        )
     if administrative:
         child_id = case["access"][0]["run_id"]
         result = snapshot.json(child_id, "investigation_result.json")

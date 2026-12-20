@@ -541,7 +541,7 @@ def test_contextual_investigation_uses_existing_protected_action(
     ]
     assert block["composer"].get("primary") is None
     payload = view["retry_actions"][0]
-    assert payload["task"] == "Assess web security (fresh full retry)"
+    assert payload["task"] == "Assess web security"
     assert block["context"]["title"] == "Summary"
     assert not any(
         row["id"] == "retry" for row in block["context"]["sections"][0]["items"]
@@ -582,7 +582,8 @@ def test_contextual_investigation_uses_existing_protected_action(
     result = service.conversations.execute("beescan_investigate", payload, actor)
     assert result["case_id"] == case_id
     assert len(service.conversations.read(case_id, actor)["runs"]) == 2
-    assert calls[0][0] == "beescan_start"
+    assert calls[0][0] == "beescan_resume"
+    assert calls[0][1]["case_id"] == case_id
     with pytest.raises(PermissionError):
         service.conversations.execute("beescan_investigate", payload, actor)
 

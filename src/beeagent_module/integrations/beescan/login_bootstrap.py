@@ -1560,7 +1560,7 @@ def _execute_login_attempt(conversations, state, payload, actor, *, automatic):
             "revision": str(state["revision"]),
             "nonce": conversations.nonce(actor, case_id, state["revision"]),
             "task": original_task,
-            "mode": "standard",
+            "mode": state["context"].get("mode", "standard"),
         },
         actor,
         conversational=True,

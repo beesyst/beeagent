@@ -41,6 +41,26 @@ def load_case(storage_dir, case_id):
         raise ValueError("invalid_case_checkpoint") from None
 
 
+def _general_action_resource(action_id, surfaces, historical_surfaces):
+    from beescan.domain.general_investigation import Resource
+
+    for surface in surfaces:
+        for resource in surface.resources:
+            if resource.action_id == action_id:
+                return resource
+    for surface in historical_surfaces:
+        for raw_resource in surface.get("resources", []):
+            resource = Resource(
+                **{
+                    **raw_resource,
+                    "evidence_refs": tuple(raw_resource["evidence_refs"]),
+                }
+            )
+            if resource.action_id == action_id:
+                return resource
+    return None
+
+
 def _load_case(storage_dir, case_id):
     from beescan.capabilities.http_probe import HostProvenance
     from beescan.domain.investigation_case import (
@@ -411,7 +431,7 @@ def _load_general_case(state, snapshot, case_id):
     )
 
     if (
-        set(state)
+        set(state) - {"selection_history"}
         not in {
             frozenset(
                 {
@@ -484,6 +504,9 @@ def _load_general_case(state, snapshot, case_id):
         or not 1 <= len(state["segments"]) <= 8
         or type(state["entries"]) is not list
         or len(state["entries"]) > 32
+        or "selection_history" in state
+        and type(state["selection_history"]) is not list
+        or len(state.get("selection_history", [])) > 32
         or state["outcomes"] != []
         or type(state["pending"]) is not bool
         or type(state["terminal"]) is not bool
@@ -518,6 +541,7 @@ def _load_general_case(state, snapshot, case_id):
                 "redirect_destination_refused",
                 "redirect_followed",
                 "redirect_location_missing",
+                "prior_query_source_expired",
             }
             for item in skipped_resources
         )
@@ -580,6 +604,59 @@ def _load_general_case(state, snapshot, case_id):
         if item["destination"] is not None:
             _relative(item["destination"])
     surfaces = []
+    historical_surfaces = []
+    segment_positions = {
+        run_id: index for index, run_id in enumerate(state["segments"])
+    }
+
+    def restore_selection_history(entry):
+        segment_run_id = entry.get("segment_run_id") if type(entry) is dict else None
+        if (
+            segment_run_id not in segment_positions
+            or segment_positions[segment_run_id] >= len(state["segments"]) - 1
+        ):
+            raise ValueError("invalid_general_selection_history")
+        if segment_run_id == case_id:
+            prior_discovery = state
+            if entry not in prior_discovery.get("entries", []) and entry not in (
+                prior_discovery.get("selection_history", [])
+            ):
+                raise ValueError("general_selection_history_changed")
+            return entry["surface"]
+        else:
+            prior_state, prior_snapshot = load_case(
+                snapshot.storage_dir, segment_run_id
+            )
+            prior_discovery = prior_state.get("discovery", prior_state)
+        if entry not in prior_discovery.get("entries", []) and entry not in (
+            prior_discovery.get("selection_history", [])
+        ):
+            raise ValueError("general_selection_history_changed")
+        prior_receipt = prior_snapshot.json(segment_run_id, "web_receipt.json")
+        receipt_files = prior_receipt.get("files")
+        if (
+            type(receipt_files) is not dict
+            or re.fullmatch(r"[0-9a-f]{64}", prior_receipt.get("signature", "")) is None
+        ):
+            raise ValueError("general_selection_receipt_missing")
+        for key, raw_bytes in prior_snapshot.files.items():
+            if key[1] == "web_receipt.json":
+                continue
+            stored = snapshot.read(*key)
+            if stored != raw_bytes:
+                raise ValueError("general_selection_source_changed")
+            reference = key[0] + "/" + key[1]
+            if receipt_files.get(reference) != hashlib.sha256(stored).hexdigest():
+                raise ValueError("general_selection_receipt_changed")
+        snapshot.json(segment_run_id, "web_receipt.json")
+        return entry["surface"]
+
+    selection_history = state.get("selection_history", [])
+    if type(selection_history) is not list or len(selection_history) > 32:
+        raise ValueError("invalid_general_selection_history")
+    for entry in selection_history:
+        historical_surfaces.append(restore_selection_history(entry))
+
     for entry in state["entries"]:
         if (
             type(entry) is not dict
@@ -689,12 +766,51 @@ def _load_general_case(state, snapshot, case_id):
             raise ValueError("inconsistent_general_evidence")
         if not surfaces and (surface.relative_url != "/" or surface.depth != 0):
             raise ValueError("invalid_general_discovery")
-        if surfaces and not any(
-            resource.relative_url == surface.relative_url
-            and resource.depth == surface.depth
-            for previous in surfaces
-            for resource in previous.resources
+        selected = (
+            not surfaces
+            or entry["segment_run_id"] != state["segments"][-1]
+            or any(
+                resource.relative_url == surface.relative_url
+                and resource.depth == surface.depth
+                for previous in surfaces
+                for resource in previous.resources
+            )
+        )
+        if not selected and entry["segment_run_id"] == state["segments"][-1]:
+            selected = any(
+                resource.get("relative_url") == surface.relative_url
+                and resource.get("depth") == surface.depth
+                for previous in historical_surfaces
+                for resource in previous.get("resources", [])
+            )
+            if not selected and "selection_history" not in state:
+                for prior_run_id in state["segments"][:-1]:
+                    prior_state, _ = load_case(snapshot.storage_dir, prior_run_id)
+                    prior_discovery = prior_state.get("discovery", prior_state)
+                    for prior_entry in prior_discovery.get("entries", []):
+                        if not any(
+                            resource.get("relative_url") == surface.relative_url
+                            and resource.get("depth") == surface.depth
+                            for resource in prior_entry.get("surface", {}).get(
+                                "resources", []
+                            )
+                        ):
+                            continue
+                        historical_surfaces.append(
+                            restore_selection_history(prior_entry)
+                        )
+                        selected = True
+                        break
+                    if selected:
+                        break
+        if (
+            not selected
+            and surface.relative_url == "/"
+            and entry["segment_run_id"] == state["segments"][-1]
+            and any(item.relative_url == "/" for item in surfaces)
         ):
+            selected = True
+        if not selected:
             raise ValueError("unselected_general_evidence")
         surfaces.append(surface)
     if len({item.relative_url for item in surfaces}) != len(surfaces) or len(
@@ -711,19 +827,25 @@ def _load_general_case(state, snapshot, case_id):
     if state["status"] == "MATCH" and not supported_match:
         raise ValueError("unsupported_general_match")
     metrics = state["metrics"]
+    general_metric_keys = {
+        "request_count",
+        "request_count_exact",
+        "capture_launch_count",
+        "elapsed_seconds",
+        "ai_calls",
+        "tokens",
+        "cost",
+        "usage_status",
+    }
+    diagnostic_metric_keys = {
+        "dns_resolution_count",
+        "dns_resolution_ms",
+        "capture_elapsed_ms",
+    }
     if (
         type(metrics) is not dict
         or set(metrics)
-        != {
-            "request_count",
-            "request_count_exact",
-            "capture_launch_count",
-            "elapsed_seconds",
-            "ai_calls",
-            "tokens",
-            "cost",
-            "usage_status",
-        }
+        not in (general_metric_keys, general_metric_keys | diagnostic_metric_keys)
         or any(
             type(metrics[key]) is not int or not 0 <= metrics[key] <= 256
             for key in ("request_count", "capture_launch_count", "ai_calls")
@@ -736,6 +858,15 @@ def _load_general_case(state, snapshot, case_id):
         or metrics["tokens"] is not None
         or metrics["cost"] is not None
         or metrics["usage_status"] != "unavailable"
+        or any(
+            type(metrics.get(key, 0)) is not int
+            or not 0 <= metrics.get(key, 0) <= limit
+            for key, limit in (
+                ("dns_resolution_count", 512),
+                ("dns_resolution_ms", 14_400_000),
+                ("capture_elapsed_ms", 14_400_000),
+            )
+        )
         or type(state["decisions"]) is not list
         or len(state["decisions"]) > 64
     ):
@@ -750,15 +881,12 @@ def _load_general_case(state, snapshot, case_id):
         }:
             raise ValueError("invalid_general_decision")
         if decision["reason"] == "authenticated_surface":
-            matching = [
-                resource
-                for item in surfaces
-                for resource in item.resources
-                if resource.action_id == decision["action_id"]
-            ]
-            if not matching:
+            resource = _general_action_resource(
+                decision["action_id"], surfaces, historical_surfaces
+            )
+            if resource is None:
                 raise ValueError("invalid_general_action")
-            typed = GeneralDecision(decision["reason"], matching[0])
+            typed = GeneralDecision(decision["reason"], resource)
         else:
             typed = GeneralDecision(decision["reason"])
             if decision["action_id"] is not None:

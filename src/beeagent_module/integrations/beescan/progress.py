@@ -22,6 +22,7 @@ _STATUSES = {
 }
 _REASONS = RESPONSE_FAILURES | {
     "dast_deadline",
+    "assessment_timeout",
     "ok",
     "execution_pending",
     "discovery_incomplete",
@@ -36,6 +37,7 @@ _REASONS = RESPONSE_FAILURES | {
     "dns_resolution_timeout",
     "request_budget_exhausted",
     "step_budget_exhausted",
+    "budget_exhausted",
     "time_budget_exhausted",
     "verification_time_insufficient",
     "no_eligible_action",

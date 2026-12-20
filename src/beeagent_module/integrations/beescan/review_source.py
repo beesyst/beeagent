@@ -538,7 +538,7 @@ def load_web_dast(service, settings, case_id, finding_id, actor):
         )
 
         if snapshot.json(case_id, "web_receipt.json") != service._receipt(
-            snapshot, settings
+            snapshot, settings, case_id=case_id
         ):
             raise PermissionError("web_source_authentication_failed")
         if finding_id not in {item["finding_id"] for item in state["findings"]}:
@@ -670,6 +670,15 @@ def load_web_dast(service, settings, case_id, finding_id, actor):
             state["discovery"]["objective_id"],
             state["discovery"]["requested_field"],
             surfaces,
+            context_bindings=tuple(
+                sorted(
+                    {
+                        surface.context_id
+                        for surface in surfaces
+                        if surface.context_id != intent.binding
+                    }
+                )
+            ),
         )
         from beescan.domain.assessment_selection import disclosure_finding
 
@@ -689,7 +698,7 @@ def load_web_dast(service, settings, case_id, finding_id, actor):
         from beeagent_module.integrations.beescan.access_control import restore
 
         if snapshot.json(case_id, "web_receipt.json") != service._receipt(
-            snapshot, settings
+            snapshot, settings, case_id=case_id
         ):
             raise PermissionError("web_source_authentication_failed")
         names = (
@@ -718,7 +727,7 @@ def load_web_dast(service, settings, case_id, finding_id, actor):
     ):
         raise ValueError("completed_dast_candidate_required")
     if snapshot.json(case_id, "web_receipt.json") != service._receipt(
-        snapshot, settings
+        snapshot, settings, case_id=case_id
     ):
         raise PermissionError("web_source_authentication_failed")
     action = None

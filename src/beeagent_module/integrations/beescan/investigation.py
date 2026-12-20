@@ -54,6 +54,87 @@ LAB_NETWORKS = tuple(
 )
 
 
+def _authority_digest(settings: dict[str, Any]) -> str:
+    from beeagent_module.integrations.beescan.case_state import digest
+
+    projection = deepcopy(settings["beescan"])
+    adaptive = projection.get("investigation", {}).get("adaptive")
+    if type(adaptive) is dict:
+        for key in ("max_steps", "max_requests", "max_depth"):
+            adaptive.pop(key, None)
+    return digest(projection)
+
+
+def _general_entries_parent_first(entries):
+    return sorted(entries, key=lambda entry: entry["surface"]["depth"])
+
+
+def _replace_general_entry(previous_case, relative_url):
+    entries = previous_case.get("entries", [])
+    replaced = [
+        entry
+        for entry in entries
+        if entry.get("surface", {}).get("relative_url") == relative_url
+    ]
+    history = [*previous_case.get("selection_history", []), *replaced]
+    unique_history = []
+    seen = set()
+    for entry in history:
+        source = entry.get("source", {})
+        identity = (entry.get("segment_run_id"), source.get("run_id"))
+        if identity not in seen:
+            unique_history.append(entry)
+            seen.add(identity)
+    return {
+        **previous_case,
+        "entries": [
+            entry
+            for entry in entries
+            if entry.get("surface", {}).get("relative_url") != relative_url
+        ],
+        "selection_history": unique_history,
+    }
+
+
+def _source_bound_general_decisions(decisions, resources, selection_history=()):
+    action_ids = {resource.action_id for resource in resources}
+    for entry in selection_history:
+        surface = entry.get("surface", {}) if type(entry) is dict else {}
+        for resource in surface.get("resources", []) if type(surface) is dict else []:
+            if type(resource) is dict:
+                try:
+                    from beescan.domain.general_investigation import Resource
+
+                    action_ids.add(
+                        Resource(
+                            **{
+                                **resource,
+                                "evidence_refs": tuple(resource["evidence_refs"]),
+                            }
+                        ).action_id
+                    )
+                except KeyError, TypeError, ValueError:
+                    continue
+    return [
+        decision
+        for decision in decisions
+        if decision.get("action_id") is None or decision.get("action_id") in action_ids
+    ]
+
+
+def _expired_query_fallback(
+    pending, status_code, response_path, selected_path, source_path
+):
+    if (
+        pending is not None
+        and status_code in {404, 410}
+        and response_path == source_path
+        and selected_path == source_path
+    ):
+        return pending
+    return None
+
+
 @dataclass(frozen=True)
 class InvestigationPolicy:
     transport: ProbePolicy
@@ -250,6 +331,14 @@ def _json(raw):
         return json.loads(raw, object_pairs_hook=_unique)
     except ValueError, UnicodeError, RecursionError:
         raise ValueError("invalid_investigation_json") from None
+
+
+def _optional_assistance_deadline(deadline):
+    now = time.monotonic()
+    remaining = deadline - now
+    if remaining <= 0:
+        return None
+    return now + remaining * 0.25
 
 
 def read_task(path, config):
@@ -1320,12 +1409,10 @@ def _publish_investigation_result(
 
 _EXPLICIT_TASK_IDENTIFIER_RE = re.compile(
     r"(?iu)(?<![A-Za-zА-Яа-я0-9_])"
-    r"(?:for\s+(?:the\s+)?(?:user|account)(?:\s+id)?"
-    r"|(?:user|account)\s+id"
-    r"|user|account"
-    r"|пользовател(?:ь|я|ю)"
-    r"|уч[её]тн(?:ую\s+запись|ой\s+записи)"
-    r"|аккаунт(?:а|у)?)"
+    r"(?:for\s+(?:the\s+)?(?:user|account|object|record|resource)\s+id"
+    r"|(?:user|account|object|record|resource)\s+id"
+    r"|id\s+(?:пользовател(?:я|ю)|аккаунта|объекта|записи|ресурса)"
+    r"|идентификатор\s+(?:пользовател(?:я|ю)|аккаунта|объекта|записи|ресурса))"
     r"(?:\s+|[:#]\s*)(?P<identifier>[A-Za-z0-9_.-]{1,128})"
     r"(?![A-Za-z0-9_.-])"
 )
@@ -1339,6 +1426,12 @@ _TASK_IDENTIFIER_STOPWORDS = frozenset(
         "name",
         "names",
         "details",
+        "field",
+        "fields",
+        "data",
+        "private",
+        "key",
+        "token",
         "account",
         "accounts",
         "user",
@@ -1360,6 +1453,14 @@ def _explicit_task_identifiers(
         if value == principal_id:
             continue
         candidates.add(value)
+    for match in re.finditer(
+        r"(?iu)(?<![A-Za-zА-Яа-я0-9_])(?:users?|accounts?|пользовател(?:ь|я|ю)|"
+        r"аккаунт(?:а|у)?)\s+(?P<identifier>[0-9]{1,20})(?![A-Za-z0-9_.-])",
+        task,
+    ):
+        value = match.group("identifier")
+        if value != principal_id:
+            candidates.add(value)
     if endpoint_path is not None and parameter_name is not None:
         for match in re.finditer(
             r"(?<![A-Za-z0-9_./:-])(?:(?P<scheme>https?)://"
@@ -1396,6 +1497,21 @@ def _explicit_task_identifiers(
             ):
                 candidates.add(value)
     return candidates
+
+
+def _explicit_task_usernames(task, principal_id):
+    pattern = re.compile(
+        r"(?iu)(?<![A-Za-zА-Яа-я0-9_])"
+        r"(?:users?|accounts?|profiles?|пользовател(?:ь|я|ю)|аккаунт(?:а|у)?)"
+        r"\s+([A-Za-z0-9_.-]{1,128})(?![A-Za-z0-9_.-])"
+    )
+    return {
+        match.group(1).rstrip(".").casefold()
+        for match in pattern.finditer(task)
+        if not match.group(1).isdigit()
+        if match.group(1).casefold() != principal_id.casefold()
+        and match.group(1).casefold() not in _TASK_IDENTIFIER_STOPWORDS
+    }
 
 
 def is_multi_family_task(value):
@@ -1473,7 +1589,7 @@ def execute_investigation(
             logger,
         )
         result.artifact_dir().chmod(0o700)
-        if web_invocation is not None:
+        if web_invocation is not None and child_run_id != resume_case_id:
             web_invocation.bind(result, child_run_id)
         return result
 
@@ -1488,6 +1604,9 @@ def execute_investigation(
         "request_count": 0,
         "request_count_exact": True,
         "capture_launch_count": 0,
+        "dns_resolution_count": 0,
+        "dns_resolution_ms": 0,
+        "capture_elapsed_ms": 0,
         "evidence_refs": [],
         "integration_status": "BLOCKED",
     }
@@ -1517,6 +1636,7 @@ def execute_investigation(
     case_history = []
     case_decisions = []
     previous_case = resume_snapshot = None
+    redirect_evidence_authority = None
     action_start = 0
     ai_calls = 0
     general_case = None
@@ -1536,15 +1656,26 @@ def execute_investigation(
     verification_entries = {}
     single_session_objects = []
     single_session_foreign_records = []
+    single_session_identity_links = []
+    target_identity_covered = False
     single_session_sources = {}
     single_session_bindings = {}
     single_session_identity = False
     single_session_preference = None
     prior_case_metrics = {}
+    prior_step_count = 0
+    case_step_budget = 0
     prior_active_count = 0
     assessment_state = None
     assessment_findings = []
     candidate_target = None
+
+    def record_dns_resolution(elapsed_ms, outcome):
+        status["dns_resolution_count"] = min(512, status["dns_resolution_count"] + 1)
+        status["dns_resolution_ms"] = min(
+            300000, status["dns_resolution_ms"] + elapsed_ms
+        )
+        status["dns_last_outcome"] = outcome
 
     def authorize(*, resolve=False):
         current_policy = policy
@@ -1554,19 +1685,46 @@ def execute_investigation(
             raise TimeoutError("investigation_deadline")
         if reload_settings() != settings:
             raise PermissionError("approval_changed")
+        resolution_verified = False
         if local_context is not None:
-            local_context.verify(current_policy)
+            resolution_verified = local_context.verify(
+                current_policy,
+                resolve=resolve,
+                on_resolution=record_dns_resolution if resolve else None,
+            )
         current_policy.authorize(current_policy.transport.origin, at=datetime.now(UTC))
         if intent is not None:
             intent.validate_at(datetime.now(UTC))
         snapshot.verify()
         if resume_snapshot is not None:
             resume_snapshot.verify()
-        if resolve:
-            verify_resolution(current_policy.transport)
+        if resolve and not resolution_verified:
+            verify_resolution(
+                current_policy.transport, on_resolution=record_dns_resolution
+            )
         if session is not None and not session.closed:
             checkpoint(current_policy.transport)
         return current_policy
+
+    def persist_source_manifest():
+        manifest_path = (run_id, "investigation_sources.json")
+        previous_manifest = {
+            "schema_version": 1,
+            "run_id": run_id,
+            "sources": source_manifest[:-1],
+        }
+        cached = snapshot.files.get(manifest_path)
+        if cached is not None and _json(cached) != previous_manifest:
+            raise ValueError("source_manifest_changed")
+        snapshot.files.pop(manifest_path, None)
+        manifest = {
+            "schema_version": 1,
+            "run_id": run_id,
+            "sources": source_manifest,
+        }
+        _persist(artifacts, "investigation_sources.json", manifest)
+        if snapshot.json(run_id, "investigation_sources.json") != manifest:
+            raise OSError("manifest_readback_failed")
 
     def persist_source(facts):
         record, child = records[facts.response_id]
@@ -1601,25 +1759,81 @@ def execute_investigation(
                 "artifact": "source.json",
             }
         )
-        _persist(
-            artifacts,
-            "investigation_sources.json",
-            {
-                "schema_version": 1,
-                "run_id": run_id,
-                "sources": source_manifest,
-            },
-        )
-        if AssessmentSnapshot(storage_dir).json(
-            run_id, "investigation_sources.json"
-        ) != {
-            "schema_version": 1,
-            "run_id": run_id,
-            "sources": source_manifest,
-        }:
-            raise OSError("manifest_readback_failed")
+        persist_source_manifest()
         steps[-1]["status"] = "authenticated"
         _persist(artifacts, "investigation_steps.json", steps)
+
+    def persist_redirect_source(captured, selected, child):
+        response_id = generate_run_id("response")
+        evidence_ref = generate_run_id("web-source")
+        observed_at = datetime.now(UTC).isoformat()
+        source_facts = {
+            "request": {
+                "http_method": "GET",
+                "relative_url": selected.relative_url,
+            },
+            "status_code": captured["status_code"],
+            "redirect_location": captured["redirect_location"],
+            "evidence_refs": [evidence_ref],
+        }
+        record = {
+            "schema_version": 1,
+            "parent_run_id": run_id,
+            "integration_status": status["integration_status"],
+            "dependency_revision": status["dependency_revision"],
+            "run_id": selected.child_run_id,
+            "request_id": selected.request_id,
+            "response_id": response_id,
+            "facts": source_facts,
+            "projection": "adaptive-redacted-v1",
+            "source_authentication": hmac.digest(
+                source_key,
+                json.dumps(
+                    {
+                        "request_id": selected.request_id,
+                        "response_id": response_id,
+                        "evidence_ref": evidence_ref,
+                        "capture": captured,
+                    },
+                    sort_keys=True,
+                    ensure_ascii=True,
+                ).encode(),
+                "sha256",
+            ).hex(),
+        }
+        child_status = {
+            "schema_version": 1,
+            "parent_run_id": run_id,
+            "integration_status": status["integration_status"],
+            "dependency_revision": status["dependency_revision"],
+            "run_id": selected.child_run_id,
+            "request_id": selected.request_id,
+            "response_id": response_id,
+            "complete": True,
+            "request_count": 1,
+            "evidence_refs": [evidence_ref],
+            "observed_at": observed_at,
+        }
+        _persist(child, "source.json", record)
+        _persist(child, "capture_status.json", child_status)
+        if (
+            snapshot.json(selected.child_run_id, "source.json")
+            != _json(json.dumps(record))
+            or snapshot.json(selected.child_run_id, "capture_status.json")
+            != child_status
+        ):
+            raise ValueError("redirect_source_readback_failed")
+        source_manifest.append(
+            {
+                "run_id": selected.child_run_id,
+                "request_id": selected.request_id,
+                "response_id": response_id,
+                "evidence_refs": [evidence_ref],
+                "artifact": "source.json",
+            }
+        )
+        persist_source_manifest()
+        return [evidence_ref]
 
     def verify_source(facts):
         record, _ = records[facts.response_id]
@@ -1629,7 +1843,7 @@ def execute_investigation(
         )
 
     def capture(selected, *, reauthorize):
-        current_policy = authorize(resolve=True)
+        current_policy = authorize()
         if progress is not None:
             progress(selected.stage)
         current_intent = intent
@@ -1694,17 +1908,26 @@ def execute_investigation(
             if source is None:
                 raise PermissionError("transient_query_source_unavailable")
             wire_url = source.reveal_to_host()
-        raw = run_detection_provider(
-            current_policy.transport,
-            reauthorize=lambda: (reauthorize(), authorize(resolve=True)),
-            investigation={
-                "relative_url": wire_url,
-                "body_bytes_max": config["body_bytes_max"],
-                **({"general": True} if general else {}),
-            },
-            on_attempt=on_attempt,
-            deadline=deadline,
-        )
+        try:
+            raw = run_detection_provider(
+                current_policy.transport,
+                reauthorize=lambda: (reauthorize(), authorize(resolve=True)),
+                investigation={
+                    "relative_url": wire_url,
+                    "body_bytes_max": config["body_bytes_max"],
+                    **({"general": True} if general else {}),
+                },
+                on_attempt=on_attempt,
+                deadline=deadline,
+            )
+        finally:
+            elapsed_ms = min(300000, round((time.monotonic() - begin) * 1000))
+            status["capture_elapsed_ms"] = min(
+                300000, status["capture_elapsed_ms"] + elapsed_ms
+            )
+            step["capture_elapsed_ms"] = elapsed_ms
+            _persist(artifacts, "investigation_steps.json", steps)
+            _persist(artifacts, "investigation_status.json", status)
         if not attempted or not status["request_count_exact"]:
             raise ValueError("request_count_unverified")
         authorize()
@@ -1905,8 +2128,11 @@ def execute_investigation(
             "dependency_revision": status["dependency_revision"],
             "segments": (previous_case["segments"] if previous_case else []) + [run_id],
             "outcomes": case_history,
-            "decisions": (previous_case["decisions"] if previous_case else [])
-            + case_decisions,
+            "decisions": _source_bound_general_decisions(
+                (previous_case["decisions"] if previous_case else []) + case_decisions,
+                general_case.resources if general_case is not None else (),
+                previous_case.get("selection_history", []) if previous_case else (),
+            ),
             "status": status["status"],
             "reason": status["reason"],
             "terminal": bool(
@@ -1969,7 +2195,7 @@ def execute_investigation(
     def general_checkpoint(*, pending):
         if general_case is None or case_artifacts is None or policy is None:
             return
-        from beeagent_module.integrations.beescan.case_state import digest, save_case
+        from beeagent_module.integrations.beescan.case_state import save_case
 
         old_metrics = previous_case["metrics"] if previous_case else {}
         if multifamily:
@@ -1990,6 +2216,12 @@ def execute_investigation(
             and status["request_count_exact"],
             "capture_launch_count": old_metrics.get("capture_launch_count", 0)
             + status["capture_launch_count"],
+            "dns_resolution_count": old_metrics.get("dns_resolution_count", 0)
+            + status["dns_resolution_count"],
+            "dns_resolution_ms": old_metrics.get("dns_resolution_ms", 0)
+            + status["dns_resolution_ms"],
+            "capture_elapsed_ms": old_metrics.get("capture_elapsed_ms", 0)
+            + status["capture_elapsed_ms"],
             "elapsed_seconds": old_metrics.get("elapsed_seconds", 0)
             + time.monotonic()
             - started,
@@ -2008,8 +2240,12 @@ def execute_investigation(
             "requested_field": general_case.requested_field,
             "segments": (previous_case["segments"] if previous_case else []) + [run_id],
             "outcomes": [],
-            "entries": (previous_case["entries"] if previous_case else [])
-            + general_entries,
+            "entries": _general_entries_parent_first(
+                (previous_case["entries"] if previous_case else []) + general_entries
+            ),
+            "selection_history": (
+                previous_case.get("selection_history", []) if previous_case else []
+            ),
             "decisions": (previous_case["decisions"] if previous_case else [])
             + case_decisions,
             "skipped_resources": list(skipped_resources),
@@ -2029,13 +2265,15 @@ def execute_investigation(
                 if status["status"] in {"ERROR", "TIMEOUT", "REFUSED"}
                 else "INCONCLUSIVE"
             )
-            state["terminal"] = state["reason"] == "no_eligible_action"
+            state["terminal"] = status["complete"] or state["reason"] == (
+                "no_eligible_action"
+            )
             state = {
                 "schema_version": 7,
                 "case_id": general_case.case_id,
                 "origin": policy.transport.origin,
                 "operator_uid": os.getuid(),
-                "authority_sha256": digest(settings["beescan"]),
+                "authority_sha256": _authority_digest(settings),
                 "discovery": state,
                 "assessments": assessments,
                 "access": access_children,
@@ -2081,33 +2319,43 @@ def execute_investigation(
         status.update(case_id=general_case.case_id, metrics=metrics)
         if web_invocation is not None:
             _persist(artifacts, "investigation_status.json", status)
-        _persist(case_artifacts, "case_report.json", state)
-        _write_report(
-            case_artifacts,
-            "case_report.md",
-            "# General investigation\n\n```json\n"
-            + json.dumps(
-                {
-                    "case_id": state["case_id"],
-                    "schema_version": state["schema_version"],
-                    "status": state["status"],
-                    "pending": state["pending"],
-                    "request_count": metrics["request_count"],
-                    "request_count_exact": metrics["request_count_exact"],
-                },
-                indent=2,
-                sort_keys=True,
+        if resume_case_id is None:
+            _persist(case_artifacts, "case_report.json", state)
+            _write_report(
+                case_artifacts,
+                "case_report.md",
+                "# General investigation\n\n```json\n"
+                + json.dumps(
+                    {
+                        "case_id": state["case_id"],
+                        "schema_version": state["schema_version"],
+                        "status": state["status"],
+                        "pending": state["pending"],
+                        "request_count": metrics["request_count"],
+                        "request_count_exact": metrics["request_count_exact"],
+                    },
+                    indent=2,
+                    sort_keys=True,
+                )
+                + "\n```\n",
             )
-            + "\n```\n",
-        )
 
     def verification_step_count():
         return sum(item.reason is None for item in verification_outcomes) + sum(
             max(0, record.get("step_count", 1) - 1) for record in access_children
         )
 
+    def case_request_budget():
+        from beescan.domain.models import MAX_REQUESTS
+
+        return min(
+            MAX_REQUESTS,
+            prior_case_metrics.get("request_count", 0)
+            + config["adaptive"]["max_requests"],
+        )
+
     def run_verifications(current_task, current_deadline):
-        nonlocal assessment_findings, session
+        nonlocal assessment_findings, session, target_identity_covered
         from beescan.capabilities.catalog import (
             ACCESS_CONTROL_GET,
             ACCESS_CONTROL_SINGLE_SESSION_GET,
@@ -2198,7 +2446,28 @@ def execute_investigation(
                 }
                 if budget_plan is not None:
                     record["budget_plan"] = budget_plan
-                    status["verification_budget_plan"] = dict(budget_plan)
+                    status["verification_budget_plan"] = {
+                        key: budget_plan[key]
+                        for key in (
+                            "baseline_requests",
+                            "conditional_requests",
+                            "required_requests",
+                            "effective_requests",
+                            "sufficient",
+                            "approval_budget",
+                            "remaining_budget",
+                        )
+                        if key in budget_plan
+                    }
+                elif reason == "request_budget_exhausted":
+                    record["budget_plan"] = {
+                        "kind": "case_segment",
+                        "request_budget": case_request_budget(),
+                        "request_count_at_stop": (
+                            prior_case_metrics.get("request_count", 0)
+                            + status["request_count"]
+                        ),
+                    }
                 refs = source.entry.evidence_refs
                 assessments.append(record)
             else:
@@ -2231,7 +2500,11 @@ def execute_investigation(
             inspected_access_paths = set()
             excluded_owner_paths = set()
             for record in access_children:
-                if record["pending"] or record.get("deferred"):
+                if (
+                    record["pending"]
+                    or record.get("deferred")
+                    or not record.get("run_id")
+                ):
                     continue
                 child = snapshot.json(record["run_id"], "case.json")["state"]
                 if child.get("schema_version") in {8, 10}:
@@ -2277,7 +2550,11 @@ def execute_investigation(
                     mode=mode,
                     outcomes=tuple(verification_outcomes),
                     single_session_objects=(
-                        tuple(single_session_objects) if single_session_identity else ()
+                        tuple(single_session_objects)
+                        if web_invocation is not None
+                        and web_invocation.profile
+                        and web_invocation.profile.get("kind") == "single_session"
+                        else ()
                     ),
                     expectation=(
                         "owned_private"
@@ -2311,11 +2588,27 @@ def execute_investigation(
                     reason == "eligible_single_session_resource_missing"
                     and single_session_profile is not None
                 ):
-                    reason = "insufficient_evidence"
+                    accounting = status.get("budget_accounting")
+                    budget_hit = type(accounting) is dict and (
+                        accounting.get("available_requests") == 0
+                        or accounting.get("available_steps") == 0
+                    )
+                    reason = (
+                        "budget_exhausted" if budget_hit else "insufficient_evidence"
+                    )
                 status.update(
                     reason=reason,
                     stop_reason=reason,
                     verification_reason=reason,
+                    **(
+                        {
+                            "next_actions": [
+                                "Continue the remaining authorized resource checks in a new Run with an approved Case budget."
+                            ]
+                        }
+                        if reason == "budget_exhausted"
+                        else {}
+                    ),
                 )
                 return
             if decision.family == "information_disclosure":
@@ -2411,7 +2704,7 @@ def execute_investigation(
                     )
                     return
                 remaining = (
-                    config["adaptive"]["max_requests"]
+                    case_request_budget()
                     - prior_case_metrics.get("request_count", 0)
                     - status["request_count"]
                 )
@@ -2435,6 +2728,11 @@ def execute_investigation(
                             "evidence_refs": list(refs),
                             "step_count": 0,
                             "kind": "single_session",
+                            "request_budget": case_request_budget(),
+                            "request_count_at_stop": (
+                                prior_case_metrics.get("request_count", 0)
+                                + status["request_count"]
+                            ),
                         }
                     )
                     verification_outcomes.append(
@@ -2502,6 +2800,8 @@ def execute_investigation(
                 findings = [_plain(item) for item in completed["result"].findings]
                 refs = completed["evidence_refs"]
                 result_status = completed["status"]
+                if decision.source.foreign.provenance_kind == "task":
+                    target_identity_covered = True
                 child_exact = completed["execution"].request_count_exact
                 execution_reason = completed["reason"]
                 assessment_findings.extend(findings)
@@ -2527,12 +2827,12 @@ def execute_investigation(
                 return
             if (
                 len(verification_case.surfaces) + verification_step_count()
-                >= config["adaptive"]["max_steps"]
+                >= case_step_budget
             ):
                 defer_verification(decision, "step_budget_exhausted")
                 return
             remaining = (
-                config["adaptive"]["max_requests"]
+                case_request_budget()
                 - prior_case_metrics.get("request_count", 0)
                 - status["request_count"]
             )
@@ -2575,6 +2875,11 @@ def execute_investigation(
                             **plan,
                             "approval_budget": active_policy.request_budget,
                             "remaining_budget": remaining,
+                            "request_budget": case_request_budget(),
+                            "request_count_at_stop": (
+                                prior_case_metrics.get("request_count", 0)
+                                + status["request_count"]
+                            ),
                         },
                     )
                     return
@@ -2756,9 +3061,14 @@ def execute_investigation(
 
     def run_general():
         nonlocal intent, general_case, session, sensitive, ai_calls, ai_profile
+        nonlocal redirect_evidence_authority
+        nonlocal previous_case, prior_case_metrics
         nonlocal assessment_state, assessment_findings, candidate_target
         nonlocal single_session_identity
         nonlocal single_session_preference
+        nonlocal prior_step_count
+        nonlocal case_step_budget
+        nonlocal target_identity_covered
         import importlib
 
         from beescan.capabilities.catalog import Capability, ToolCatalog, ToolDefinition
@@ -2775,6 +3085,19 @@ def execute_investigation(
         current_policy = policy
         current_deadline = deadline
         current_domain = domain
+        task_target_usernames = (
+            _explicit_task_usernames(
+                current_task.task,
+                web_invocation.profile["principal_id"],
+            )
+            if web_invocation is not None
+            and web_invocation.profile
+            and web_invocation.profile.get("kind") == "single_session"
+            and type(current_task) is InvestigationTask
+            else set()
+        )
+        if not task_target_usernames:
+            target_identity_covered = True
         if (
             current_policy is None
             or type(current_task) is not InvestigationTask
@@ -2804,6 +3127,28 @@ def execute_investigation(
                 + ")."
             )
 
+        def budget_accounting():
+            if multifamily:
+                current_case = general_case
+                if current_case is None:
+                    raise PermissionError("case_unverified")
+                used_steps = len(current_case.surfaces) + verification_step_count()
+            else:
+                used_steps = len(general_entries)
+            used_requests = min(
+                256,
+                prior_case_metrics.get("request_count", 0) + status["request_count"],
+            )
+            used_steps = min(256, used_steps)
+            return {
+                "used_requests": used_requests,
+                "request_budget": case_request_budget(),
+                "available_requests": max(0, case_request_budget() - used_requests),
+                "used_steps": used_steps,
+                "step_budget": case_step_budget,
+                "available_steps": max(0, case_step_budget - used_steps),
+            }
+
         def account_resource_score(resource):
             parsed = urlsplit(resource.relative_url)
             query_names = [key for key, _ in parse_qsl(parsed.query)]
@@ -2815,9 +3160,21 @@ def execute_investigation(
                     word[:-1] if word.endswith("s") and len(word) > 3 else word
                     for word in re.findall(r"[a-z0-9]+", value.lower())
                 )
-            score = 0
-            if resource.relation == "authentication":
-                score += 8
+            score = {
+                "author": 16,
+                "identity": 14,
+                "authentication": 10,
+                "link": 2,
+                "resource": 0,
+                "comment": 1,
+                "metadata": -2,
+                "standard": -8,
+                "backup": -10,
+                "form": 0,
+                "robots": -8,
+                "sitemap": -4,
+                "image": -10,
+            }.get(resource.relation, 0)
             if words & {
                 "account",
                 "auth",
@@ -2831,23 +3188,26 @@ def execute_investigation(
                 "session",
                 "tenant",
             }:
-                score += 5
+                score += 7
             if words & {
                 "relation",
                 "related",
                 "object",
                 "record",
-                "resource",
                 "workspace",
                 "case",
                 "item",
             }:
-                score += 3
+                score += 1
+            if words & {"blog", "article", "author"}:
+                score += 9
+            elif "post" in words:
+                score += 5
             if words & {"account", "identity", "profile", "user"} and any(
                 name.lower() in {"id", "account_id", "user_id", "principal_id"}
                 for name in query_names
             ):
-                score += 5
+                score += 7
             path_words = set(re.findall(r"[a-z0-9]+", parsed.path.lower()))
             path_words = {
                 word[:-1] if word.endswith("s") and len(word) > 3 else word
@@ -2857,7 +3217,14 @@ def execute_investigation(
                 name.lower().endswith("_ref") and name.lower()[:-4] in path_words
                 for name in query_names
             ):
-                score += 2
+                score += 3
+            if re.search(
+                r"(?i)\.(?:css|js|mjs|png|jpe?g|gif|svg|ico|woff2?|ttf|map)(?:$|\?)",
+                parsed.path,
+            ):
+                score -= 12
+            if "product" in words:
+                score -= 8
             return score
 
         api_domain = importlib.import_module("beescan.domain.general_investigation")
@@ -2924,7 +3291,13 @@ def execute_investigation(
                     for entry in raw.get("assessment_entries", ())
                 )
                 surfaces.append(Surface(**raw))
-            if any(surface.context_id != intent.binding for surface in surfaces):
+            if (
+                previous_case.get("origin") != current_policy.transport.origin
+                or previous_case.get("connected_ip")
+                != current_policy.transport.connected_ip
+                or previous_case.get("objective_id") != fresh.objective_id
+                or previous_case.get("requested_field") != field
+            ):
                 raise PermissionError("general_case_identity_changed")
             general_case = api_domain.GeneralCase(
                 resume_case_id,
@@ -2932,13 +3305,32 @@ def execute_investigation(
                 fresh.objective_id,
                 field,
                 tuple(surfaces),
-                config["adaptive"]["max_steps"]
-                if multifamily
-                else min(32, len(surfaces) + config["adaptive"]["max_steps"]),
+                min(
+                    api_domain.MAX_RESPONSES,
+                    len(surfaces) + config["adaptive"]["max_steps"],
+                ),
                 config["adaptive"]["max_depth"],
+                tuple(
+                    sorted(
+                        {
+                            surface.context_id
+                            for surface in surfaces
+                            if surface.context_id != intent.binding
+                        }
+                    )
+                ),
             )
             skipped_resources.extend(previous_case.get("skipped_resources", []))
             redirect_resources.extend(previous_case.get("redirect_resources", []))
+        prior_step_count = (
+            len(general_case.surfaces) + verification_step_count()
+            if multifamily
+            else len(general_entries)
+        )
+        case_step_budget = min(
+            api_domain.MAX_RESPONSES,
+            prior_step_count + config["adaptive"]["max_steps"],
+        )
         catalog = ToolCatalog(
             (
                 Capability(
@@ -2952,6 +3344,8 @@ def execute_investigation(
             reason="discovery_incomplete",
             complete=False,
             task_family="general_web_research",
+            effective_request_budget=case_request_budget(),
+            step_budget=case_step_budget,
         )
         general_checkpoint(pending=True)
         authorize(resolve=True)
@@ -2984,25 +3378,68 @@ def execute_investigation(
             and binding.get("run_id") == run_id
             and binding.get("expires", 0) > time.monotonic()
         )
-        if credentials_available:
-            skipped_resources[:] = [
-                item
-                for item in skipped_resources
-                if item["reason"] != "redirect_followed"
-            ]
         session_credential_present = bool(
             web_invocation is not None
             and conversation_binding
             and any(kind in conversation_binding[1] for kind in ("bearer", "cookie"))
         )
-        authenticated_session = False
+        confirmed_login_session = False
+        confirmed_login_diagnostic = None
+        confirmed_login_pointer = None
+        conversation_state = None
+        if (
+            single_session_profile is not None
+            and session_credential_present
+            and web_invocation is not None
+            and conversation_binding
+        ):
+            try:
+                conversation_state = web_invocation.service.conversations.read(
+                    conversation_binding[0], conversation_binding[2]
+                )
+                for message in reversed(conversation_state["messages"]):
+                    diagnostic = message.get("diagnostic")
+                    pointer = (
+                        diagnostic.get("login_session_artifact")
+                        if type(diagnostic) is dict
+                        else None
+                    )
+                    if pointer is None:
+                        continue
+                    login_diagnostic = (
+                        web_invocation.service.conversations.login_session_diagnostic(
+                            conversation_binding[0],
+                            conversation_binding[2],
+                            conversation_state,
+                            pointer,
+                        )
+                    )
+                    if (
+                        login_diagnostic.get("diagnostic_verified") is True
+                        and login_diagnostic.get("login_authentication_status")
+                        == "CONFIRMED"
+                        and login_diagnostic.get("authenticated_session_status")
+                        == "CONFIRMED"
+                        and login_diagnostic.get("authenticated_identity_confirmed")
+                        is True
+                        and login_diagnostic.get("authenticated_body_present") is True
+                    ):
+                        confirmed_login_session = True
+                        confirmed_login_diagnostic = login_diagnostic
+                        confirmed_login_pointer = pointer
+                        break
+            except OSError, PermissionError, RuntimeError, ValueError, KeyError:
+                confirmed_login_session = False
+        authenticated_session = confirmed_login_session
         login_navigation = bool(
             web_invocation is not None and multifamily and not authenticated_session
         )
         status["login_lifecycle"] = {
             "credentials": "available" if credentials_available else "unavailable",
             "binding": "matched" if credentials_available else "mismatched",
-            "authenticated_session": "unavailable",
+            "authenticated_session": "available"
+            if confirmed_login_session
+            else "unavailable",
             "authentication_navigation": "selected"
             if login_navigation
             else "not_selected",
@@ -3014,75 +3451,580 @@ def execute_investigation(
         observed_login_resources = set()
 
         def excluded_resources():
+            prioritize_access_resources = login_navigation or (
+                single_session_profile is not None and authenticated_session
+            )
+            low_priority = (
+                {
+                    item.relative_url
+                    for item in general_case.resources
+                    if prioritize_access_resources and account_resource_score(item) < 0
+                }
+                if general_case is not None
+                else set()
+            )
             return tuple(
                 sorted(
                     {
                         *(item["relative_url"] for item in skipped_resources),
                         *observed_login_resources,
+                        *low_priority,
                     }
                 )
             )
 
         rediscovery_path = None
+        rediscovery_source_surface = None
+        rediscovery_depth = 0
+        rediscovery_parented = False
+        pending_expired_query_source = None
+        redirect_evidence_case = previous_case
+        redirect_evidence_snapshot = None
+        login_diagnostic = confirmed_login_diagnostic
         if (
-            credentials_available
-            and web_invocation is not None
-            and conversation_binding
+            redirect_evidence_case is None
+            and confirmed_login_session
+            and login_diagnostic is not None
+            and confirmed_login_pointer is not None
+            and conversation_state is not None
+            and conversation_binding is not None
         ):
-            previous_form = web_invocation.service.conversations.login_forms.get(
-                conversation_binding[0]
+            from beeagent_module.integrations.beescan.case_state import load_case
+
+            expected_context = conversation_binding[1]
+            prior_runs = {
+                item.get("run_id"): item
+                for item in conversation_state.get("runs", [])
+                if type(item) is dict and type(item.get("run_id")) is str
+            }
+            from beeagent_module.integrations.beescan.review_source import (
+                AssessmentSnapshot,
+            )
+
+            login_source_run_id = login_diagnostic.get("source_run_id")
+            try:
+                login_source_snapshot = AssessmentSnapshot(storage_dir)
+                login_source = login_source_snapshot.json(
+                    login_source_run_id, "source.json"
+                )
+                login_source_snapshot.verify()
+            except OSError, PermissionError, RuntimeError, ValueError, KeyError:
+                login_source = None
+            login_source_facts = (
+                login_source.get("facts", {}) if type(login_source) is dict else {}
+            )
+            login_source_request = login_source_facts.get("request", {})
+            prior_run_id = (
+                login_source.get("parent_run_id")
+                if type(login_source) is dict
+                else None
+            )
+            prior_run = prior_runs.get(prior_run_id)
+            prior_context = (
+                prior_run.get("context", {}) if type(prior_run) is dict else {}
             )
             if (
-                previous_form
-                and previous_form.get("operator") == conversation_binding[2]["user_id"]
-                and (
-                    previous_form.get("origin"),
-                    previous_form.get("scope"),
-                    previous_form.get("authority"),
+                type(login_source) is dict
+                and login_source_request.get("http_method") == "GET"
+                and login_source_request.get("relative_url")
+                == login_diagnostic.get("login_source_path")
+                and prior_run is not None
+                and prior_context.get("target") == expected_context.get("target")
+                and prior_context.get("scope") == expected_context.get("scope")
+                and prior_context.get("authority") == expected_context.get("authority")
+            ):
+                try:
+                    loaded_case, redirect_evidence_snapshot = load_case(
+                        storage_dir, prior_run_id
+                    )
+                    redirect_evidence_snapshot.verify()
+                except OSError, PermissionError, RuntimeError, ValueError:
+                    redirect_evidence_snapshot = None
+                    status["protected_resource_selection"] = "prior_case_load_failed"
+                else:
+                    integrated_authority_matches = False
+                    restored_discovery = loaded_case.get("discovery")
+                    if loaded_case.get("schema_version") == 4:
+                        try:
+                            from beeagent_module.integrations.beescan.dast import (
+                                _current,
+                                approval_identity,
+                            )
+
+                            integrated_authority_matches = loaded_case.get(
+                                "approval_identity"
+                            ) == approval_identity(
+                                _current(
+                                    settings,
+                                    web_invocation=web_invocation,
+                                )
+                            )
+                        except PermissionError, RuntimeError, ValueError:
+                            integrated_authority_matches = False
+                        from beescan.domain.debug_disclosure import TransientText
+
+                        if (
+                            type(restored_discovery) is dict
+                            and general_case.requested_field is None
+                            and restored_discovery.get("requested_field")
+                            in {"API", "HTTP", "HTTPS"}
+                            and isinstance(task, InvestigationTask)
+                            and api_domain.requested_source_field(
+                                TransientText(task.task)
+                            )
+                            is None
+                        ):
+                            restored_discovery = {
+                                **restored_discovery,
+                                "requested_field": None,
+                            }
+                    if (
+                        loaded_case.get("schema_version") in {4, 7}
+                        and type(restored_discovery) is dict
+                        and (
+                            loaded_case.get("schema_version") != 4
+                            or integrated_authority_matches
+                        )
+                        and prior_run_id in restored_discovery.get("segments", [])
+                        and loaded_case.get("origin") == current_policy.transport.origin
+                    ):
+                        restored_case = restored_discovery
+                        if type(restored_case) is not dict:
+                            raise PermissionError("prior_case_binding_mismatch")
+                        redirect_evidence_case = restored_case
+                        redirect_evidence_authority = prior_run.get("authority_sha256")
+                        from beeagent_module.integrations.beescan.discovery_dast import (
+                            restore_surface,
+                        )
+
+                        prior_surfaces = []
+                        for entry in restored_case.get("entries", []):
+                            restored_surface = restore_surface(entry["surface"])
+                            prior_surfaces.append(
+                                replace(
+                                    restored_surface,
+                                    context_id=general_case.intent.binding,
+                                    assessment_entries=tuple(
+                                        replace(
+                                            item,
+                                            context_id=general_case.intent.binding,
+                                        )
+                                        for item in restored_surface.assessment_entries
+                                    ),
+                                )
+                            )
+                        prior_surfaces = tuple(prior_surfaces)
+                        if (
+                            restored_case.get("origin")
+                            != current_policy.transport.origin
+                            or restored_case.get("connected_ip")
+                            != current_policy.transport.connected_ip
+                            or restored_case.get("objective_id")
+                            != general_case.objective_id
+                            or restored_case.get("requested_field")
+                            != general_case.requested_field
+                        ):
+                            raise PermissionError("general_case_identity_changed")
+                        if previous_case is None:
+                            previous_case = restored_case
+                            prior_case_metrics = dict(restored_case["metrics"])
+                            if multifamily:
+                                status["effective_request_budget"] = (
+                                    case_request_budget()
+                                )
+                                prior_step_count = (
+                                    len(prior_surfaces) + verification_step_count()
+                                )
+                                case_step_budget = min(
+                                    api_domain.MAX_RESPONSES,
+                                    prior_step_count + config["adaptive"]["max_steps"],
+                                )
+                                prior_surfaces = tuple(
+                                    surface for surface in prior_surfaces
+                                )
+                            general_case = replace(
+                                general_case,
+                                intent=intent,
+                                surfaces=prior_surfaces,
+                                context_bindings=tuple(
+                                    sorted(
+                                        {
+                                            surface.context_id
+                                            for surface in prior_surfaces
+                                            if surface.context_id != intent.binding
+                                        }
+                                    )
+                                ),
+                                max_steps=case_step_budget
+                                if multifamily
+                                else general_case.max_steps,
+                            )
+                        protected_redirect_urls = {
+                            redirect.get("relative_url")
+                            for redirect in restored_case.get("redirect_resources", [])
+                            if redirect.get("outcome") == "followed"
+                            and redirect.get("destination")
+                            == login_diagnostic.get("login_source_path")
+                        }
+                        existing_expired_urls = {
+                            item.get("relative_url")
+                            for item in skipped_resources
+                            if item.get("reason") == "prior_query_source_expired"
+                        }
+                        for prior_surface in prior_surfaces:
+                            for resource in prior_surface.resources:
+                                if (
+                                    "?" in resource.relative_url
+                                    and resource.relative_url
+                                    not in protected_redirect_urls
+                                    and resource.relative_url
+                                    not in existing_expired_urls
+                                ):
+                                    skipped_resources.append(
+                                        {
+                                            "relative_url": resource.relative_url,
+                                            "reason": "prior_query_source_expired",
+                                        }
+                                    )
+                                    existing_expired_urls.add(resource.relative_url)
+                        status["protected_resource_selection"] = "prior_case_loaded"
+                    else:
+                        redirect_evidence_snapshot = None
+                        status["protected_resource_selection"] = (
+                            "prior_case_binding_mismatch"
+                        )
+            elif login_diagnostic is None or type(login_source) is not dict:
+                status["protected_resource_selection"] = "login_source_unavailable"
+            elif login_source_request.get(
+                "http_method"
+            ) != "GET" or login_source_request.get(
+                "relative_url"
+            ) != login_diagnostic.get("login_source_path"):
+                status["protected_resource_selection"] = "login_source_binding_mismatch"
+            elif prior_run is None:
+                status["protected_resource_selection"] = "prior_run_missing"
+            elif prior_context.get("target") != expected_context.get("target"):
+                status["protected_resource_selection"] = "prior_target_mismatch"
+            elif prior_context.get("scope") != expected_context.get("scope"):
+                status["protected_resource_selection"] = "prior_scope_mismatch"
+            elif prior_context.get("authority") != expected_context.get("authority"):
+                status["protected_resource_selection"] = (
+                    "prior_authority_context_mismatch"
                 )
-                == tuple(
-                    conversation_binding[1].get(key)
-                    for key in ("target", "scope", "authority")
+            else:
+                status["protected_resource_selection"] = "prior_run_binding_mismatch"
+        if (
+            confirmed_login_session
+            and redirect_evidence_case is None
+            and status.get("protected_resource_selection") is None
+        ):
+            status["protected_resource_selection"] = "prior_case_unavailable"
+        prior_case_for_redirect = redirect_evidence_case
+        if (
+            (credentials_available or confirmed_login_session)
+            and web_invocation is not None
+            and conversation_binding
+            and confirmed_login_session
+            and login_diagnostic is not None
+            and type(prior_case_for_redirect) is dict
+            and conversation_state is not None
+        ):
+            from beeagent_module.integrations.beescan.case_state import load_case
+            from beeagent_module.integrations.beescan.executions import records_for_run
+
+            login_source = login_diagnostic.get("login_source_path")
+            post_redirect_path = login_diagnostic.get("login_redirect_path")
+            identity_path = login_diagnostic.get("identity_path")
+            expected_context = conversation_binding[1]
+            prior_runs = {
+                item.get("run_id"): item
+                for item in conversation_state.get("runs", [])
+                if type(item) is dict and type(item.get("run_id")) is str
+            }
+            context_matches = (
+                expected_context.get("target") == current_policy.transport.origin
+                and expected_context.get("scope") == current_policy.transport.scope_id
+                and expected_context.get("authority")
+                == current_policy.transport.mission_id
+                and prior_case_for_redirect.get("origin")
+                == current_policy.transport.origin
+            )
+            try:
+                canonical_login_source = api_domain.canonical_resource(
+                    current_policy.transport.origin, "/", login_source
+                )
+                canonical_identity = api_domain.canonical_resource(
+                    current_policy.transport.origin, "/", identity_path
+                )
+                canonical_post_redirect = (
+                    api_domain.canonical_resource(
+                        current_policy.transport.origin, "/", post_redirect_path
+                    )
+                    if post_redirect_path is not None
+                    else None
+                )
+            except TypeError, ValueError:
+                canonical_login_source = None
+                canonical_identity = None
+                canonical_post_redirect = None
+            if (
+                context_matches
+                and canonical_login_source == login_source
+                and canonical_identity == identity_path
+                and read_only_resource(login_source)
+                and read_only_resource(identity_path)
+                and (
+                    post_redirect_path is None
+                    or canonical_post_redirect == post_redirect_path
+                    and read_only_resource(post_redirect_path)
                 )
             ):
-                previous_run = web_invocation.service.inspect(
-                    previous_form["discovery_run"], conversation_binding[2]
-                )
-                previous_source = snapshot.json(previous_form["source"], "source.json")
-                snapshot.verify()
-                previous_path = (
-                    previous_source.get("facts", {})
-                    .get("request", {})
-                    .get("relative_url")
-                )
-                if (
-                    previous_run.get("evidence_authenticated")
-                    and digest(previous_source) == previous_form["source_sha256"]
-                    and type(previous_path) is str
-                ):
-                    login_destination = api_domain.canonical_resource(
-                        current_policy.transport.origin, "/", previous_path
-                    )
-                    redirect_source = next(
-                        (
-                            item["relative_url"]
-                            for item in reversed(
-                                previous_run.get("redirect_resources", [])
-                            )
-                            if item.get("outcome") == "followed"
-                            and item.get("destination") == login_destination
-                        ),
-                        None,
-                    )
+                verified_protected_paths = set()
+                protected_redirect_candidates = 0
+                for redirect in prior_case_for_redirect.get("redirect_resources", []):
+                    source_path = redirect.get("relative_url")
+                    destination = redirect.get("destination")
                     if (
-                        type(redirect_source) is str
-                        and read_only_resource(redirect_source)
-                        and api_domain.canonical_resource(
-                            current_policy.transport.origin, "/", redirect_source
+                        redirect.get("outcome") != "followed"
+                        or destination != login_source
+                        or not read_only_resource(source_path)
+                        or api_domain.canonical_resource(
+                            current_policy.transport.origin, "/", source_path
                         )
-                        == redirect_source
+                        != source_path
                     ):
-                        rediscovery_path = redirect_source
+                        continue
+                    protected_redirect_candidates += 1
+                    for prior_run_id in prior_case_for_redirect.get("segments", []):
+                        prior_run = prior_runs.get(prior_run_id)
+                        if (
+                            prior_run is None
+                            or redirect_evidence_authority is None
+                            or prior_run.get("authority_sha256")
+                            != redirect_evidence_authority
+                            or prior_run.get("context", {}).get("target")
+                            != current_policy.transport.origin
+                            or prior_run.get("context", {}).get("scope")
+                            != current_policy.transport.scope_id
+                            or prior_run.get("context", {}).get("authority")
+                            != current_policy.transport.mission_id
+                        ):
+                            continue
+                        try:
+                            prior_records = records_for_run(
+                                web_invocation.service,
+                                conversation_binding[0],
+                                prior_run,
+                                conversation_binding[2],
+                            )
+                        except OSError, PermissionError, RuntimeError, ValueError:
+                            continue
+                        verified_redirect = False
+                        for record in prior_records:
+                            for http_record in record.get("http_records", []):
+                                if (
+                                    http_record.get("method") != "GET"
+                                    or http_record.get("path") != source_path
+                                    or http_record.get("status_code")
+                                    != redirect.get("status_code")
+                                ):
+                                    continue
+                                if redirect_evidence_snapshot is None:
+                                    continue
+                                try:
+                                    previous_source = redirect_evidence_snapshot.json(
+                                        http_record["source_run_id"], "source.json"
+                                    )
+                                except KeyError, OSError, ValueError:
+                                    continue
+                                facts = previous_source.get("facts", {})
+                                request = facts.get("request", {})
+                                if (
+                                    digest(previous_source)
+                                    != http_record.get("request_sha256")
+                                    or request.get("http_method") != "GET"
+                                    or request.get("relative_url") != source_path
+                                    or facts.get("status_code")
+                                    != redirect.get("status_code")
+                                ):
+                                    continue
+                                try:
+                                    observed_destination = (
+                                        api_domain.canonical_resource(
+                                            current_policy.transport.origin,
+                                            source_path,
+                                            facts.get("redirect_location"),
+                                        )
+                                    )
+                                except TypeError, ValueError:
+                                    continue
+                                if observed_destination == login_source:
+                                    verified_redirect = True
+                                    break
+                            if verified_redirect:
+                                break
+                        if verified_redirect:
+                            verified_protected_paths.add(source_path)
+                            break
+                if len(verified_protected_paths) == 1:
+                    protected_path = next(iter(verified_protected_paths))
+                    matching_surfaces = [
+                        entry["surface"]
+                        for entry in prior_case_for_redirect.get("entries", [])
+                        if any(
+                            resource.get("relative_url") == protected_path
+                            for resource in entry.get("surface", {}).get(
+                                "resources", []
+                            )
+                        )
+                    ]
+                    if len(matching_surfaces) == 1:
+                        from beeagent_module.integrations.beescan.discovery_dast import (
+                            restore_surface,
+                        )
+
+                        candidate_surface = restore_surface(matching_surfaces[0])
+                        if candidate_surface.context_id == general_case.intent.binding:
+                            rediscovery_path = protected_path
+                            rediscovery_source_surface = candidate_surface
+                            rediscovery_depth = next(
+                                resource.depth
+                                for resource in candidate_surface.resources
+                                if resource.relative_url == protected_path
+                            )
+                            rediscovery_parented = True
+                            status["protected_resource_selection"] = (
+                                "prior_signed_redirect"
+                            )
+                        else:
+                            status["protected_resource_selection"] = (
+                                "prior_resource_context_mismatch"
+                            )
+                    else:
+                        status["protected_resource_selection"] = (
+                            "prior_resource_evidence_unavailable"
+                        )
+                elif len(verified_protected_paths) > 1:
+                    status["protected_resource_selection"] = (
+                        "ambiguous_signed_redirects"
+                    )
+                elif protected_redirect_candidates:
+                    status["protected_resource_selection"] = "signed_source_unavailable"
+                    status["reason"] = "protected_resource_evidence_unavailable"
+                    status["next_actions"] = [
+                        "A protected-resource redirect was recorded, but its signed HTTP source could not be verified. Repeat authorized discovery before continuing; no resource was selected from an unverified redirect."
+                    ]
+                from beeagent_module.integrations.beescan.discovery_dast import (
+                    restore_surface,
+                )
+
+                expired_sources = []
+                expired_urls = {
+                    item["relative_url"]
+                    for item in skipped_resources
+                    if item.get("reason") == "prior_query_source_expired"
+                }
+                for entry in prior_case_for_redirect.get("entries", []):
+                    try:
+                        candidate_surface = restore_surface(entry["surface"])
+                    except KeyError, TypeError, ValueError:
+                        continue
+                    relevant = [
+                        resource
+                        for resource in candidate_surface.resources
+                        if resource.relative_url in expired_urls
+                        and resource.relation in {"author", "identity", "link"}
+                    ]
+                    if not relevant:
+                        continue
+                    try:
+                        canonical_source = api_domain.canonical_resource(
+                            current_policy.transport.origin,
+                            "/",
+                            candidate_surface.relative_url,
+                        )
+                    except TypeError, ValueError:
+                        continue
+                    if (
+                        canonical_source == candidate_surface.relative_url
+                        and read_only_resource(candidate_surface.relative_url)
+                        and candidate_surface.status_code == 200
+                    ):
+                        expired_sources.append(candidate_surface)
+                if expired_sources:
+                    candidate_surface = next(
+                        (item for item in expired_sources if item.relative_url == "/"),
+                        expired_sources[0],
+                    )
+                    if rediscovery_path is None:
+                        rediscovery_path = candidate_surface.relative_url
+                        rediscovery_source_surface = candidate_surface
+                        rediscovery_depth = candidate_surface.depth
+                        rediscovery_parented = False
+                        status["protected_resource_selection"] = (
+                            "prior_query_source_expired"
+                        )
+                    elif rediscovery_path != candidate_surface.relative_url:
+                        pending_expired_query_source = candidate_surface
+            if redirect_evidence_snapshot is not None:
+                redirect_evidence_snapshot.verify()
+            snapshot.verify()
+        if rediscovery_path is None and multifamily:
+            expired_urls = {
+                item.get("relative_url")
+                for item in skipped_resources
+                if item.get("reason") == "prior_query_source_expired"
+            }
+            expired_paths = {
+                urlsplit(value).path for value in expired_urls if type(value) is str
+            }
+            expired_sources = [
+                surface
+                for surface in general_case.surfaces
+                if surface.status_code == 200
+                and any(
+                    urlsplit(resource.relative_url).path in expired_paths
+                    and resource.relation in {"author", "identity", "link"}
+                    for resource in surface.resources
+                )
+            ]
+            status["resume_refresh_source_count"] = len(expired_sources)
+            status["resume_stale_endpoint_count"] = len(expired_paths)
+            if expired_sources:
+                candidate_surface = next(
+                    (item for item in expired_sources if item.relative_url == "/"),
+                    expired_sources[0],
+                )
+                rediscovery_path = candidate_surface.relative_url
+                rediscovery_source_surface = candidate_surface
+                rediscovery_depth = candidate_surface.depth
+                rediscovery_parented = False
+                status["protected_resource_selection"] = "prior_query_source_expired"
+        if resume_case_id is not None and multifamily and rediscovery_path is None:
+            root_surface = next(
+                (
+                    surface
+                    for surface in general_case.surfaces
+                    if surface.relative_url == "/"
+                ),
+                None,
+            )
+            if root_surface is not None and any(
+                "?" in resource.relative_url for resource in root_surface.resources
+            ):
+                rediscovery_path = root_surface.relative_url
+                rediscovery_source_surface = root_surface
+                rediscovery_depth = root_surface.depth
+                status["protected_resource_selection"] = "resume_root_refresh"
+        if rediscovery_path is not None:
+            skipped_resources[:] = [
+                item
+                for item in skipped_resources
+                if not (
+                    item.get("reason") == "redirect_followed"
+                    and item.get("relative_url") == rediscovery_path
+                )
+            ]
 
         if general_case.surfaces:
             initial = api_domain.decide_general(
@@ -3105,24 +4047,46 @@ def execute_investigation(
         else:
             selected = intent.discovery
             depth = 0
-        if rediscovery_path is not None:
+        if rediscovery_path is not None and general_case.surfaces:
             selected = intent.request("resource", rediscovery_path)
-            depth = 0
+            depth = rediscovery_depth
         redirect_chain = []
         while selected is not None:
             identity_confirmed = False
             authorize()
             if (len(general_case.surfaces) if multifamily else len(general_entries)) + (
                 verification_step_count() if multifamily else 0
-            ) >= config["adaptive"]["max_steps"]:
-                status.update(reason="step_budget_exhausted")
+            ) >= case_step_budget:
+                reason = (
+                    "budget_exhausted"
+                    if single_session_profile is not None
+                    else "step_budget_exhausted"
+                )
+                status.update(
+                    reason=reason,
+                    budget_accounting=budget_accounting(),
+                    next_actions=[
+                        "Continue the remaining authorized resource checks in a new Run with an approved Case budget."
+                    ],
+                )
                 break
             if (
                 status["request_count"] + prior_case_metrics.get("request_count", 0)
                 if multifamily
                 else status["capture_launch_count"]
-            ) >= config["adaptive"]["max_requests"]:
-                status.update(reason="request_budget_exhausted")
+            ) >= case_request_budget():
+                reason = (
+                    "budget_exhausted"
+                    if single_session_profile is not None
+                    else "request_budget_exhausted"
+                )
+                status.update(
+                    reason=reason,
+                    budget_accounting=budget_accounting(),
+                    next_actions=[
+                        "Continue the remaining authorized resource checks in a new Run with an approved Case budget."
+                    ],
+                )
                 break
             if (
                 integrated
@@ -3140,6 +4104,9 @@ def execute_investigation(
             facts, count = capture(selected, reauthorize=authorize)
             redirect_terminal = False
             if type(facts) is dict:
+                redirect_evidence_refs = persist_redirect_source(
+                    facts, selected, api(selected.child_run_id)
+                )
                 location = facts["redirect_location"]
                 redirect_resources.append(
                     {
@@ -3147,6 +4114,7 @@ def execute_investigation(
                         "status_code": facts["status_code"],
                         "destination": None,
                         "outcome": "refused",
+                        "evidence_refs": redirect_evidence_refs,
                     }
                 )
                 if location is not None and len(redirect_chain) < 3:
@@ -3222,6 +4190,25 @@ def execute_investigation(
             persist_source(facts)
             if count != 1 or not verify_source(facts):
                 raise ValueError("unauthenticated_investigation_source")
+            expired_query_fallback = _expired_query_fallback(
+                pending_expired_query_source,
+                facts.status_code,
+                facts.request.relative_url,
+                selected.relative_url,
+                rediscovery_path,
+            )
+            if expired_query_fallback is not None:
+                status["evidence_refs"] = sorted(
+                    {*status["evidence_refs"], *facts.evidence_refs}
+                )
+                rediscovery_path = expired_query_fallback.relative_url
+                rediscovery_source_surface = expired_query_fallback
+                rediscovery_depth = expired_query_fallback.depth
+                rediscovery_parented = False
+                pending_expired_query_source = None
+                selected = intent.request("resource", rediscovery_path)
+                depth = rediscovery_depth
+                continue
             if (
                 web_invocation is not None
                 and config.get("login_bootstrap", {}).get("enabled") is True
@@ -3317,6 +4304,8 @@ def execute_investigation(
                 depth = decision.resource.depth
                 continue
             content = transient_content[facts.response_id]
+            identity_link_urls = set()
+            owned_account_link_urls = set()
             if (
                 multifamily
                 and web_invocation is not None
@@ -3350,6 +4339,26 @@ def execute_investigation(
                     },
                     diagnostic=parser_diagnostic,
                 )
+                identity_link_urls = {
+                    safe_link(
+                        current_policy.transport.origin,
+                        observed_path,
+                        item["url"],
+                    )
+                    for item in objects
+                    if item.get("relation_kind") == "author_identity"
+                }
+                identity_link_urls.discard(None)
+                owned_account_link_urls = {
+                    safe_link(
+                        current_policy.transport.origin,
+                        observed_path,
+                        item["url"],
+                    )
+                    for item in objects
+                    if item.get("relation_kind") == "owned_account_link"
+                }
+                owned_account_link_urls.discard(None)
                 source_ref = (
                     "source-"
                     + hmac.digest(
@@ -3363,6 +4372,25 @@ def execute_investigation(
                         snapshot.json(facts.request.child_run_id, "source.json")
                     ),
                 }
+                for record in objects:
+                    if (
+                        record.get("relation_kind") == "author_identity"
+                        and authenticated_session
+                        and len(single_session_identity_links) < 64
+                    ):
+                        single_session_identity_links.append(
+                            {
+                                "record": record,
+                                "source_ref": source_ref,
+                                "response_id": facts.response_id,
+                                "source_path": observed_path,
+                                "source_run_id": facts.request.child_run_id,
+                                "source_sha256": single_session_sources[source_ref][
+                                    "source_sha256"
+                                ],
+                                "evidence_refs": facts.evidence_refs,
+                            }
+                        )
                 identity_confirmed = (
                     identity is not None and len(identity) > 3 and bool(identity[2])
                 )
@@ -3488,6 +4516,7 @@ def execute_investigation(
                                 "object_ref": object_ref,
                                 "object_id": record["id"],
                                 "owner_id": profile["principal_id"],
+                                "object_type": record.get("type"),
                                 "object_selector": record.get(
                                     "object_selector", record["object_key"]
                                 ),
@@ -3495,6 +4524,7 @@ def execute_investigation(
                                 "private_fields": record["fields"],
                             }
                             single_session_bindings[object_ref] = own_binding
+                            observed_login_resources.add(selected.relative_url)
                             identity_binding = single_session_bindings.get("identity")
                             task_candidates = _explicit_task_identifiers(
                                 current_task["task"],
@@ -3503,8 +4533,22 @@ def execute_investigation(
                                 name,
                                 current_policy.transport.origin,
                             )
-                            if len(task_candidates) == 1 and identity_binding:
-                                candidate_value = next(iter(task_candidates))
+                            username_candidate = (
+                                not task_candidates
+                                and len(task_target_usernames) == 1
+                                and name == "id"
+                                and record["id"] == profile["principal_id"]
+                                and record.get("type") == "account"
+                                and record.get("owner") == profile["principal_id"]
+                            )
+                            if identity_binding and (
+                                len(task_candidates) == 1 or username_candidate
+                            ):
+                                candidate_value = (
+                                    next(iter(task_candidates))
+                                    if task_candidates
+                                    else next(iter(task_target_usernames))
+                                )
                                 candidate_ref = (
                                     "candidate-"
                                     + hmac.digest(
@@ -3551,6 +4595,30 @@ def execute_investigation(
                                     **own_binding,
                                     "provenance_kind": "task",
                                     "task_sha256": digest(current_task["task"]),
+                                    **(
+                                        {
+                                            "candidate_resolution": (
+                                                "username_from_principal_id"
+                                            )
+                                        }
+                                        if username_candidate
+                                        else {}
+                                    ),
+                                    "identity_source_ref": identity_binding[
+                                        "source_ref"
+                                    ],
+                                    "identity_source_sha256": identity_binding[
+                                        "source_sha256"
+                                    ],
+                                    "own_source_ref": own_binding["source_ref"],
+                                    "own_source_sha256": own_binding["source_sha256"],
+                                    "own_evidence_refs": own_binding["evidence_refs"],
+                                    "authorization_reference": profile[
+                                        "authorization_reference"
+                                    ],
+                                    "verification_authorization_reference": profile[
+                                        "verification_authorization_reference"
+                                    ],
                                     "source_ref": task_ref,
                                     "relative_url": foreign_url,
                                     "candidate_ref": candidate_ref,
@@ -3658,6 +4726,182 @@ def execute_investigation(
                             "owner_selector": record["owner_selector"],
                             "private_fields": record["fields"],
                         }
+                mapping_ids_by_identity = {}
+                identities_by_mapping_id = {}
+                for relation in single_session_identity_links:
+                    linked = relation["record"]
+                    if linked.get("relation_status") != "observed":
+                        continue
+                    mapping_ids_by_identity.setdefault(
+                        linked["owner"].casefold(), set()
+                    ).add(linked["id"])
+                    identities_by_mapping_id.setdefault(linked["id"], set()).add(
+                        linked["owner"].casefold()
+                    )
+                ambiguous_author_mapping = (
+                    bool(
+                        (parser_diagnostic.get("author_mapping_diagnostic") or {}).get(
+                            "ambiguity"
+                        )
+                    )
+                    or any(
+                        relation["record"].get("relation_status") == "ambiguous"
+                        for relation in single_session_identity_links
+                    )
+                    or any(
+                        len(values) > 1
+                        for values in (
+                            *mapping_ids_by_identity.values(),
+                            *identities_by_mapping_id.values(),
+                        )
+                    )
+                )
+                author_link_status = (
+                    "ambiguous"
+                    if ambiguous_author_mapping
+                    else "observed"
+                    if mapping_ids_by_identity
+                    else parser_diagnostic.get("author_link_status", "unconfirmed")
+                )
+                author_candidate_reason_codes = []
+                own_account_bindings = [
+                    (own, single_session_bindings.get(own.object_ref))
+                    for own in single_session_objects
+                    if type(own) is DiscoveredObject
+                    and single_session_bindings.get(own.object_ref) is not None
+                    and single_session_bindings[own.object_ref].get("object_type")
+                    == "account"
+                    and own.owner_id == profile["principal_id"]
+                    and own.visibility == "private"
+                    and own.complete
+                    and own.identity_verified
+                ]
+                if ambiguous_author_mapping:
+                    author_candidate_reason_codes.append("author_identity_conflict")
+                elif (
+                    author_link_status in {"observed", "ambiguous"}
+                    and not own_account_bindings
+                ):
+                    author_candidate_reason_codes.append("own_account_binding_missing")
+                if (
+                    authenticated_session
+                    and single_session_bindings.get("identity") is not None
+                    and author_link_status == "observed"
+                ):
+                    for relation in single_session_identity_links:
+                        record = relation["record"]
+                        owner_identity = record["owner"]
+                        candidate_value = record["id"]
+                        if record.get("relation_status") != "observed":
+                            continue
+                        if (
+                            owner_identity.casefold()
+                            == profile["principal_id"].casefold()
+                        ):
+                            author_candidate_reason_codes.append(
+                                "author_is_current_principal"
+                            )
+                            continue
+                        if (
+                            task_target_usernames
+                            and owner_identity.casefold() not in task_target_usernames
+                        ):
+                            author_candidate_reason_codes.append(
+                                "author_not_requested_identity"
+                            )
+                            continue
+                        for own in single_session_objects:
+                            if type(own) is not DiscoveredObject:
+                                continue
+                            own_binding = single_session_bindings.get(own.object_ref)
+                            if (
+                                own_binding is None
+                                or own_binding.get("object_type") != "account"
+                                or own.owner_id != profile["principal_id"]
+                                or own.visibility != "private"
+                                or not own.complete
+                                or not own.identity_verified
+                            ):
+                                continue
+                            if own_binding.get("object_id") == candidate_value:
+                                author_candidate_reason_codes.append(
+                                    "candidate_same_as_owned_object"
+                                )
+                                continue
+                            if own.source_ref == relation["source_ref"]:
+                                author_candidate_reason_codes.append(
+                                    "cross_source_binding_missing"
+                                )
+                                continue
+                            target_identity_covered = True
+                            endpoint = own.relative_url
+                            name = own.parameter_names[0]
+                            foreign_url = (
+                                endpoint + "?" + urlencode([(name, candidate_value)])
+                            )
+                            if not read_only_resource(foreign_url):
+                                continue
+                            candidate_ref = (
+                                "candidate-"
+                                + hmac.digest(
+                                    source_key,
+                                    json.dumps(
+                                        (
+                                            candidate_value,
+                                            endpoint,
+                                            name,
+                                            owner_identity,
+                                        ),
+                                        sort_keys=True,
+                                    ).encode(),
+                                    "sha256",
+                                ).hex()[:48]
+                            )
+                            if any(
+                                type(item) is ForeignCandidate
+                                and item.candidate_ref == candidate_ref
+                                for item in single_session_objects
+                            ):
+                                continue
+                            foreign = ForeignCandidate(
+                                general_case.case_id,
+                                profile["principal_id"],
+                                own.session_id,
+                                "authenticated_http",
+                                relation["source_ref"],
+                                candidate_ref,
+                                endpoint,
+                                name,
+                            )
+                            single_session_objects.append(foreign)
+                            author_candidate_reason_codes.append(
+                                "foreign_candidate_ready"
+                            )
+                            single_session_bindings[candidate_ref] = {
+                                "case_id": general_case.case_id,
+                                "session_id": own.session_id,
+                                "provenance_kind": "authenticated_http",
+                                "correlation_kind": "article_author_identity",
+                                "source_ref": relation["source_ref"],
+                                "source_run_id": relation["source_run_id"],
+                                "source_sha256": relation["source_sha256"],
+                                "evidence_refs": relation["evidence_refs"],
+                                "response_id": relation["response_id"],
+                                "source_path": relation["source_path"],
+                                "relative_url": foreign_url,
+                                "endpoint": endpoint,
+                                "parameter": name,
+                                "candidate_ref": candidate_ref,
+                                "object_id": candidate_value,
+                                "owner_id": owner_identity,
+                                "object_type": "account",
+                                "object_selector": own_binding["object_selector"],
+                                "owner_selector": "p[username]",
+                                "identity_selector": record["owner_selector"],
+                                "observed_link_url": record["url"],
+                                "observed_identifier_parameter": record["object_key"],
+                                "private_fields": own_binding["private_fields"],
+                            }
                 try:
                     query_parameter_names = sorted(
                         {
@@ -3675,6 +4919,34 @@ def execute_investigation(
                     item
                     for item in single_session_objects
                     if type(item) is ForeignCandidate
+                    and (
+                        item.provenance_kind != "task"
+                        or single_session_bindings.get(item.candidate_ref, {}).get(
+                            "candidate_resolution"
+                        )
+                        == "username_from_principal_id"
+                        or any(
+                            relation["record"].get("relation_status") == "observed"
+                            and str(relation["record"].get("id"))
+                            == str(
+                                single_session_bindings.get(item.candidate_ref, {}).get(
+                                    "object_id"
+                                )
+                            )
+                            for relation in single_session_identity_links
+                        )
+                        or any(
+                            str(candidate_source["record"].get("id"))
+                            == str(
+                                single_session_bindings.get(item.candidate_ref, {}).get(
+                                    "object_id"
+                                )
+                            )
+                            and candidate_source["record"].get("owner")
+                            != profile["principal_id"]
+                            for candidate_source in single_session_foreign_records
+                        )
+                    )
                 ]
                 owned_private_object_count = parser_diagnostic.get(
                     "owned_private_object_count", 0
@@ -3718,8 +4990,22 @@ def execute_investigation(
                                 "private_object_count", 0
                             ),
                             "owned_private_object_count": owned_private_object_count,
-                            "object_count": len(objects),
+                            "object_count": sum(
+                                item.get("relation_kind")
+                                not in {"author_identity", "owned_account_link"}
+                                for item in objects
+                            ),
                             "allowed_candidate_count": len(allowed_candidates),
+                            "author_link_count": parser_diagnostic.get(
+                                "author_link_count", 0
+                            ),
+                            "author_link_status": author_link_status,
+                            "author_mapping_diagnostic": parser_diagnostic.get(
+                                "author_mapping_diagnostic"
+                            ),
+                            "author_candidate_reason_codes": list(
+                                dict.fromkeys(author_candidate_reason_codes)
+                            )[:6],
                             "requests_completed": status["request_count"],
                             "candidate_provenance_kinds": sorted(
                                 {item.provenance_kind for item in allowed_candidates}
@@ -3727,6 +5013,10 @@ def execute_investigation(
                             "reason_code": (
                                 "candidate_observed"
                                 if allowed_candidates
+                                else "author_mapping_ambiguous"
+                                if author_link_status == "ambiguous"
+                                else "author_link_unconfirmed"
+                                if author_link_status == "unconfirmed"
                                 else parser_diagnostic.get("rejection_reason")
                                 if not owned_private_object_count
                                 else "foreign_candidate_not_observed"
@@ -3766,6 +5056,32 @@ def execute_investigation(
                     for descriptor, value in observed_entries
                     if descriptor.relation in {"link", "form"}
                 }
+                identity_resources = {
+                    item.relative_url
+                    for item in surface.resources
+                    if item.relation in {"identity", "author"}
+                }
+                observed_links.update(identity_resources)
+                observed_links.difference_update(identity_link_urls)
+                for value in tuple(observed_links):
+                    try:
+                        query_names = {
+                            name.casefold()
+                            for name, _ in parse_qsl(
+                                urlsplit(value).query,
+                                strict_parsing=True,
+                                keep_blank_values=True,
+                            )
+                        }
+                    except ValueError:
+                        query_names = set()
+                    if (
+                        query_names.intersection(
+                            {"id", "user_id", "account_id", "userid", "sub"}
+                        )
+                        and value not in owned_account_link_urls | identity_resources
+                    ):
+                        observed_links.discard(value)
                 if facts.content_type in {"text/html", "application/xhtml+xml"}:
                     link_parser = GetLinks()
                     link_parser.feed(content.reveal_to_host())
@@ -3778,6 +5094,8 @@ def execute_investigation(
                         )
                         if link is None:
                             continue
+                        if link in identity_link_urls:
+                            continue
                         parsed_link = urlsplit(link)
                         if not parsed_link.query:
                             continue
@@ -3789,9 +5107,19 @@ def execute_investigation(
                             )
                         except ValueError:
                             continue
+                        if any(
+                            name.casefold()
+                            in {"id", "user_id", "account_id", "userid", "sub"}
+                            for name, _ in query_pairs
+                        ):
+                            if (
+                                link in owned_account_link_urls
+                                or link in identity_resources
+                            ):
+                                observed_links.add(link)
+                            continue
                         if (
                             len(query_pairs) == 1
-                            and query_pairs[0][0] in {"id", "user_id", "account_id"}
                             and re.fullmatch(
                                 r"[A-Za-z0-9_.-]{1,128}", query_pairs[0][1]
                             )
@@ -3948,7 +5276,61 @@ def execute_investigation(
                         "entries": [asdict(entry) for entry, _ in observed_entries],
                     },
                 )
-            general_case = api_domain.record_surface(general_case, surface)
+            if (
+                rediscovery_source_surface is not None
+                and surface.relative_url == rediscovery_path
+            ):
+                if rediscovery_parented:
+                    transition_surfaces = tuple(
+                        item
+                        for item in general_case.surfaces
+                        if item.relative_url != rediscovery_path
+                    )
+                    transition_case = replace(
+                        general_case, surfaces=transition_surfaces
+                    )
+                    general_case = api_domain.record_surface(transition_case, surface)
+                elif not general_case.surfaces:
+                    general_case = api_domain.record_surface(general_case, surface)
+                else:
+                    general_case = replace(
+                        general_case,
+                        surfaces=tuple(
+                            surface if item.relative_url == rediscovery_path else item
+                            for item in general_case.surfaces
+                        ),
+                    )
+                if previous_case is not None:
+                    valid_action_ids = {
+                        item.action_id for item in general_case.resources
+                    }
+                    previous_case = {
+                        **_replace_general_entry(previous_case, rediscovery_path),
+                        "decisions": [
+                            item
+                            for item in previous_case.get("decisions", [])
+                            if item.get("action_id") is None
+                            or item.get("action_id") in valid_action_ids
+                        ],
+                    }
+                refreshed_query_urls = {
+                    urlsplit(item.relative_url).path
+                    for item in surface.resources
+                    if "?" in item.relative_url
+                }
+                if refreshed_query_urls:
+                    skipped_resources[:] = [
+                        item
+                        for item in skipped_resources
+                        if not (
+                            item.get("reason") == "prior_query_source_expired"
+                            and urlsplit(item.get("relative_url", "")).path
+                            in refreshed_query_urls
+                        )
+                    ]
+                rediscovery_source_surface = None
+            else:
+                general_case = api_domain.record_surface(general_case, surface)
             single_session_pair_ready = False
             if (
                 multifamily
@@ -3990,8 +5372,26 @@ def execute_investigation(
                     },
                 }
             )
+            if (
+                rediscovery_source_surface is not None
+                and surface.relative_url != rediscovery_path
+            ):
+                selected = intent.request("resource", rediscovery_path)
+                depth = rediscovery_depth
+                continue
             if single_session_pair_ready:
                 general_checkpoint(pending=True)
+                break
+            if (
+                status.get("protected_resource_selection")
+                == "signed_source_unavailable"
+            ):
+                status.update(
+                    status="PARTIAL",
+                    complete=False,
+                    reason="protected_resource_evidence_unavailable",
+                )
+                general_checkpoint(pending=False)
                 break
             if answer is not None:
                 sensitive = answer
@@ -4166,7 +5566,7 @@ def execute_investigation(
                         ),
                     )
                     break
-            if multifamily:
+            if multifamily and single_session_profile is None:
                 verification_entries.update(
                     {descriptor: value for descriptor, value in observed_entries}
                 )
@@ -4233,7 +5633,7 @@ def execute_investigation(
                         }
                     ):
                         remaining = (
-                            config["adaptive"]["max_requests"]
+                            case_request_budget()
                             - prior_case_metrics.get("request_count", 0)
                             - status["request_count"]
                         )
@@ -4255,6 +5655,14 @@ def execute_investigation(
                 if item.relative_url
                 not in {item.relative_url for item in general_case.surfaces}
                 and item.depth <= general_case.max_depth
+                and (
+                    not (
+                        login_navigation
+                        or single_session_profile is not None
+                        and authenticated_session
+                    )
+                    or account_resource_score(item) >= 0
+                )
             ][:64]
             available = [item.action_id for item in available_resources]
             if multifamily:
@@ -4279,20 +5687,35 @@ def execute_investigation(
                         type(item) is ForeignCandidate
                         for item in single_session_objects
                     )
+                    and not available_resources
                 ):
                     owned_object_observed = any(
                         type(item).__name__ == "DiscoveredObject"
                         for item in single_session_objects
                     )
+                    accounting = budget_accounting()
+                    budget_hit = (
+                        accounting["available_requests"] == 0
+                        or accounting["available_steps"] == 0
+                    )
                     status.update(
                         status="PARTIAL",
                         complete=False,
-                        reason="insufficient_evidence",
+                        reason=(
+                            "budget_exhausted"
+                            if budget_hit
+                            else "insufficient_evidence"
+                        ),
+                        budget_accounting=accounting,
                         next_actions=[
                             (
-                                "An authenticated session and owned private object were observed, but no related-resource source or foreign private object was found. Provide an evidenced foreign identifier or make an authorized ownership/relationship source available; no identifiers were guessed."
-                                if owned_object_observed
-                                else "An authenticated session was confirmed, but no owned private object, related-resource source, or foreign private object was found. Provide an evidenced object or ownership/relationship source; no identifiers were guessed."
+                                "Continue the remaining authorized resource checks in a new Run with an approved Case budget."
+                                if budget_hit
+                                else (
+                                    "An authenticated session and owned private object were observed, but no related-resource source or foreign private object was found. Provide an evidenced foreign identifier or make an authorized ownership/relationship source available; no identifiers were guessed."
+                                    if owned_object_observed
+                                    else "An authenticated session was confirmed, but no owned private object, related-resource source, or foreign private object was found. Provide an evidenced object or ownership/relationship source; no identifiers were guessed."
+                                )
                             )
                         ],
                     )
@@ -4306,49 +5729,61 @@ def execute_investigation(
                 and len(available_resources) > 1
                 and len({item.relation for item in available_resources}) == 1
             ):
+                assistance_deadline = _optional_assistance_deadline(current_deadline)
 
                 def counted():
                     nonlocal ai_calls
                     ai_calls += 1
 
-                try:
-                    assistance = _ai(
-                        settings,
-                        "general_assistance",
-                        {
-                            "resource_count": len(general_case.resources),
-                            "response_count": len(general_case.surfaces),
-                            "source_observed": surface.source_disclosure,
-                            "eligible_action_ids": available,
-                        },
-                        {
-                            "type": "object",
-                            "additionalProperties": False,
-                            "required": ["recommendation", "preferred_action_id"],
-                            "properties": {
-                                "recommendation": {
-                                    "type": "string",
-                                    "enum": [
-                                        "continue_bounded_discovery",
-                                        "review_evidence",
-                                    ],
-                                },
-                                "preferred_action_id": {
-                                    "anyOf": [
-                                        {"type": "null"},
-                                        {"type": "string", "enum": available},
-                                    ]
+                if assistance_deadline is not None:
+                    try:
+                        assistance = _ai(
+                            settings,
+                            "general_assistance",
+                            {
+                                "resource_count": len(general_case.resources),
+                                "response_count": len(general_case.surfaces),
+                                "source_observed": surface.source_disclosure,
+                                "eligible_action_ids": available,
+                            },
+                            {
+                                "type": "object",
+                                "additionalProperties": False,
+                                "required": [
+                                    "recommendation",
+                                    "preferred_action_id",
+                                ],
+                                "properties": {
+                                    "recommendation": {
+                                        "type": "string",
+                                        "enum": [
+                                            "continue_bounded_discovery",
+                                            "review_evidence",
+                                        ],
+                                    },
+                                    "preferred_action_id": {
+                                        "anyOf": [
+                                            {"type": "null"},
+                                            {
+                                                "type": "string",
+                                                "enum": available,
+                                            },
+                                        ]
+                                    },
                                 },
                             },
-                        },
-                        logger,
-                        deadline=current_deadline,
-                        on_call=counted,
-                    )
-                    preference = assistance.get("preferred_action_id")
-                    status["ai_assistance"] = assistance.get("recommendation")
-                except ValueError, RuntimeError:
-                    status["ai_assistance"] = "unavailable"
+                            logger,
+                            deadline=assistance_deadline,
+                            on_call=counted,
+                        )
+                        preference = assistance.get("preferred_action_id")
+                        status["ai_assistance"] = assistance.get("recommendation")
+                    except TimeoutError:
+                        status["ai_assistance"] = "deadline_limited"
+                    except ValueError, RuntimeError:
+                        status["ai_assistance"] = "unavailable"
+                else:
+                    status["ai_assistance"] = "skipped_deadline_reserve"
             try:
                 decision = api_domain.decide_general(
                     general_case,
@@ -4371,18 +5806,37 @@ def execute_investigation(
                     prioritize_navigation=login_navigation,
                     excluded_relative_urls=excluded_resources(),
                 )
+            decision_reason = (
+                "budget_exhausted"
+                if single_session_profile is not None
+                and decision.reason == "step_budget_exhausted"
+                else decision.reason
+            )
             case_decisions.append(
                 {
-                    "reason": decision.reason,
+                    "reason": decision_reason,
                     "action_id": decision.resource.action_id
                     if decision.resource
                     else None,
-                    "guidance": decision.guidance,
+                    "guidance": (
+                        api_domain.GeneralDecision("budget_exhausted").guidance
+                        if decision_reason == "budget_exhausted"
+                        else decision.guidance
+                    ),
                 }
             )
             status.update(
-                reason=decision.reason,
-                next_actions=[next_action(decision)],
+                reason=decision_reason,
+                next_actions=[
+                    api_domain.GeneralDecision("budget_exhausted").guidance
+                    if decision_reason == "budget_exhausted"
+                    else next_action(decision)
+                ],
+                **(
+                    {"budget_accounting": budget_accounting()}
+                    if decision_reason == "budget_exhausted"
+                    else {}
+                ),
                 evidence_refs=sorted(
                     {
                         ref
@@ -4394,7 +5848,59 @@ def execute_investigation(
             )
             general_checkpoint(pending=True)
             if decision.resource is None:
+                if multifamily and pending_expired_query_source is not None:
+                    rediscovery_path = pending_expired_query_source.relative_url
+                    rediscovery_source_surface = pending_expired_query_source
+                    rediscovery_depth = pending_expired_query_source.depth
+                    rediscovery_parented = False
+                    pending_expired_query_source = None
+                    status["protected_resource_selection"] = (
+                        "prior_query_source_expired"
+                    )
+                    selected = intent.request("resource", rediscovery_path)
+                    depth = rediscovery_depth
+                    continue
                 if multifamily:
+                    if (
+                        web_invocation is not None
+                        and web_invocation.profile is not None
+                        and web_invocation.profile.get("kind") == "single_session"
+                        and not any(
+                            type(item) is ForeignCandidate
+                            for item in single_session_objects
+                        )
+                    ):
+                        owned_object_observed = any(
+                            type(item) is DiscoveredObject
+                            for item in single_session_objects
+                        )
+                        accounting = budget_accounting()
+                        budget_hit = (
+                            accounting["available_requests"] == 0
+                            or accounting["available_steps"] == 0
+                        )
+                        status.update(
+                            status="PARTIAL",
+                            complete=False,
+                            reason=(
+                                "budget_exhausted"
+                                if budget_hit
+                                else "insufficient_evidence"
+                            ),
+                            budget_accounting=accounting,
+                            next_actions=[
+                                (
+                                    "Continue the remaining authorized resource checks in a new Run with an approved Case budget."
+                                    if budget_hit
+                                    else (
+                                        "An authenticated session and owned private object were observed, but no related-resource source or foreign private object was found. Provide an evidenced foreign identifier or make an authorized ownership/relationship source available; no identifiers were guessed."
+                                        if owned_object_observed
+                                        else "An authenticated session was confirmed, but no owned private object, related-resource source, or foreign private object was found. Provide an evidenced object or ownership/relationship source; no identifiers were guessed."
+                                    )
+                                )
+                            ],
+                        )
+                        general_checkpoint(pending=True)
                     break
                 if decision.reason in {
                     "answer_supported",
@@ -4441,30 +5947,29 @@ def execute_investigation(
                 },
             )
             if status["status"] not in {"REFUSED", "ERROR", "TIMEOUT"}:
+                no_match_complete = (
+                    bool(verification_outcomes)
+                    and all(item.status == "NO_MATCH" for item in verification_outcomes)
+                    and target_identity_covered
+                )
                 status.update(
                     status=(
                         "CANDIDATE"
                         if assessment_findings
                         else "NO_MATCH"
-                        if verification_outcomes
-                        and all(
-                            item.status == "NO_MATCH" for item in verification_outcomes
-                        )
+                        if no_match_complete
                         else "PARTIAL"
                     ),
                     complete=(
                         (
                             bool(assessment_findings)
-                            or all(
-                                outcome.status == "NO_MATCH"
-                                for outcome in verification_outcomes
-                            )
+                            and status["stop_reason"] == "no_eligible_source"
                         )
-                        and status["stop_reason"] == "no_eligible_source"
-                        and all(
-                            outcome.status in {"CANDIDATE", "NO_MATCH"}
-                            for outcome in verification_outcomes
-                        )
+                        or no_match_complete
+                    )
+                    and all(
+                        outcome.status in {"CANDIDATE", "NO_MATCH"}
+                        for outcome in verification_outcomes
                     ),
                     reason="ok" if assessment_findings else status["reason"],
                 )
@@ -4799,6 +6304,7 @@ def execute_investigation(
         nonlocal \
             policy, \
             previous_case, \
+            redirect_evidence_authority, \
             resume_snapshot, \
             revision, \
             sensitive, \
@@ -4814,7 +6320,6 @@ def execute_investigation(
                 from beescan.domain.models import validate_identifier
 
                 from beeagent_module.integrations.beescan.case_state import (
-                    digest,
                     load_case,
                 )
 
@@ -4855,8 +6360,14 @@ def execute_investigation(
                             if (
                                 type(task) is not InvestigationTask
                                 or not multifamily
-                                or previous_case["authority_sha256"]
-                                != digest(settings["beescan"])
+                                or (
+                                    previous_case["authority_sha256"]
+                                    != _authority_digest(settings)
+                                    and not (
+                                        web_invocation is not None
+                                        and web_invocation.case_id == resume_case_id
+                                    )
+                                )
                                 or task.target.rstrip("/") != previous_case["origin"]
                                 or _identity("objective-", task.task)
                                 != previous_case["discovery"]["objective_id"]
@@ -4874,13 +6385,7 @@ def execute_investigation(
                                     "multifamily_accounting_unverified"
                                 )
                             prior_case_metrics = dict(previous_case["metrics"])
-                            if (
-                                previous_case["discovery"]["terminal"]
-                                or prior_case_metrics["request_count"]
-                                >= config["adaptive"]["max_requests"]
-                                or prior_case_metrics["elapsed_seconds"]
-                                >= config["timeout_seconds"]
-                            ):
+                            if previous_case["discovery"]["terminal"]:
                                 os.close(case_lock)
                                 case_lock = None
                                 return {
@@ -4907,8 +6412,47 @@ def execute_investigation(
                                 )
                                 for item in previous_case["outcomes"]
                             ]
+                            if (
+                                web_invocation is not None
+                                and web_invocation.profile
+                                and web_invocation.profile.get("kind")
+                                == "single_session"
+                            ):
+                                from beescan.domain.access_discovery import (
+                                    DiscoveredObject,
+                                    ForeignCandidate,
+                                )
+
+                                for record in access_children:
+                                    if record.get("kind") != "single_session":
+                                        continue
+                                    source = record.get("source")
+                                    if type(source) is not dict:
+                                        continue
+                                    own = source.get("own")
+                                    foreign = source.get("foreign")
+                                    if type(own) is dict:
+                                        own = dict(own)
+                                        own["parameter_names"] = tuple(
+                                            own.get("parameter_names", ())
+                                        )
+                                        restored_own = DiscoveredObject(**own)
+                                        if restored_own not in single_session_objects:
+                                            single_session_objects.append(restored_own)
+                                    if type(foreign) is dict:
+                                        restored_foreign = ForeignCandidate(**foreign)
+                                        if (
+                                            restored_foreign
+                                            not in single_session_objects
+                                        ):
+                                            single_session_objects.append(
+                                                restored_foreign
+                                            )
                             assessment_findings = list(previous_case["findings"])
                             discovery_egress_runs = list(previous_case["egress_runs"])
+                            redirect_evidence_authority = previous_case.get(
+                                "authority_sha256"
+                            )
                             prior_active_count = sum(
                                 item["request_count"]
                                 for item in (*assessments, *access_children)
@@ -4990,10 +6534,14 @@ def execute_investigation(
                     local_context = _LocalRun(local_operator, policy)
             if not local_selected and task["target"] != policy.transport.origin:
                 raise PermissionError("target_not_approved")
-            deadline = (
-                started
-                + policy.transport.time_budget_seconds
-                - prior_case_metrics.get("elapsed_seconds", 0)
+            from beescan.domain.models import MAX_SECONDS
+
+            deadline = started + min(
+                policy.transport.time_budget_seconds,
+                max(
+                    0,
+                    MAX_SECONDS - prior_case_metrics.get("elapsed_seconds", 0),
+                ),
             )
             authorize()
             try:
@@ -5003,10 +6551,14 @@ def execute_investigation(
                     **({"local_context": local_context} if local_context else {}),
                 )
             except ImportError:
-                status["reason"] = (
-                    "local_editable_dependency_unavailable"
-                    if config.get("local_lab_enabled", False)
-                    else "reviewed_it10_revision_unavailable"
+                status.update(
+                    status="ERROR",
+                    reason=(
+                        "local_editable_dependency_unavailable"
+                        if config.get("local_lab_enabled", False)
+                        else "reviewed_it10_revision_unavailable"
+                    ),
+                    complete=False,
                 )
             else:
                 dependency_status = (
@@ -5138,7 +6690,25 @@ def execute_investigation(
             from beeagent_module.integrations.beescan.web import record_failure
 
             record_failure(storage_dir, logger, run_id, error, "investigation")
-        status.update(status="TIMEOUT", reason="investigation_deadline", complete=False)
+        failure_reason = str(error)
+        reason = (
+            failure_reason
+            if failure_reason
+            in {
+                "dns_resolution_timeout",
+                "assessment_timeout",
+                "dast_deadline",
+                "discovery_deadline",
+                "investigation_deadline",
+            }
+            else "investigation_deadline"
+        )
+        status.update(
+            status="TIMEOUT",
+            reason=reason,
+            stop_reason=reason,
+            complete=False,
+        )
     except PermissionError as error:
         if web_invocation is not None:
             from beeagent_module.integrations.beescan.web import record_failure
